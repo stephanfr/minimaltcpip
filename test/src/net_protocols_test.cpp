@@ -1,0 +1,761 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#include "cpputest_support.h"
+
+#include "frame_editor.h"
+#include "arp_test_access.h"
+#include "net/arp.h"
+#include "net/ethernet.h"
+#include "net/icmp.h"
+#include "net/ipv4.h"
+#include "net/ipv4_address.h"
+#include "net/net_bytes.h"
+#include "net/udp.h"
+
+#include <array>
+#include <string.h>
+
+namespace
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(IPv4AddressTests)
+    {};
+
+    TEST_GROUP(InternetChecksumTests)
+    {};
+
+    TEST_GROUP(ByteViewTests)
+    {};
+
+    TEST_GROUP(ByteBufferTests)
+    {};
+
+    TEST_GROUP(EthernetFrameTests)
+    {};
+
+    TEST_GROUP(ArpPacketTests)
+    {};
+
+    TEST_GROUP(ArpCacheTests)
+    {};
+
+    TEST_GROUP(IPv4HeaderTests)
+    {};
+
+    TEST_GROUP(IcmpTests)
+    {};
+#pragma GCC diagnostic pop
+
+    const ipv4_address HOST(10, 0, 2, 15);
+    const ipv4_address PEER(10, 0, 2, 2);
+    const mac_address HOST_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01);
+    const mac_address PEER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
+
+    TEST(IPv4AddressTests, ParsesDottedDecimal)
+    {
+        CHECK_EQUAL(0x0A00020FU, ipv4_address::from_string("10.0.2.15").value().value());
+        CHECK_TRUE(ipv4_address::from_string("255.255.255.255").value().is_broadcast());
+        CHECK_TRUE(ipv4_address::from_string("0.0.0.0").value().is_unspecified());
+        CHECK_EQUAL(0x01020304U, ipv4_address::from_string("001.002.003.004").value().value());
+        CHECK_EQUAL(static_cast<int>(minstd::simple_success_or_failure::SUCCESS),
+                    static_cast<int>(ipv4_address::from_string("10.0.2.15").result_code()));
+    }
+
+    TEST(IPv4AddressTests, RejectsMalformedText)
+    {
+        const char *nothing = nullptr;
+        const minstd::array<char, 9> unterminated = {'1', '0', '.', '0', '.', '2', '.', '1', '5'};
+
+        CHECK_FALSE(ipv4_address::from_string(minstd::string_view(nothing)));
+        CHECK_FALSE(ipv4_address::from_string(""));
+        CHECK_TRUE(ipv4_address::from_string(minstd::string_view(unterminated.data(), unterminated.size())).value() == HOST); //  read to the array's end, no further
+        CHECK_TRUE(ipv4_address::from_string(minstd::string_view(unterminated.data(), unterminated.size()).substr(0, 8)).value() == ipv4_address(10, 0, 2, 1));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2"));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2.15.1"));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2.256"));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2.1000"));
+        CHECK_FALSE(ipv4_address::from_string("10..2.15"));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2.15 "));
+        CHECK_FALSE(ipv4_address::from_string("-1.0.2.15"));
+        CHECK_FALSE(ipv4_address::from_string("a.b.c.d"));
+        CHECK_EQUAL(static_cast<int>(minstd::simple_success_or_failure::FAILURE),
+                    static_cast<int>(ipv4_address::from_string("a.b.c.d").result_code()));
+    }
+
+    TEST(IPv4AddressTests, ParsesPrefixNotation)
+    {
+        const ipv4_address::prefix_parse_result host = ipv4_address::from_prefix_string("10.0.2.15/24");
+        const ipv4_address::prefix_parse_result any = ipv4_address::from_prefix_string("0.0.0.0/0");
+
+        CHECK_TRUE(host.has_value());
+        CHECK_EQUAL(HOST.value(), host->ip_address_.value());
+        CHECK_EQUAL(24U, host->length_);
+        CHECK_TRUE(any.has_value());
+        CHECK_EQUAL(0U, any->length_);
+        CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15"));
+        CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/"));
+        CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/33"));
+        CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/24x"));
+    }
+
+    TEST(IPv4AddressTests, FormatsAsDottedDecimal)
+    {
+        STRCMP_EQUAL("10.0.2.15", HOST.to_string().c_str());
+        STRCMP_EQUAL("0.0.0.0", ipv4_address().to_string().c_str());
+        STRCMP_EQUAL("255.255.255.255", ipv4_address::broadcast().to_string().c_str());
+        STRCMP_EQUAL("192.168.100.9", ipv4_address(192, 168, 100, 9).to_string().c_str());
+        CHECK_EQUAL(ipv4_address::STRING_LENGTH, ipv4_address::broadcast().to_string().length());
+    }
+
+    TEST(IPv4AddressTests, SubnetArithmetic)
+    {
+        CHECK_EQUAL(0xFFFFFF00U, ipv4_address::netmask(24).value());
+        CHECK_EQUAL(0U, ipv4_address::netmask(0).value());
+        CHECK_EQUAL(0xFFFFFFFFU, ipv4_address::netmask(32).value());
+        CHECK_EQUAL(0xFFFFFFFCU, ipv4_address::netmask(30).value());
+
+        CHECK_TRUE(PEER.in_subnet(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 3, 2).in_subnet(HOST, 24));
+        CHECK_TRUE(ipv4_address(10, 0, 3, 2).in_subnet(HOST, 16));
+        CHECK_EQUAL(ipv4_address(10, 0, 2, 255).value(), HOST.subnet_broadcast(24).value());
+        CHECK_EQUAL(ipv4_address(10, 0, 2, 0).value(), HOST.network(24).value());
+        CHECK_EQUAL(ipv4_address(10, 0, 0, 0).value(), HOST.network(16).value());
+        CHECK_TRUE(ipv4_address(224, 0, 0, 1).is_multicast());
+        CHECK_FALSE(ipv4_address(223, 255, 255, 255).is_multicast());
+    }
+
+    TEST(IPv4AddressTests, OnlySubnetsUpToSlash30HaveANetworkAddressAndABroadcast)
+    {
+        const ipv4_address even(10, 0, 2, 14);
+        const ipv4_address odd(10, 0, 2, 15);
+
+        CHECK_TRUE(ipv4_address(10, 0, 2, 255).is_subnet_broadcast_of(HOST, 24));
+        CHECK_TRUE(ipv4_address(10, 0, 2, 0).is_network_or_broadcast_of(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 2, 0).is_subnet_broadcast_of(HOST, 24));
+        CHECK_FALSE(PEER.is_network_or_broadcast_of(HOST, 24));
+
+        CHECK_TRUE(odd.is_subnet_broadcast_of(even, 30) == (odd == even.subnet_broadcast(30)));
+        CHECK_TRUE(ipv4_address(10, 0, 2, 12).is_network_or_broadcast_of(even, 30));
+
+        //  A /31's two addresses are both hosts (RFC 3021); a /32's one is.
+
+        CHECK_FALSE(odd.is_subnet_broadcast_of(even, 31));
+        CHECK_FALSE(odd.is_network_or_broadcast_of(even, 31));
+        CHECK_FALSE(even.is_network_or_broadcast_of(odd, 31));
+        CHECK_FALSE(HOST.is_network_or_broadcast_of(HOST, 32));
+    }
+
+    TEST(IPv4AddressTests, AGatewayIsAnotherHostOnTheSubnetOrAnyOtherAddressForASlash32)
+    {
+        CHECK_TRUE(PEER.is_gateway_for(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 3, 1).is_gateway_for(HOST, 24));
+        CHECK_FALSE(HOST.is_gateway_for(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 2, 255).is_gateway_for(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 2, 0).is_gateway_for(HOST, 24));
+
+        CHECK_TRUE(ipv4_address(10, 0, 2, 14).is_gateway_for(HOST, 31));
+        CHECK_FALSE(PEER.is_gateway_for(HOST, 31));
+
+        CHECK_TRUE(PEER.is_gateway_for(HOST, 32));
+        CHECK_TRUE(ipv4_address(192, 0, 2, 1).is_gateway_for(HOST, 32));
+        CHECK_FALSE(HOST.is_gateway_for(HOST, 32));
+    }
+
+    TEST(InternetChecksumTests, MatchesRfc1071Example)
+    {
+        const minstd::array<uint8_t, 8> data = {0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7};
+
+        CHECK_EQUAL(0x220D, internet_checksum(data));
+    }
+
+    TEST(InternetChecksumTests, OddLengthPadsWithZero)
+    {
+        const minstd::array<uint8_t, 3> odd = {0x12, 0x34, 0x56};
+        const minstd::array<uint8_t, 4> even = {0x12, 0x34, 0x56, 0x00};
+
+        CHECK_EQUAL(internet_checksum(even), internet_checksum(odd));
+    }
+
+    TEST(InternetChecksumTests, DataWithItsChecksumSumsToZero)
+    {
+        const minstd::array<uint8_t, 20> header = {0x45, 0x00, 0x00, 0x54, 0x12, 0x34, 0x40, 0x00, 0x40, 0x01, 0x00, 0x00, 10, 0, 2, 15, 10, 0, 2, 2};
+        byte_buffer<sizeof(header)> data(header);
+
+        data.put_be16(10, internet_checksum(data.view()));
+
+        CHECK_EQUAL(0, internet_checksum(data.view()));
+        CHECK_EQUAL(0, checksum_finish(checksum_add(checksum_add(0, data.view().first(8)), data.view().subview(8))));
+    }
+
+    TEST(EthernetFrameTests, AReceivedFrameIsCutOffAtCapacity)
+    {
+        static minstd::array<uint8_t, ethernet_frame::CAPACITY + 1> received;
+
+        for (size_t i = 0; i < sizeof(received); i++)
+        {
+            received[i] = static_cast<uint8_t>(i);
+        }
+
+        CHECK_EQUAL(0U, ethernet_frame().length());
+        CHECK_EQUAL(ETHERNET_MIN_FRAME, ethernet_frame(byte_view(received).first(ETHERNET_MIN_FRAME)).length());
+
+        const ethernet_frame longest{byte_view(received)};
+
+        CHECK_EQUAL(ethernet_frame::CAPACITY, longest.length());
+        CHECK_TRUE(longest.bytes() == byte_view(received).first(ethernet_frame::CAPACITY));
+    }
+
+    TEST(ByteViewTests, FirstNeverReachesPastTheView)
+    {
+        const minstd::array<uint8_t, 4> bytes = {1, 2, 3, 4};
+        const byte_view view(bytes);
+
+        POINTERS_EQUAL(bytes.data(), view.data());
+        CHECK_EQUAL(4U, view.length());
+        CHECK_EQUAL(2U, view.first(2).length());
+        CHECK_EQUAL(4U, view.first(5).length());
+        POINTERS_EQUAL(bytes.data(), view.first(2).data());
+        CHECK_EQUAL(0U, byte_view().length());
+        CHECK_EQUAL(0U, byte_view().first(3).length());
+    }
+
+    TEST(ByteViewTests, ReadsPastTheEndGiveZeros)
+    {
+        const minstd::array<uint8_t, 4> bytes = {0x12, 0x34, 0x56, 0x78};
+        const byte_view view(bytes);
+
+        CHECK_EQUAL(0x78, view[3]);
+        CHECK_EQUAL(0, view[4]);
+        CHECK_EQUAL(0, view[SIZE_MAX]);
+        CHECK_EQUAL(0x1234, view.be16(0));
+        CHECK_EQUAL(0x7800, view.be16(3));
+        CHECK_EQUAL(0x12345678U, view.be32(0));
+        CHECK_EQUAL(0x56780000U, view.be32(2));
+        CHECK_EQUAL(0U, byte_view().be32(0));
+    }
+
+    TEST(ByteViewTests, SubviewsNeverReachPastTheView)
+    {
+        const minstd::array<uint8_t, 4> bytes = {1, 2, 3, 4};
+        const byte_view view(bytes);
+
+        CHECK_EQUAL(2U, view.subview(2).length());
+        CHECK_EQUAL(3, view.subview(2)[0]);
+        CHECK_EQUAL(1U, view.subview(1, 1).length());
+        CHECK_EQUAL(2U, view.subview(2, 100).length());
+        CHECK_TRUE(view.subview(4).empty());
+        CHECK_TRUE(view.subview(SIZE_MAX, SIZE_MAX).empty());
+    }
+
+    TEST(ByteViewTests, ANullPointerIsEmpty)
+    {
+        const uint8_t *nothing = nullptr;
+
+        CHECK_TRUE(byte_view(nothing, 100).empty());
+        CHECK_EQUAL(0, byte_view(nothing, 100)[0]);
+    }
+
+    TEST(ByteBufferTests, AppendsInOrderAndCutsOffWhatDoesNotFit)
+    {
+        const minstd::array<uint8_t, 4> tail = {0xC1, 0xC2, 0xC3, 0xC4};
+        byte_buffer<8> buffer;
+
+        CHECK_EQUAL(0U, buffer.length());
+        CHECK_EQUAL(8U, buffer.remaining());
+
+        buffer.append(0x01);
+        buffer.append_be16(0x0203);
+        buffer.append_be32(0x04050607);
+        buffer.append(byte_view(tail));
+        buffer.append_be32(0xFFFFFFFF);
+        buffer.append_zeros(100);
+
+        const minstd::array<uint8_t, 8> expected = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xC1};
+
+        CHECK_EQUAL(8U, buffer.length());
+        CHECK_EQUAL(0U, buffer.remaining());
+        CHECK_TRUE(buffer.view() == byte_view(expected));
+    }
+
+    TEST(ByteBufferTests, PutRewritesOnlyWhatWasWritten)
+    {
+        byte_buffer<8> buffer;
+
+        buffer.append_zeros(4);
+        buffer.put_be16(2, 0xABCD);
+        buffer.put_be16(3, 0x1111); //  would run past length()
+        buffer.put_be16(100, 0x1111);
+
+        const minstd::array<uint8_t, 4> expected = {0, 0, 0xAB, 0xCD};
+
+        CHECK_EQUAL(4U, buffer.length());
+        CHECK_TRUE(buffer.view() == byte_view(expected));
+    }
+
+    TEST(ByteBufferTests, CopiesCarryTheBytesInUse)
+    {
+        const minstd::array<uint8_t, 3> bytes = {7, 8, 9};
+        byte_buffer<16> original(bytes);
+        byte_buffer<16> copy(original);
+        byte_buffer<16> assigned;
+
+        assigned.append(0xEE);
+        assigned = original;
+        original.clear();
+
+        CHECK_TRUE(copy.view() == byte_view(bytes));
+        CHECK_TRUE(assigned.view() == byte_view(bytes));
+        CHECK_EQUAL(0U, original.length());
+    }
+
+    TEST(EthernetFrameTests, ConstructionWritesTheHeaderAndPadsToTheMinimum)
+    {
+        const minstd::array<uint8_t, 5> payload = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5};
+        ethernet_frame frame({.source_ = HOST_MAC, .destination_ = PEER_MAC}, ethernet_header::ETHERTYPE_ARP, byte_view(payload));
+
+        CHECK_EQUAL(ETHERNET_MIN_FRAME, frame.length());
+        CHECK_EQUAL(ethernet_header::ETHERTYPE_ARP, frame.ethertype());
+        CHECK_TRUE(frame.payload().first(sizeof(payload)) == byte_view(payload));
+
+        for (size_t i = ethernet_header::SIZE + sizeof(payload); i < ETHERNET_MIN_FRAME; i++)
+        {
+            CHECK_EQUAL(0, frame.bytes()[i]);
+        }
+
+        const ethernet_header::parse_result header = ethernet_header::parse(frame);
+
+        CHECK_TRUE(header.has_value());
+        CHECK_TRUE(header->destination() == PEER_MAC);
+        CHECK_TRUE(header->source() == HOST_MAC);
+        CHECK_EQUAL(ethernet_header::ETHERTYPE_ARP, header->ethertype());
+
+        CHECK_PARSE_ERROR(ethernet_header::parse_result_code::TOO_SHORT, ethernet_header::parse(frame.bytes().first(ethernet_header::SIZE - 1)));
+    }
+
+    TEST(EthernetFrameTests, LongPayloadsAreNotPaddedAndTheLongestIsCutOff)
+    {
+        static minstd::array<uint8_t, ETHERNET_MAX_PAYLOAD + 1> payload;
+
+        for (size_t i = 0; i < sizeof(payload); i++)
+        {
+            payload[i] = static_cast<uint8_t>(i * 7);
+        }
+
+        const link_addresses link = {.source_ = HOST_MAC, .destination_ = PEER_MAC};
+
+        CHECK_EQUAL(ethernet_header::SIZE + 100, ethernet_frame(link, ethernet_header::ETHERTYPE_IPV4, byte_view(payload).first(100)).length());
+
+        const ethernet_frame longest(link, ethernet_header::ETHERTYPE_IPV4, byte_view(payload));
+
+        CHECK_EQUAL(ETHERNET_MAX_FRAME, longest.length());
+        CHECK_TRUE(longest.payload() == byte_view(payload).first(ETHERNET_MAX_PAYLOAD));
+    }
+
+    TEST(ArpPacketTests, RoundTrips)
+    {
+        const arp_packet sent = {arp_packet_test_access::REQUEST, {.sender_mac_address_ = HOST_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = mac_address(), .target_ip_address_ = PEER}};
+        const ethernet_frame frame = sent.to_frame();
+
+        CHECK_EQUAL(ETHERNET_MIN_FRAME, frame.length()); //  trailing padding is ignored
+        CHECK_EQUAL(ethernet_header::ETHERTYPE_ARP, frame.ethertype());
+
+        const arp_packet::parse_result received = arp_packet::parse(frame);
+
+        CHECK_TRUE(received.has_value());
+        CHECK_EQUAL(arp_packet_test_access::REQUEST, received->operation());
+        CHECK_TRUE(received->sender_hardware() == HOST_MAC);
+        CHECK_EQUAL(HOST.value(), received->sender_address().value());
+        CHECK_TRUE(received->target_hardware() == mac_address());
+        CHECK_EQUAL(PEER.value(), received->target_address().value());
+    }
+
+    TEST(ArpPacketTests, RequestsAreBroadcastAndRepliesGoToTheTarget)
+    {
+        const arp_addresses addresses = {.sender_mac_address_ = HOST_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = PEER_MAC, .target_ip_address_ = PEER};
+        const ethernet_header request = ethernet_header::parse(arp_packet{arp_packet_test_access::REQUEST, addresses}.to_frame()).value();
+        const ethernet_header reply = ethernet_header::parse(arp_packet{arp_packet_test_access::REPLY, addresses}.to_frame()).value();
+
+        CHECK_TRUE(request.destination() == ETHERNET_BROADCAST);
+        CHECK_TRUE(request.source() == HOST_MAC);
+        CHECK_TRUE(reply.destination() == PEER_MAC);
+        CHECK_TRUE(reply.source() == HOST_MAC);
+    }
+
+    TEST(ArpPacketTests, NamesWhyAPacketIsRejected)
+    {
+        const arp_packet sent = {arp_packet_test_access::REPLY, {.sender_mac_address_ = HOST_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = PEER_MAC, .target_ip_address_ = PEER}};
+        const ethernet_frame frame = sent.to_frame();
+
+        struct corruption
+        {
+            size_t field;
+            arp_packet::parse_result_code error;
+        };
+
+        const minstd::array<corruption, 4> corruptions = {{
+            {1, arp_packet::parse_result_code::NOT_ETHERNET},
+            {3, arp_packet::parse_result_code::NOT_IPV4},
+            {4, arp_packet::parse_result_code::BAD_ADDRESS_LENGTHS}, //  the hardware address length
+            {5, arp_packet::parse_result_code::BAD_ADDRESS_LENGTHS}, //  the protocol address length
+        }};
+
+        CHECK_PARSE_ERROR(arp_packet::parse_result_code::TOO_SHORT,
+                          arp_packet::parse(ethernet_frame(frame.bytes().first(ethernet_header::SIZE + arp_packet_test_access::SIZE - 1))));
+
+        frame_editor not_arp(frame);
+
+        not_arp.set_be16(ethernet_header::ETHERTYPE_OFFSET, ethernet_header::ETHERTYPE_IPV4);
+        CHECK_PARSE_ERROR(arp_packet::parse_result_code::NOT_ARP, arp_packet::parse(not_arp.frame()));
+
+        for (const auto &corruption : corruptions)
+        {
+            frame_editor corrupted(frame);
+
+            corrupted.flip(ethernet_header::SIZE + corruption.field, 0x01);
+            CHECK_PARSE_ERROR(corruption.error, arp_packet::parse(corrupted.frame()));
+        }
+    }
+
+    TEST(ArpCacheTests, ResolvesAndLooksUp)
+    {
+        arp_cache cache;
+
+        CHECK_FALSE(cache.lookup(PEER, 0).has_value());
+        CHECK_TRUE(cache.resolve(PEER, 0));
+        CHECK_FALSE(cache.resolve(PEER, 10));
+        CHECK_FALSE(cache.lookup(PEER, 10).has_value());
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, 20, false));
+        CHECK_TRUE(cache.lookup(PEER, 30).has_value());
+        CHECK_TRUE(cache.lookup(PEER, 30).value() == PEER_MAC);
+        CHECK_FALSE(cache.update(PEER, PEER_MAC, 40, false));
+    }
+
+    TEST(ArpCacheTests, CreatesOnlyWhenAsked)
+    {
+        arp_cache cache;
+
+        CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, false));
+        CHECK_FALSE(cache.lookup(PEER, 0).has_value());
+        CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, true));
+        CHECK_TRUE(cache.lookup(PEER, 0).has_value());
+    }
+
+    TEST(ArpCacheTests, EntriesExpire)
+    {
+        arp_cache cache;
+
+        cache.update(PEER, PEER_MAC, 1000, true);
+
+        CHECK_EQUAL(1000 + arp_cache_test_access::LIFETIME_MS, cache.next_deadline());
+        CHECK_TRUE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS - 1).has_value());
+        CHECK_FALSE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS).has_value());
+        CHECK_TRUE(cache.resolve(PEER, 1000 + arp_cache_test_access::LIFETIME_MS));
+    }
+
+    TEST(ArpCacheTests, RetriesThenFails)
+    {
+        arp_cache cache;
+        uint32_t requests = 0;
+        uint32_t failures = 0;
+        uint64_t now = 0;
+
+        cache.resolve(PEER, now);
+
+        for (; now <= 10 * arp_cache_test_access::RETRY_MS; now += arp_cache_test_access::RETRY_MS / 4)
+        {
+            cache.poll(now, [&](ipv4_address address)
+                       { requests++; CHECK_EQUAL(PEER.value(), address.value()); },
+                       [&](ipv4_address address)
+                       { failures++; CHECK_EQUAL(PEER.value(), address.value()); });
+        }
+
+        CHECK_EQUAL(arp_cache_test_access::MAX_REQUESTS - 1, requests);
+        CHECK_EQUAL(1U, failures);
+        CHECK_EQUAL(arp_cache_test_access::NO_DEADLINE, cache.next_deadline());
+    }
+
+    TEST(ArpCacheTests, EvictsTheLeastRecentlyUsedWhenFull)
+    {
+        arp_cache cache;
+
+        for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
+        {
+            cache.update(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), PEER_MAC, i, true);
+        }
+
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 50).has_value()); //  now the most recently used
+
+        cache.update(ipv4_address(10, 0, 2, 200), PEER_MAC, 60, true);
+
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 70).has_value());
+        CHECK_FALSE(cache.lookup(ipv4_address(10, 0, 2, 101), 70).has_value());
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 200), 70).has_value());
+    }
+
+    const link_addresses HOST_TO_PEER = {.source_ = HOST_MAC, .destination_ = PEER_MAC};
+
+    //  An IPv4 datagram from HOST to 'destination' carrying 'contents', in a frame.
+
+    ethernet_frame IPv4Frame(uint8_t protocol, byte_view contents, ipv4_address destination = PEER)
+    {
+        return ipv4_datagram(protocol, {.source_ = HOST, .destination_ = destination}, 0x1234, {.data_ = contents}).to_frame(HOST_TO_PEER);
+    }
+
+    //  The same, carrying 'length' zeros.
+
+    ethernet_frame IPv4Frame(uint8_t protocol, size_t length)
+    {
+        static const minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> zeros = {};
+
+        return IPv4Frame(protocol, byte_view(zeros).first(length));
+    }
+
+    constexpr size_t IP = frame_editor::IP;
+
+    TEST(IPv4HeaderTests, RoundTrips)
+    {
+        const ethernet_frame frame = IPv4Frame(ipv4_header::PROTOCOL_ICMP, 8);
+
+        CHECK_EQUAL(ETHERNET_MIN_FRAME, frame.length()); //  link padding past the datagram
+        CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, frame.ethertype());
+        CHECK_EQUAL(0, internet_checksum(frame.payload().first(ipv4_header::SIZE)));
+
+        const ipv4_header::parse_result header = ipv4_header::parse(frame);
+
+        CHECK_TRUE(header.has_value());
+        CHECK_EQUAL(ipv4_header::SIZE, header->header_length());
+        CHECK_EQUAL(ipv4_header::SIZE + 8, header->total_length());
+        CHECK_EQUAL(0x1234, header->identification());
+        CHECK_EQUAL(ipv4_header::PROTOCOL_ICMP, header->protocol());
+        CHECK_EQUAL(ipv4_header::DEFAULT_TTL, header->ttl());
+        CHECK_EQUAL(HOST.value(), header->source().value());
+        CHECK_EQUAL(PEER.value(), header->destination().value());
+        CHECK_FALSE(header->is_fragment());
+        POINTERS_EQUAL(frame.payload().subview(ipv4_header::SIZE).data(), header->payload().data());
+        CHECK_EQUAL(8U, header->payload().length());
+    }
+
+    TEST(IPv4HeaderTests, AnEmptyDatagramIsJustTheHeader)
+    {
+        const ipv4_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1, {});
+
+        CHECK_EQUAL(ipv4_header::SIZE, datagram.length());
+
+        const ipv4_header::parse_result header = ipv4_header::parse(datagram.to_frame(HOST_TO_PEER));
+
+        CHECK_TRUE(header.has_value());
+        CHECK_TRUE(header->payload().empty());
+    }
+
+    TEST(IPv4HeaderTests, ContentsFollowTheHeaderAndTheLongestAreCutOff)
+    {
+        static minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> data;
+        const minstd::array<uint8_t, 4> transport = {0xC1, 0xC2, 0xC3, 0xC4};
+
+        for (size_t i = 0; i < data.size(); i++)
+        {
+            data[i] = static_cast<uint8_t>(i * 3);
+        }
+
+        const ipv4_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1,
+                                     {.header_ = byte_view(transport), .data_ = byte_view(data)});
+        const byte_view carried = datagram.bytes().subview(ipv4_header::SIZE);
+
+        CHECK_EQUAL(ipv4_datagram::CAPACITY, datagram.length());
+        CHECK_TRUE(carried.first(sizeof(transport)) == byte_view(transport));
+        CHECK_TRUE(carried.subview(sizeof(transport)) == byte_view(data).first(ipv4_datagram::MAX_CONTENTS - sizeof(transport)));
+
+        const ipv4_header::parse_result header = ipv4_header::parse(datagram.to_frame(HOST_TO_PEER));
+
+        CHECK_TRUE(header.has_value());
+        CHECK_EQUAL(ipv4_datagram::CAPACITY, header->total_length());
+    }
+
+    TEST(IPv4HeaderTests, RejectsEachMalformation)
+    {
+        frame_editor frame;
+
+        auto parse = [&](size_t length)
+        {
+            frame.set_length(ethernet_header::SIZE + length);
+            return ipv4_header::parse(frame.frame());
+        };
+
+        auto fresh = [&]()
+        { frame = frame_editor(IPv4Frame(ipv4_header::PROTOCOL_UDP, 20)); };
+
+        fresh();
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::TOO_SHORT, parse(19));
+
+        fresh();
+        frame.set_be16(ethernet_header::ETHERTYPE_OFFSET, ethernet_header::ETHERTYPE_ARP);
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::NOT_IPV4, parse(40));
+
+        fresh();
+        frame.set(IP, 0x65);
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_VERSION, parse(40));
+
+        fresh();
+        frame.set(IP, 0x44);
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_HEADER_LENGTH, parse(40));
+
+        fresh();
+        frame.set(IP, 0x4F); //  60 bytes of header in 40
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_HEADER_LENGTH, parse(40));
+
+        fresh();
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_TOTAL_LENGTH, parse(39));
+
+        fresh();
+        frame.set_be16(IP + 2, 19);
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_TOTAL_LENGTH, parse(40));
+
+        fresh();
+        frame.flip(IP + 15, 0x01);
+        CHECK_PARSE_ERROR(ipv4_header::parse_result_code::BAD_CHECKSUM, parse(40));
+    }
+
+    TEST(IPv4HeaderTests, AcceptsOptionsAndPadding)
+    {
+        frame_editor edited;
+
+        edited.set_be16(ethernet_header::ETHERTYPE_OFFSET, ethernet_header::ETHERTYPE_IPV4);
+        edited.set_length(ethernet_header::SIZE + ipv4_header::SIZE + 4 + 8 + 10);
+        edited.set(IP, 0x46); //  one word of options
+        edited.set_be16(IP + 2, ipv4_header::SIZE + 4 + 8);
+        edited.set(IP + 8, 64);
+        edited.set(IP + 9, ipv4_header::PROTOCOL_ICMP);
+        edited.set_be32(IP + 12, HOST.value());
+        edited.set_be32(IP + 16, PEER.value());
+        edited.set_be32(IP + 20, 0x01010101); //  no-op options
+        edited.set(IP + 24, 0xEE);
+        edited.reseal_ipv4(ipv4_header::SIZE + 4);
+
+        const ethernet_frame frame = edited.frame();
+        const ipv4_header::parse_result header = ipv4_header::parse(frame);
+
+        CHECK_TRUE(header.has_value());
+        CHECK_EQUAL(24U, header->header_length());
+        CHECK_EQUAL(32U, header->total_length());
+        CHECK_EQUAL(0xEE, header->payload()[0]);       //  past the options
+        CHECK_EQUAL(8U, header->payload().length());  //  short of the padding
+    }
+
+    TEST(IPv4HeaderTests, FragmentsAreRecognised)
+    {
+        auto with_fragment = [&](uint16_t fragment)
+        {
+            frame_editor frame(IPv4Frame(ipv4_header::PROTOCOL_UDP, 0));
+
+            frame.set_be16(IP + 6, fragment);
+            frame.reseal_ipv4();
+            return ipv4_header::parse(frame.frame()).value();
+        };
+
+        CHECK_TRUE(with_fragment(0x2000).is_fragment());  //  more fragments
+        CHECK_TRUE(with_fragment(0x0010).is_fragment());  //  an offset
+        CHECK_FALSE(with_fragment(0x4000).is_fragment()); //  don't fragment alone
+        CHECK_EQUAL(0x4000, with_fragment(0x4000).fragment());
+    }
+
+    TEST(IcmpTests, EchoRoundTrips)
+    {
+        minstd::array<uint8_t, 16> payload{};
+
+        for (uint32_t i = 0; i < payload.size(); i++)
+        {
+            payload[i] = static_cast<uint8_t>(0xA0 + i);
+        }
+
+        const ipv4_datagram datagram = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
+                                                              {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E01, .sequence_ = 7},
+                                                              byte_view(payload));
+
+        CHECK_EQUAL(ipv4_header::SIZE + icmp_message::HEADER_SIZE + sizeof(payload), datagram.length());
+
+        const ethernet_frame frame = datagram.to_frame(HOST_TO_PEER);
+        const icmp_message::parse_result message = icmp_message::parse(ipv4_header::parse(frame).value());
+
+        CHECK_TRUE(message.has_value());
+        CHECK_EQUAL(icmp_message::ECHO_REQUEST, message->type());
+        CHECK_EQUAL(0x5E01, message->identifier());
+        CHECK_EQUAL(7, message->sequence());
+        CHECK_EQUAL(sizeof(payload), message->payload().length());
+        CHECK_TRUE(message->payload() == byte_view(payload));
+    }
+
+    TEST(IcmpTests, RejectsShortCorruptOrOtherMessages)
+    {
+        const minstd::array<uint8_t, 4> data = {1, 2, 3, 4};
+        const ipv4_datagram echo = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
+                                                          {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 1, .sequence_ = 2}, byte_view(data));
+        const byte_view message = echo.bytes().subview(ipv4_header::SIZE);
+
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::NOT_ICMP,
+                          icmp_message::parse(ipv4_header::parse(IPv4Frame(ipv4_header::PROTOCOL_UDP, message)).value()));
+
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::TOO_SHORT,
+                          icmp_message::parse(ipv4_header::parse(IPv4Frame(ipv4_header::PROTOCOL_ICMP, message.first(icmp_message::HEADER_SIZE - 1))).value()));
+
+        frame_editor frame(IPv4Frame(ipv4_header::PROTOCOL_ICMP, message));
+
+        CHECK_TRUE(icmp_message::parse(ipv4_header::parse(frame.frame()).value()).has_value());
+        frame.flip(IP + ipv4_header::SIZE + icmp_message::HEADER_SIZE + 1, 0x40);
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::BAD_CHECKSUM, icmp_message::parse(ipv4_header::parse(frame.frame()).value()));
+    }
+
+    //  An error message from PEER quoting 'quoted', in 'frame', which it points into.
+
+    icmp_message ErrorQuoting(ethernet_frame &frame, byte_view quoted)
+    {
+        byte_buffer<icmp_message::HEADER_SIZE> header;
+
+        header.append(icmp_message::DESTINATION_UNREACHABLE);
+        header.append_zeros(icmp_message::HEADER_SIZE - 1);
+        header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
+
+        frame = ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = PEER, .destination_ = HOST}, 2,
+                              {.header_ = header.view(), .data_ = quoted})
+                    .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
+
+        return icmp_message::parse(ipv4_header::parse(frame).value()).value();
+    }
+
+    TEST(IcmpTests, QuoteNamesTheEchoThatFailed)
+    {
+        ethernet_frame error;
+        const ipv4_datagram original = icmp_echo_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                              {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E03, .sequence_ = 42}, {});
+
+        minstd::array<uint8_t, ipv4_header::SIZE + icmp_message::HEADER_SIZE> quoted{};
+
+        CHECK_EQUAL(sizeof(quoted), original.length());
+        memcpy(quoted.data(), original.bytes().data(), quoted.size());
+
+        const icmp_quote::parse_result quote = icmp_quote::parse(ErrorQuoting(error, byte_view(quoted)));
+
+        CHECK_TRUE(quote.has_value());
+        CHECK_TRUE(quote->echo_request());
+        CHECK_EQUAL(HOST.value(), quote->source().value());
+        CHECK_EQUAL(ipv4_address(192, 0, 2, 1).value(), quote->destination().value());
+        CHECK_EQUAL(0x5E03, quote->identifier());
+        CHECK_EQUAL(42, quote->sequence());
+
+        CHECK_PARSE_ERROR(icmp_quote::parse_result_code::TOO_SHORT, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted).first(sizeof(quoted) - 1))));
+
+        quoted[9] = ipv4_header::PROTOCOL_UDP;
+
+        const icmp_quote::parse_result udp_quote = icmp_quote::parse(ErrorQuoting(error, byte_view(quoted)));
+
+        CHECK_TRUE(udp_quote.has_value());
+        CHECK_FALSE(udp_quote->echo_request());
+
+        quoted[0] = 0x65;
+        CHECK_PARSE_ERROR(icmp_quote::parse_result_code::NOT_IPV4, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
+        quoted[0] = 0x44;
+        CHECK_PARSE_ERROR(icmp_quote::parse_result_code::BAD_HEADER_LENGTH, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
+    }
+} // namespace

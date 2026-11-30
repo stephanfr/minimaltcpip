@@ -29,11 +29,6 @@ namespace
     };
 
     constexpr echo_data ECHO_DATA;
-
-    bool is_unicast(ipv4_address address)
-    {
-        return !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast();
-    }
 } // namespace
 
 static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
@@ -292,47 +287,36 @@ network_stack::neighbours_result network_stack::neighbours(const network_interfa
     return bindings_[*index].neighbours_;
 }
 
-//  Without an address yet, only the limited broadcast reaches us: DHCP's servers broadcast to a client that asks.
+interface_configurations network_stack::configurations() const
+{
+    interface_configurations configurations;
+
+    for (uint32_t i = 0; i < MAX_BINDINGS; i++)
+    {
+        if (bindings_[i].bound())
+        {
+            configurations[i] = bindings_[i].config_;
+        }
+    }
+
+    return configurations;
+}
+
+classify_context network_stack::context_for(uint32_t binding) const
+{
+    const network_interface &nic = bindings_[binding].nic();
+
+    return {.binding_ = binding, .hardware_ = nic.address(), .mtu_ = nic.mtu(), .configurations_ = configurations()};
+}
 
 bool network_stack::is_ours(const binding_record &binding, ipv4_address destination) const
 {
-    const configuration &configuration = binding.config_;
-
-    if (configuration.ip_address_.is_unspecified())
-    {
-        return destination.is_broadcast();
-    }
-
-    return (destination == configuration.ip_address_) || destination.is_broadcast() ||
-           destination.is_subnet_broadcast_of(configuration.ip_address_, configuration.prefix_length_);
+    return frame_classifier::is_ours(binding.config_, destination);
 }
-
-//  A broadcast, network or loopback source, or one of ours, is forged or looped: an answer to it would go to a whole
-//      subnet, or back to us.
 
 bool network_stack::is_valid_source(ipv4_address source) const
 {
-    if (!is_unicast(source) || ((source.value() >> 24) == 127))
-    {
-        return false;
-    }
-
-    for (const binding_record &binding : bindings_)
-    {
-        const configuration &configuration = binding.config_;
-
-        if (!binding.bound() || configuration.ip_address_.is_unspecified())
-        {
-            continue;
-        }
-
-        if ((source == configuration.ip_address_) || source.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_))
-        {
-            return false;
-        }
-    }
-
-    return true;
+    return frame_classifier::is_valid_source(configurations(), source);
 }
 
 //  A host this stack can reach: not unspecified, multicast or loopback, nor one of ours, as there is no loopback

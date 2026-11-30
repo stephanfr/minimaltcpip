@@ -20,6 +20,7 @@
 #include "net/dhcp.h"
 #include "net/dns.h"
 #include "net/ethernet.h"
+#include "net/frame_classifier.h"
 #include "net/frame_dispatcher.h"
 #include "net/icmp.h"
 #include "net/interface_configuration.h"
@@ -572,6 +573,12 @@ private:
 	index_result               find( const network_interface&        interface ) const;
 
 	index_result               claim( network_interface&        interface );
+
+	//  Every binding's configuration in use.
+	
+	interface_configurations   configurations() const;
+
+	classify_context           context_for( uint32_t        binding ) const;
 
 	bool                       is_ours( const binding_record&        binding,
                                         ipv4_address                 destination ) const;

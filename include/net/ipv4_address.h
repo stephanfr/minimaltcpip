@@ -18,6 +18,7 @@ struct ipv4_prefix;
 class ipv4_address
 {
 public:
+
     static constexpr size_t STRING_LENGTH = 15; //  "255.255.255.255"
     static constexpr uint32_t MAX_BROADCAST_PREFIX = 30; //  the longest whose subnet has its own address and a broadcast
 
@@ -28,18 +29,15 @@ public:
 
     constexpr ipv4_address() noexcept
         : value_(0)
-    {
-    }
+    {}
 
     constexpr explicit ipv4_address(uint32_t value) noexcept
         : value_(value)
-    {
-    }
+    {}
 
     constexpr ipv4_address(uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept
         : value_((static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(c) << 8) | d)
-    {
-    }
+    {}
 
     static constexpr ipv4_address broadcast() noexcept
     {
@@ -128,6 +126,11 @@ public:
 private:
     uint32_t value_;
 };
+
+constexpr bool is_unicast(ipv4_address address) noexcept
+{
+    return !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast();
+}
 
 struct ipv4_prefix
 {

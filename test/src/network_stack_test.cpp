@@ -13,6 +13,7 @@
 #include "net/ipv4.h"
 #include "net/network_stack.h"
 #include "network_stack_test_access.h"
+#include "stack_test_support.h"
 
 #include <array>
 #include <string.h>
@@ -278,6 +279,11 @@ namespace
     {
         network_stack stack;
         FakeInterface nic{HOST_MAC};
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
     };
 
     TEST_GROUP(NetworkStackTests)
@@ -296,6 +302,11 @@ namespace
             configuration.gateway_ip_address_ = PEER;
 
             now = BindChecked(stack, nic, configuration, now);
+        }
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
         }
 
         //  Answers the stack's ARP request for 'address' as 'mac'.
@@ -337,6 +348,11 @@ namespace
             configuration.prefix_length_ = 24;
             BindChecked(stack, nic, configuration, 0);
         }
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
     };
 
     //  A static address another host may already have, or claim later.
@@ -345,6 +361,53 @@ namespace
     {
         network_stack stack;
         FakeInterface nic{HOST_MAC};
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
+    };
+
+    //  Who completed, and with what.
+
+    TEST_GROUP(NetworkStackCompletionTests)
+    {
+        network_stack stack;
+        FakeInterface nic{HOST_MAC};
+        network_stack::configuration configuration;
+        uint64_t now = 0;
+
+        void setup() override
+        {
+            configuration.ip_address_ = HOST;
+            configuration.prefix_length_ = 24;
+            configuration.gateway_ip_address_ = PEER;
+
+            now = BindChecked(stack, nic, configuration, 0);
+            take_completions(stack);
+        }
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
+
+        control_block_id Binding()
+        {
+            return network_stack_test_access::binding_id(stack, 0);
+        }
+
+        void FeedDatagram(uint16_t port)
+        {
+            const minstd::array<uint8_t, 1> payload = {1};
+
+            stack.input(nic, udp_datagram_for({.source_ = PEER, .destination_ = HOST}, 1, {.source_ = 9000, .destination_ = port}, byte_view(payload)).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
+        }
+
+        void FeedClaim(uint64_t at)
+        {
+            stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, {.sender_mac_address_ = INTRUDER_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = mac_address(), .target_ip_address_ = HOST}), at);
+        }
     };
 
     TEST_GROUP(NetworkStackStaticAddressTests)
@@ -358,6 +421,11 @@ namespace
             configuration.ip_address_ = HOST;
             configuration.prefix_length_ = 24;
             configuration.gateway_ip_address_ = PEER;
+        }
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
         }
 
         void Feed(const arp_addresses &addresses, uint64_t now, uint16_t operation = arp_packet_test_access::REQUEST)
@@ -425,6 +493,172 @@ namespace
         });
 
         CHECK_EQUAL(stack_statistics::SIZE, visits);
+    }
+
+    TEST(NetworkStackStatisticsTests, CounterChangesAreCheckedAgainstASnapshot)
+    {
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+
+        CHECK_TRUE(stack.bind(nic, configuration, 0));
+
+        const counter_values before_probe = counter_snapshot(stack);
+
+        check_counter_changes(before_probe, stack);
+
+        stack.poll(stack.next_deadline());
+        check_counter_changes(before_probe, stack, counter_change{Counter::ARP_PROBES_SENT});
+
+        //  From a snapshot whose counters aren't all zero, each moving by more than one.
+
+        const uint64_t now = stack.next_deadline();
+        const counter_values before_requests = counter_snapshot(stack);
+
+        stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now);
+        stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now);
+        check_counter_changes(before_requests, stack, counter_change{Counter::FRAMES_RECEIVED, 2},
+                              counter_change{Counter::ARP_RECEIVED, 2});
+    }
+
+    TEST(NetworkStackCompletionTests, TheCounterMovesEvenWhenTheQueueIsFull)
+    {
+        for (uint32_t i = 0; i < 2 * network_stack_limits::COMPLETION_CAPACITY; i++)
+        {
+            const uint32_t before = stack.completions();
+            const network_stack::echo_handle echo = Started(stack.start_echo(HOST, 1, 0, now));
+
+            CHECK_EQUAL(before + 1, stack.completions());
+
+            stack.finish_echo(echo);
+            CHECK_EQUAL(before + 1, stack.completions());
+        }
+
+        CHECK_EQUAL(static_cast<int>(network_stack::take_completion_result_code::OVERFLOWED),
+                    static_cast<int>(stack.take_completion().result_code()));
+    }
+
+    TEST(NetworkStackCompletionTests, AnEchoSettlesOnce)
+    {
+        const network_stack::echo_handle echo = Started(stack.start_echo(HOST, 1, 0, now));
+
+        CHECK_EQUAL(static_cast<int>(EchoState::BAD_DESTINATION), static_cast<int>(stack.echo(echo).state_));
+        check_only_completion(stack, echo.id(), completion_event::SETTLED);
+
+        stack.finish_echo(echo);
+        check_no_completions(stack);
+    }
+
+    TEST(NetworkStackCompletionTests, ALookupSettlesOnce)
+    {
+        const network_stack::lookup_handle lookup = Started(stack.start_lookup("a..b", now));
+
+        check_only_completion(stack, lookup.id(), completion_event::SETTLED);
+
+        stack.finish_lookup(lookup);
+        check_no_completions(stack);
+    }
+
+    TEST(NetworkStackCompletionTests, ASocketReceivesOnlyWhenItWasEmpty)
+    {
+        const network_stack::udp_socket_handle other = Started(stack.open_udp(5001));
+        const network_stack::udp_socket_handle socket = Started(stack.open_udp(5000));
+
+        CHECK_FALSE(other.id() == socket.id());
+
+        for (uint32_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
+        {
+            FeedDatagram(5000);
+        }
+
+        check_only_completion(stack, socket.id(), completion_event::RECEIVED);
+
+        //  Dropped, as the queue is full.
+
+        FeedDatagram(5000);
+        check_no_completions(stack);
+
+        for (uint32_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
+        {
+            CHECK_TRUE(stack.receive_udp(socket).has_value());
+        }
+
+        FeedDatagram(5000);
+        check_only_completion(stack, socket.id(), completion_event::RECEIVED);
+    }
+
+    TEST(NetworkStackCompletionTests, ASocketReportsEachError)
+    {
+        const network_stack::udp_socket_handle other = Started(stack.open_udp(5001));
+        const network_stack::udp_socket_handle socket = Started(stack.open_udp(5000));
+        const ipv4_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = 5000, .destination_ = 7}, byte_view());
+        const ethernet_frame error = icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
+                                                             {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, sent.bytes())
+                                         .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
+
+        CHECK_FALSE(other.id() == socket.id());
+
+        for (uint32_t i = 0; i < 2; i++)
+        {
+            stack.input(nic, error, now);
+            check_only_completion(stack, socket.id(), completion_event::ERROR_REPORTED);
+        }
+    }
+
+    TEST(NetworkStackCompletionTests, AStaticAddressChangesWhenClaimedSuspendedAndLost)
+    {
+        //  Suspended by the link coming up again, then claimed once checked.
+
+        nic.ComeUp();
+        stack.poll(++now);
+        check_only_completion(stack, Binding(), completion_event::ADDRESS_CHANGED);
+
+        for (uint32_t poll = 0; poll < address_claim_test_access::PROBE_NUM + 1; poll++)
+        {
+            check_no_completions(stack);
+            now = stack.next_deadline();
+            stack.poll(now);
+        }
+
+        CHECK_EQUAL(static_cast<int>(AddressState::IN_USE), static_cast<int>(StatusOf(stack, nic)));
+        check_only_completion(stack, Binding(), completion_event::ADDRESS_CHANGED);
+
+        //  Defended, then lost.
+
+        FeedClaim(now + 1);
+        check_no_completions(stack);
+        FeedClaim(now + 2);
+        check_only_completion(stack, Binding(), completion_event::ADDRESS_CHANGED);
+        CHECK_EQUAL(static_cast<int>(AddressState::CONFLICT), static_cast<int>(StatusOf(stack, nic)));
+    }
+
+    TEST(NetworkStackCompletionTests, AConflictFoundWhileProbingChangesTheAddress)
+    {
+        CHECK_TRUE(stack.bind(nic, configuration, now));
+        stack.poll(stack.next_deadline());
+        check_no_completions(stack);
+
+        FeedClaim(now + 1500);
+        check_only_completion(stack, Binding(), completion_event::ADDRESS_CHANGED);
+    }
+
+    TEST(NetworkStackCompletionTests, ABindingsIdChangesWithEachUse)
+    {
+        const control_block_id first = Binding();
+
+        CHECK_TRUE(first.generation_ != 0);
+        CHECK_TRUE(stack.bind(nic, configuration, now));
+
+        const control_block_id second = Binding();
+
+        CHECK_TRUE(stack.unbind(nic, now));
+
+        const control_block_id unbound = Binding();
+
+        CHECK_FALSE(first == second);
+        CHECK_FALSE(second == unbound);
+        CHECK_FALSE(first == unbound);
     }
 
     TEST(NetworkStackConfigurationTests, RejectsAddressesThatCannotBeAHost)
@@ -592,7 +826,7 @@ namespace
         CHECK_EQUAL(1, message->sequence());
         CHECK_EQUAL(56U, message->payload().length());
 
-        const uint32_t completions = stack.completions();
+        take_completions(stack);
 
         now += 3;
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 1, 56), now);
@@ -602,7 +836,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(status.state_));
         CHECK_EQUAL(PEER.value(), status.responder_.value());
         CHECK_EQUAL(3U, status.answered_ms_ - status.sent_ms_);
-        CHECK_EQUAL(completions + 1, stack.completions());
+        check_only_completion(stack, slot.id(), completion_event::SETTLED);
         CHECK_EQUAL(1U, Count(Counter::ICMP_ECHO_REPLIES));
         CHECK_EQUAL(1U, Count(Counter::IP_SENT));
 
@@ -635,10 +869,19 @@ namespace
 
         CHECK_TRUE(message.has_value());
 
-        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 6, 8), now);
-        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier() + 1, 5, 8), now);
-        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 9), now);
-        stack.input(nic, IcmpFrame(ipv4_address(10, 0, 2, 3), HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 8), now);
+        auto feed_unmatched = [&](const ethernet_frame &input_frame)
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            stack.input(nic, input_frame, now);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::ICMP_RECEIVED});
+        };
+
+        feed_unmatched(IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 6, 8));
+        feed_unmatched(IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier() + 1, 5, 8));
+        feed_unmatched(IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 9));
+        feed_unmatched(IcmpFrame(ipv4_address(10, 0, 2, 3), HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 8));
 
         CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
         CHECK_EQUAL(0U, Count(Counter::ICMP_ECHO_REPLIES));
@@ -646,11 +889,17 @@ namespace
 
     TEST(NetworkStackTests, AnswersArpRequestsForItsAddressOnly)
     {
+        counter_values before = counter_snapshot(stack);
+
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, {.sender_mac_address_ = PEER_MAC, .sender_ip_address_ = PEER, .target_mac_address_ = mac_address(), .target_ip_address_ = ipv4_address(10, 0, 2, 77)}), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED});
 
         CHECK_EQUAL(0U, nic.Pending());
 
+        before = counter_snapshot(stack);
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED},
+                              counter_change{Counter::ARP_REPLIES_SENT});
 
         const FakeInterface::take_result sent = nic.Take();
 
@@ -797,8 +1046,16 @@ namespace
     {
         LearnPeer();
 
+        counter_values before = counter_snapshot(stack);
+
         stack.input(nic, IcmpFrame(PEER, ipv4_address(10, 0, 2, 255), icmp_message::ECHO_REQUEST, 1, 1, 8), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED});
+
+        before = counter_snapshot(stack);
         stack.input(nic, IcmpFrame(PEER, ipv4_address::broadcast(), icmp_message::ECHO_REQUEST, 1, 2, 8), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED});
 
         CHECK_EQUAL(0U, nic.Pending());
         CHECK_EQUAL(2U, Count(Counter::ICMP_RECEIVED));
@@ -834,18 +1091,25 @@ namespace
 
     TEST(NetworkStackTests, UnansweredArpRetriesThenFailsTheEcho)
     {
+        counter_values before = counter_snapshot(stack);
         const network_stack::echo_handle slot = Started(stack.start_echo(SILENT, 1, 0, now));
-        const uint32_t completions = stack.completions();
+
+        check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT});
+
+        take_completions(stack);
 
         CHECK_EQUAL(now + arp_cache_test_access::RETRY_MS, stack.next_deadline());
+
+        before = counter_snapshot(stack);
 
         for (uint64_t t = now; t <= now + 5 * arp_cache_test_access::RETRY_MS; t += 100)
         {
             stack.poll(t);
         }
 
+        check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT, arp_cache_test_access::MAX_REQUESTS - 1}, counter_change{Counter::ARP_FAILURES},
+                              counter_change{Counter::HELD_FRAMES_DROPPED});
         CHECK_EQUAL(arp_cache_test_access::MAX_REQUESTS, nic.Pending());
-
 
         while (nic.Pending() > 0)
         {
@@ -855,7 +1119,7 @@ namespace
         }
 
         CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(stack.echo(slot).state_));
-        CHECK_EQUAL(completions + 1, stack.completions());
+        check_only_completion(stack, slot.id(), completion_event::SETTLED);
         CHECK_EQUAL(1U, Count(Counter::ARP_FAILURES));
         CHECK_EQUAL(1U, Count(Counter::HELD_FRAMES_DROPPED));
         CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
@@ -890,7 +1154,11 @@ namespace
         const network_stack::echo_handle slot = Started(stack.start_echo(REMOTE, 3, 0, now));
         const FakeInterface::take_result sent = nic.Take();
 
+        const counter_values before = counter_snapshot(stack);
+
         stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, 1, *sent), now + 1);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
 
         const network_stack::echo_status status = stack.echo(slot);
 
@@ -906,7 +1174,11 @@ namespace
         minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_HELD_FRAMES + 1> slots;
         for (uint32_t i = 0; i <= network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
+            const uint64_t dropped = (i < network_stack_test_access::MAX_HELD_FRAMES) ? 0 : 1;
+            const counter_values before = counter_snapshot(stack);
+
             slots[i] = Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), 1, 0, now));
+            check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED, dropped});
         }
 
         for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
@@ -1153,7 +1425,8 @@ namespace
         CHECK_EQUAL(0U, nic.Pending());
         CHECK_EQUAL(static_cast<int>(EchoState::NO_ROUTE), static_cast<int>(stack.echo(Started(stack.start_echo(PEER, 1, 0, 0))).state_));
 
-        const uint32_t completions = stack.completions();
+        take_completions(stack);
+
         uint64_t now = 0;
 
         for (uint32_t probe = 0; probe < address_claim_test_access::PROBE_NUM; probe++)
@@ -1179,7 +1452,7 @@ namespace
         CHECK_TRUE((announcement->sender_address() == HOST) && (announcement->target_address() == HOST));
         CHECK_TRUE(Configured());
         CHECK_EQUAL(static_cast<int>(AddressState::IN_USE), static_cast<int>(StatusOf(stack, nic)));
-        CHECK_EQUAL(completions + 1, stack.completions());
+        check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
 
         stack.poll(now + address_claim_test_access::ANNOUNCE_INTERVAL_MS);
         CHECK_EQUAL(address_claim_test_access::PROBE_NUM, stack.count(Counter::ARP_PROBES_SENT));
@@ -1205,12 +1478,12 @@ namespace
             CHECK_TRUE(stack.bind(nic, configuration, 0));
             stack.poll(stack.next_deadline());
 
-            const uint32_t completions = stack.completions();
+            take_completions(stack);
 
             Feed(conflicts[i].addresses_, 1500, conflicts[i].operation_);
             CHECK_EQUAL(static_cast<int>(AddressState::CONFLICT), static_cast<int>(StatusOf(stack, nic)));
             CHECK_EQUAL(i + 1, stack.count(Counter::ADDRESS_CONFLICTS));
-            CHECK_EQUAL(completions + 1, stack.completions());
+            check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
             CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
             CHECK_FALSE(Configured());
         }
@@ -1286,7 +1559,8 @@ namespace
     {
         uint64_t now = BindChecked(stack, nic, configuration, 0);
         const network_stack::echo_handle held = Started(stack.start_echo(SILENT, 1, 0, now));
-        const uint32_t completions = stack.completions();
+
+        take_completions(stack);
 
         //  Down and up again between two polls.
 
@@ -1299,7 +1573,12 @@ namespace
         CHECK_FALSE(Configured());
         CHECK_EQUAL(1U, stack.count(Counter::ADDRESS_RECHECKS));
         CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(held).state_));
-        CHECK(stack.completions() > completions);
+
+        const completion_log completed = take_completions(stack);
+
+        CHECK_EQUAL(2, completed.size());
+        CHECK_TRUE(completed[0] == (completion{.which_ = held.id(), .event_ = completion_event::SETTLED}));
+        CHECK_TRUE(completed[1] == (completion{.which_ = network_stack_test_access::binding_id(stack, 0), .event_ = completion_event::ADDRESS_CHANGED}));
 
         for (uint32_t poll = 0; (poll < 10) && !Configured(); poll++)
         {
@@ -1459,13 +1738,21 @@ namespace
         LearnPeer();
         nic.mtu_value = SMALL_MTU;
 
+        counter_values before = counter_snapshot(stack);
+
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REQUEST, 1, 1, SMALL_MTU), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::IP_OVER_MTU});
 
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(0, Count(Counter::ICMP_ECHOES_ANSWERED));
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
 
+        before = counter_snapshot(stack);
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REQUEST, 1, 2, SMALL_MTU - ipv4_header::SIZE - icmp_message::HEADER_SIZE), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ECHOES_ANSWERED},
+                              counter_change{Counter::IP_SENT});
 
         CHECK_EQUAL(1, nic.Pending());
         CHECK_EQUAL(1, Count(Counter::ICMP_ECHOES_ANSWERED));
@@ -1499,6 +1786,11 @@ namespace
         FakeInterface first{HOST_MAC};
         FakeInterface second{SECOND_MAC};
         uint64_t now = 1000;
+
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
 
         void BindBoth(ipv4_address second_gateway)
         {
@@ -1617,9 +1909,17 @@ namespace
 
         LearnPeer();
 
+        counter_values before = counter_snapshot(stack);
+
         stack.input(nic, fragments.last_, now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED});
         CHECK_EQUAL(0, nic.Pending());
+
+        before = counter_snapshot(stack);
         stack.input(nic, fragments.first_, now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::IP_REASSEMBLED}, counter_change{Counter::ICMP_RECEIVED},
+                              counter_change{Counter::ICMP_ECHOES_ANSWERED}, counter_change{Counter::IP_SENT});
 
         CHECK_EQUAL(1, Count(Counter::IP_REASSEMBLED));
         CHECK_EQUAL(1, nic.Pending());
@@ -1725,7 +2025,13 @@ namespace
         const ipv4_datagram datagram = UdpToHost(5000, 20);
 
         LearnPeer();
+
+        const counter_values before = counter_snapshot(stack);
+
         stack.input(nic, datagram.to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_NO_PORT},
+                              counter_change{Counter::ICMP_ERRORS_SENT}, counter_change{Counter::IP_SENT});
 
         CHECK_EQUAL(1, Count(Counter::UDP_NO_PORT));
         CHECK_EQUAL(1, Count(Counter::ICMP_ERRORS_SENT));
@@ -1755,7 +2061,13 @@ namespace
         const minstd::array<uint8_t, 8> data = {1, 2, 3, 4, 5, 6, 7, 8};
 
         LearnPeer();
+
+        const counter_values before = counter_snapshot(stack);
+
         stack.input(nic, ipv4_datagram(6, {.source_ = PEER, .destination_ = HOST}, 1, {.data_ = byte_view(data)}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::IP_UNKNOWN_PROTOCOLS}, counter_change{Counter::ICMP_ERRORS_SENT},
+                              counter_change{Counter::IP_SENT});
 
         const ipv4_header::parse_result error = ipv4_header::parse(*nic.Take());
         const icmp_message::parse_result message = icmp_message::parse(*error);
@@ -1840,10 +2152,19 @@ namespace
                 .to_frame(to_us);
         };
 
-        const uint32_t completions = stack.completions();
+        auto feed_error = [&](const ethernet_frame &input_frame)
+        {
+            const counter_values before = counter_snapshot(stack);
 
-        stack.input(nic, error_about(5000), now);
-        CHECK_EQUAL(completions + 1, stack.completions());
+            stack.input(nic, input_frame, now);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
+        };
+
+        take_completions(stack);
+
+        feed_error(error_about(5000));
+        check_only_completion(stack, socket.id(), completion_event::ERROR_REPORTED);
         CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::EMPTY), static_cast<int>(stack.take_udp_error(other).result_code()));
 
         const network_stack::udp_error_result error = stack.take_udp_error(socket);
@@ -1858,10 +2179,10 @@ namespace
 
         //  About a port nobody has open; then one held when the socket closes doesn't reach its next owner.
 
-        stack.input(nic, error_about(6000), now);
+        feed_error(error_about(6000));
         CHECK_FALSE(stack.take_udp_error(socket).has_value());
 
-        stack.input(nic, error_about(5000), now);
+        feed_error(error_about(5000));
         stack.close_udp(socket);
         CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::NO_SOCKET), static_cast<int>(stack.take_udp_error(socket).result_code()));
 

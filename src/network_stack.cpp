@@ -41,6 +41,9 @@ static_assert(dns_query::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
 
 network_stack::network_stack()
 {
+    //  No socket gets the DHCP client's port.  On an interface whose client runs, start_dhcp() binds it to the client.
+
+    dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT), control_block_id());
 }
 
 void network_stack::seed(uint64_t seed)
@@ -74,7 +77,8 @@ network_stack::index_result network_stack::find(const network_interface &interfa
     return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
 }
 
-//  The interface's binding, or a free one for it, emptied of what it held; a failure when the table is full.
+//  The interface's binding, or a free one for it, emptied of what it held.
+//      This fails if the table is full.
 
 network_stack::index_result network_stack::claim(network_interface &interface)
 {
@@ -94,6 +98,7 @@ network_stack::index_result network_stack::claim(network_interface &interface)
     }
 
     forget_link_state(*index);
+    dispatcher_.unbind(binding_id(*index));
 
     binding_record &binding = bindings_[*index];
 
@@ -103,6 +108,7 @@ network_stack::index_result network_stack::claim(network_interface &interface)
     binding.claim_.stop();
     binding.dhcp_.stop();
     binding.link_ups_ = interface.link_ups();
+    binding.generation_ = next_generation(binding.generation_);
 
     return index;
 }
@@ -145,6 +151,7 @@ bool network_stack::start_dhcp(network_interface &interface, uint64_t now_ms)
     binding_sender sender(*this, *index, now_ms);
 
     bindings_[*index].dhcp_.start(interface.address(), random(), now_ms, sender);
+    dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));
 
     return true;
 }
@@ -201,11 +208,13 @@ bool network_stack::unbind(network_interface &interface, uint64_t now_ms)
     }
 
     forget_link_state(index);
+    dispatcher_.unbind(binding_id(index));
 
     binding.interface_.reset();
     binding.config_ = configuration();
     binding.requested_ = configuration();
     binding.claim_.stop();
+    binding.generation_ = next_generation(binding.generation_);
 
     return true;
 }
@@ -804,15 +813,17 @@ void network_stack::input_udp_error(const icmp_quote &quote, const icmp_message 
         }
     }
 
-    for (udp_socket &socket : sockets_)
+    for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
     {
+        udp_socket &socket = sockets_[i];
+
         if (socket.open_ && (socket.port_ == quote.source_port()))
         {
             socket.error_ = udp_error{.destination_ = {.ip_address_ = quote.destination(), .port_ = quote.destination_port()},
                                       .reporter_ = reporter,
                                       .type_ = message.type(),
                                       .code_ = message.code()};
-            complete();
+            complete({.which_ = udp_socket_handle(i, socket.generation_).id(), .event_ = completion_event::ERROR_REPORTED});
             return;
         }
     }
@@ -876,26 +887,35 @@ void network_stack::input_udp(uint32_t index, const ipv4_header &packet, uint64_
         }
     }
 
-    for (udp_socket &socket : sockets_)
+    for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
     {
+        udp_socket &socket = sockets_[i];
+
         if (!socket.open_ || (socket.port_ != datagram->destination_port()))
         {
             continue;
         }
 
-        if (socket.count_ >= UDP_QUEUE_DEPTH)
+        const bool was_empty = socket.queue_.empty();
+        const ring_queue<received_datagram, UDP_QUEUE_DEPTH>::claim_result queued = socket.queue_.claim_back();
+
+        if (!queued)
         {
             increment(counter::UDP_QUEUE_DROPS);
             return;
         }
 
-        received_datagram &queued = socket.queue_[(socket.head_ + socket.count_) % UDP_QUEUE_DEPTH];
+        queued->source_ = {.ip_address_ = source, .port_ = datagram->source_port()};
+        queued->payload_.clear();
+        queued->payload_.append(datagram->payload());
 
-        queued.source_ = {.ip_address_ = source, .port_ = datagram->source_port()};
-        queued.payload_.clear();
-        queued.payload_.append(datagram->payload());
-        socket.count_++;
-        complete();
+        //  Whoever reads the socket reads until it is empty, so only its first datagram is worth a wake.
+
+        if (was_empty)
+        {
+            complete({.which_ = udp_socket_handle(i, socket.generation_).id(), .event_ = completion_event::RECEIVED});
+        }
+
         return;
     }
 
@@ -946,7 +966,7 @@ void network_stack::apply_dhcp(uint32_t index, dhcp_client::event event)
         binding.config_.dns_server_ip_address_ = lease.dns_server_ip_address_;
 
         increment((event == dhcp_client::event::LEASED) ? counter::DHCP_LEASES : counter::DHCP_RENEWALS);
-        complete();
+        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
         break;
     }
 
@@ -954,7 +974,7 @@ void network_stack::apply_dhcp(uint32_t index, dhcp_client::event event)
         forget_link_state(index);
         binding.config_ = configuration();
         increment(counter::DHCP_LEASES_LOST);
-        complete();
+        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
         break;
 
     case dhcp_client::event::SUSPENDED:
@@ -963,7 +983,7 @@ void network_stack::apply_dhcp(uint32_t index, dhcp_client::event event)
 
     case dhcp_client::event::RESUMED:
         binding.config_ = {.ip_address_ = lease.ip_address_, .prefix_length_ = lease.prefix_length_, .gateway_ip_address_ = lease.gateway_ip_address_, .dns_server_ip_address_ = lease.dns_server_ip_address_};
-        complete();
+        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
         break;
 
     case dhcp_client::event::NONE:
@@ -979,7 +999,7 @@ void network_stack::apply_claim(uint32_t index, address_claim::event event)
     {
     case address_claim::event::CLAIMED:
         binding.config_ = binding.requested_;
-        complete();
+        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
         break;
 
     case address_claim::event::LOST:
@@ -989,7 +1009,7 @@ void network_stack::apply_claim(uint32_t index, address_claim::event event)
 
     case address_claim::event::CONFLICT:
         increment(counter::ADDRESS_CONFLICTS);
-        complete();
+        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
         break;
 
     case address_claim::event::DEFENDED:
@@ -1007,7 +1027,7 @@ void network_stack::suspend_address(uint32_t index)
     forget_link_state(index);
     binding.config_ = configuration();
     increment(counter::ADDRESS_RECHECKS);
-    complete();
+    complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
 }
 
 //  The link came up again.  A static address is checked afresh, whether it was in use or still being checked; one
@@ -1371,8 +1391,10 @@ uint64_t network_stack::next_deadline() const
     return next;
 }
 
-network_stack::start_echo_result network_stack::start_echo(ipv4_address destination, uint16_t sequence, size_t payload_length,
-                                                         uint64_t now_ms)
+network_stack::start_echo_result network_stack::start_echo( ipv4_address         destination,
+                                                            uint16_t             sequence,
+                                                            size_t               payload_length,
+                                                            uint64_t             now_ms )
 {
     if (payload_length > MAX_ECHO_PAYLOAD)
     {
@@ -1398,6 +1420,8 @@ network_stack::start_echo_result network_stack::start_echo(ipv4_address destinat
         echo.payload_length_ = payload_length;
 
         const echo_handle started(slot, echo.generation_);
+
+        dispatcher_.bind(dispatch_key::for_echo(echo.identifier_), started.id());
 
         //  A reply to an echo comes from the host it was sent to, so a broadcast's could never match.
 
@@ -1442,6 +1466,8 @@ void network_stack::finish_echo(echo_handle which)
         return;
     }
 
+    dispatcher_.unbind(which.id());
+
     echo_slot &echo = echoes_[which.slot_];
     const uint32_t generation = next_generation(echo.generation_);
 
@@ -1457,7 +1483,7 @@ void network_stack::complete_echo(echo_handle echo, echo_state state)
     }
 
     echoes_[echo.slot_].status_.state_ = state;
-    complete();
+    complete({.which_ = echo.id(), .event_ = completion_event::SETTLED});
 }
 
 network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, uint64_t now_ms)
@@ -1522,6 +1548,7 @@ network_stack::start_lookup_result network_stack::start_lookup(minstd::string_vi
     lookup.id_ = static_cast<uint16_t>(random() >> 48);
     lookup.port_ = 0;                    //  so ephemeral_port() doesn't see this lookup's last port as in use
     lookup.port_ = ephemeral_port();
+    dispatcher_.bind(dispatch_key::for_udp(lookup.port_), started.id());
 
     send_query(index, now_ms);
 
@@ -1595,6 +1622,8 @@ void network_stack::finish_lookup(lookup_handle which)
     {
         lookup_slot &lookup = lookups_[which.slot_];
 
+        dispatcher_.unbind(which.id());
+
         lookup.generation_ = next_generation(lookup.generation_);
         lookup.status_ = lookup_status();
         lookup.port_ = 0;
@@ -1604,33 +1633,12 @@ void network_stack::finish_lookup(lookup_handle which)
 void network_stack::complete_lookup(uint32_t index, lookup_state state)
 {
     lookups_[index].status_.state_ = state;
-    complete();
+    complete({.which_ = lookup_handle(index, lookups_[index].generation_).id(), .event_ = completion_event::SETTLED});
 }
 
 bool network_stack::port_in_use(uint16_t port) const
 {
-    if (port == DHCP_CLIENT_PORT)
-    {
-        return true;
-    }
-
-    for (const udp_socket &socket : sockets_)
-    {
-        if (socket.open_ && (socket.port_ == port))
-        {
-            return true;
-        }
-    }
-
-    for (const lookup_slot &lookup : lookups_)
-    {
-        if ((lookup.status_.state_ != lookup_state::FREE) && (lookup.port_ == port))
-        {
-            return true;
-        }
-    }
-
-    return false;
+    return dispatcher_.in_use(dispatch_key::for_udp(port));
 }
 
 //  At most MAX_UDP_SOCKETS + MAX_LOOKUPS of the 16,384 are taken, so a free one turns up at once.
@@ -1663,10 +1671,14 @@ network_stack::open_udp_result network_stack::open_udp(uint16_t port)
             socket.generation_ = next_generation(socket.generation_);
             socket.port_ = (port != 0) ? port : ephemeral_port();
             socket.open_ = true;
-            socket.head_ = 0;
-            socket.count_ = 0;
+            socket.queue_.clear();
             socket.error_.reset();
-            return udp_socket_handle(i, socket.generation_);
+
+            const udp_socket_handle opened(i, socket.generation_);
+
+            dispatcher_.bind(dispatch_key::for_udp(socket.port_), opened.id());
+
+            return opened;
         }
     }
 
@@ -1679,10 +1691,12 @@ void network_stack::close_udp(udp_socket_handle which)
     {
         udp_socket &socket = sockets_[which.slot_];
 
+        dispatcher_.unbind(which.id());
+
         socket.generation_ = next_generation(socket.generation_);
         socket.open_ = false;
         socket.port_ = 0;
-        socket.count_ = 0;
+        socket.queue_.clear();
     }
 }
 
@@ -1726,15 +1740,16 @@ network_stack::receive_udp_result network_stack::receive_udp(udp_socket_handle s
 
     udp_socket &open = sockets_[socket.slot_];
 
-    if (open.count_ == 0)
+    const ring_queue<received_datagram, UDP_QUEUE_DEPTH>::front_result oldest = open.queue_.front();
+
+    if (!oldest)
     {
         return minstd::unexpected(receive_udp_result_code::EMPTY);
     }
 
-    const received_datagram &received = open.queue_[open.head_];
+    const receive_udp_result received = *oldest;
 
-    open.head_ = (open.head_ + 1) % UDP_QUEUE_DEPTH;
-    open.count_--;
+    open.queue_.pop_front();
 
     return received;
 }
@@ -1758,6 +1773,11 @@ network_stack::udp_error_result network_stack::take_udp_error(udp_socket_handle 
     open.error_.reset();
 
     return error;
+}
+
+network_stack::take_completion_result network_stack::take_completion()
+{
+    return completion_queue_.take();
 }
 
 minstd::string_view network_stack::to_string(start_echo_result_code code) noexcept

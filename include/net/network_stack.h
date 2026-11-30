@@ -15,15 +15,20 @@
 
 #include "net/address_claim.h"
 #include "net/arp.h"
+#include "net/completion_queue.h"
+#include "net/control_block.h"
 #include "net/dhcp.h"
 #include "net/dns.h"
 #include "net/ethernet.h"
+#include "net/frame_dispatcher.h"
 #include "net/icmp.h"
+#include "net/interface_configuration.h"
 #include "net/ipv4.h"
 #include "net/ipv4_address.h"
 #include "net/ipv4_reassembly.h"
 #include "net/network_interface.h"
 #include "net/network_stack_limits.h"
+#include "net/ring_queue.h"
 #include "net/route_cache.h"
 #include "net/stack_counters.h"
 #include "net/udp.h"
@@ -67,6 +72,11 @@ public:
 
 		bool      operator==( const handle& ) const noexcept = default;
 
+		control_block_id      id() const noexcept
+		{
+			return {.kind_ = KIND::VALUE, .slot_ = slot_, .generation_ = generation_};
+		}
+
 	private:
 	
 		friend class network_stack;
@@ -82,21 +92,26 @@ public:
 		uint32_t        generation_ = 0;		//  never issued
 	};
 
-	struct echo_kind;
-	struct lookup_kind;
-	struct udp_socket_kind;
+	struct echo_kind
+	{
+		static constexpr control_block_kind VALUE = control_block_kind::ECHO;
+	};
+
+	struct lookup_kind
+	{
+		static constexpr control_block_kind VALUE = control_block_kind::LOOKUP;
+	};
+
+	struct udp_socket_kind
+	{
+		static constexpr control_block_kind VALUE = control_block_kind::UDP_SOCKET;
+	};
 
 	using echo_handle = handle<echo_kind>;
 	using lookup_handle = handle<lookup_kind>;
 	using udp_socket_handle = handle<udp_socket_kind>;
 
-	struct configuration
-	{
-		ipv4_address        ip_address_;
-		uint32_t            prefix_length_ = 0;
-		ipv4_address        gateway_ip_address_;		   //  unspecified: none
-		ipv4_address        dns_server_ip_address_;		   //  unspecified: none
-	};
+	using configuration = interface_configuration;
 
 	enum class echo_state : uint32_t
 	{
@@ -221,6 +236,9 @@ public:
 	using receive_udp_result = minstd::value_result<receive_udp_result_code, received_datagram>;
 	using udp_error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
+	using take_completion_result_code = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result_code;
+	using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
+
 	network_stack();
 
 	network_stack( const network_stack& ) = delete;
@@ -332,8 +350,12 @@ public:
 
 	udp_error_result           take_udp_error( udp_socket_handle        socket );
 
-	//  Advances whenever an echo or a lookup settles, a socket gets a datagram or an error, or an address is taken into
-	//      use or out of it.
+	//  What changed since the last call, oldest first.  OVERFLOWED: some were lost, so re-check everything.
+
+	take_completion_result     take_completion();
+
+	//  Advances with every completion, even one the queue had no room for, so a caller can wait on it without taking
+	//      any.
 
 	uint32_t                   completions() const
 	{
@@ -398,6 +420,7 @@ private:
 		arp_cache            neighbours_;
 		dhcp_client          dhcp_;
 		uint32_t             link_ups_ = 0;		   //  the interface's count when last seen
+		uint32_t             generation_ = 0;		   //  advances each time an interface is bound or unbound
 
 		bool               bound() const noexcept
 		{
@@ -459,12 +482,10 @@ private:
 		uint32_t        generation_ = 0;
 		bool            open_ = false;
 		uint16_t        port_ = 0;
-		uint32_t        head_ = 0;
-		uint32_t        count_ = 0;
 
 		minstd::optional<udp_error>        error_;
 
-		minstd::array<received_datagram, UDP_QUEUE_DEPTH>        queue_;
+		ring_queue<received_datagram, UDP_QUEUE_DEPTH>        queue_;
 	};
 
 	//  What a binding's DHCP client or address claim sends goes out on that binding.
@@ -504,6 +525,10 @@ private:
 	dns_cache                                            dns_cache_;
 	ipv4_reassembler                                     reassembler_;
 	route_cache                                          routes_;
+	frame_dispatcher                                     dispatcher_;
+
+	completion_queue<network_stack_limits::COMPLETION_CAPACITY>        completion_queue_;
+
 	uint32_t                                             completions_ = 0;
 	uint16_t                                             next_identification_ = 1;
 	uint64_t                                             next_icmp_error_ms_ = 0;
@@ -518,8 +543,9 @@ private:
 		statistics_.increment(which);
 	}
 
-	void                       complete()
+	void                       complete( const completion&        done )
 	{
+		completion_queue_.push(done);
 		__atomic_store_n(&completions_, completions_ + 1, __ATOMIC_RELEASE);
 	}
 
@@ -536,6 +562,11 @@ private:
                                       const minstd::array<SLOT, COUNT>&        slots ) noexcept
 	{
 		return (issued.generation_ != 0) && (issued.slot_ < COUNT) && (slots[issued.slot_].generation_ == issued.generation_);
+	}
+
+	control_block_id           binding_id( uint32_t        binding ) const noexcept
+	{
+		return {.kind_ = control_block_kind::BINDING, .slot_ = binding, .generation_ = bindings_[binding].generation_};
 	}
 
 	index_result               find( const network_interface&        interface ) const;

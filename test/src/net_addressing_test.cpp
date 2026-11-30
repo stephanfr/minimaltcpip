@@ -16,6 +16,7 @@
 #include "net/network_stack.h"
 #include "net/udp.h"
 #include "network_stack_test_access.h"
+#include "stack_test_support.h"
 
 #include <array>
 #include <string.h>
@@ -2148,6 +2149,11 @@ namespace
         ethernet_frame frame;
         SentDatagram sent;
 
+        void teardown() override
+        {
+            CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+        }
+        
         void Feed(const ethernet_frame &input, uint64_t now)
         {
             stack.input(nic, input, now);
@@ -2262,11 +2268,11 @@ namespace
         Feed(DhcpFrame(Reply(dhcp_message::message_type::OFFER, message->xid_), ipv4_address::broadcast()), 10);
         CHECK_TRUE(NextDatagram());
 
-        const uint32_t completions = stack.completions();
+        take_completions(stack);
 
         Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, message->xid_), ipv4_address::broadcast()), 20);
         CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
-        CHECK_EQUAL(completions, stack.completions());
+        check_no_completions(stack);
 
         const uint64_t bound = Checked(20);
 
@@ -2297,7 +2303,7 @@ namespace
         CHECK_EQUAL(24, configuration.prefix_length_);
         CHECK_TRUE(configuration.gateway_ip_address_ == SERVER);
         CHECK_TRUE(configuration.dns_server_ip_address_ == SERVER);
-        CHECK_EQUAL(completions + 1, stack.completions());
+        check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES));
 
         network_stack::dhcp_status status;
@@ -2317,7 +2323,7 @@ namespace
         stack.poll(address_claim_test_access::PROBE_WAIT_MS);
         CHECK_EQUAL(1, stack.count(Counter::ARP_PROBES_SENT));
 
-        const uint32_t completions = stack.completions();
+        take_completions(stack);
 
         Feed(arp_packet{arp_packet_test_access::REPLY, {.sender_mac_address_ = INTRUDER_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = HOST_MAC, .target_ip_address_ = ipv4_address()}}
                  .to_frame(),
@@ -2333,7 +2339,7 @@ namespace
         CHECK_TRUE(sent.source_.is_unspecified());
         CHECK_TRUE(sent.destination_.is_broadcast());
         CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
-        CHECK_EQUAL(completions, stack.completions());
+        check_no_completions(stack);
         CHECK_EQUAL(1, stack.dhcp(nic)->statistics_.declines_);
 
         for (uint64_t at = 1500; at < 1500 + address_claim_test_access::MAX_CHECK_MS; at += 100)
@@ -2354,14 +2360,33 @@ namespace
                 .to_frame();
         const uint64_t announced = stack.count(Counter::ARP_ANNOUNCEMENTS_SENT);
 
+        counter_values before = counter_snapshot(stack);
+
         Feed(claim, bound + 3000);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED},
+                              counter_change{Counter::ARP_ANNOUNCEMENTS_SENT}, counter_change{Counter::ARP_REPLIES_SENT});
         CHECK_EQUAL(announced + 1, stack.count(Counter::ARP_ANNOUNCEMENTS_SENT));
         CHECK_TRUE(stack.configured(nic)->ip_address_ == HOST);
 
+        //  DHCP gives the address up before the stack decides whether to reply, so only the DECLINE is sent.
+
+        nic.taken = nic.count;
+        before = counter_snapshot(stack);
         Feed(claim, bound + 4000);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED},
+                              counter_change{Counter::UDP_SENT}, counter_change{Counter::IP_SENT},
+                              counter_change{Counter::DHCP_LEASES_LOST});
         CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES_LOST));
         CHECK_EQUAL(1, stack.dhcp(nic)->statistics_.declines_);
+
+        CHECK_EQUAL(1, nic.Pending());
+        CHECK_TRUE(NextDatagram());
+
+        const dhcp_message::parse_result decline = dhcp_message::parse(sent.udp_->payload());
+
+        CHECK_TRUE(decline.has_value());
+        CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DECLINE), static_cast<int>(decline->type_));
     }
 
     TEST(NetworkStackAddressingTests, ALeasedAddressIsCheckedAgainWhenTheLinkComesUp)
@@ -2394,6 +2419,68 @@ namespace
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES));
         CHECK_EQUAL(0, stack.count(Counter::DHCP_LEASES_LOST));
         CHECK_EQUAL(2 * address_claim_test_access::PROBE_NUM, stack.count(Counter::ARP_PROBES_SENT));
+    }
+
+    TEST(NetworkStackAddressingTests, EachChangeToALeaseChangesTheAddress)
+    {
+        auto check_address_changed = [&]()
+        {
+            check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
+        };
+
+        //  LEASED.
+
+        const uint64_t bound = Lease(0);
+
+        check_address_changed();
+
+        //  SUSPENDED when the link comes up, then RESUMED once the lease is confirmed and its address checked.
+
+        const uint64_t up = bound + 60000;
+
+        nic.link_up_count++;
+        stack.poll(up);
+        check_address_changed();
+
+        CHECK_TRUE(NextDatagram());
+
+        const dhcp_message::parse_result request = dhcp_message::parse(sent.udp_->payload());
+
+        CHECK_TRUE(request.has_value());
+        Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, request->xid_), ipv4_address::broadcast()), up);
+        check_no_completions(stack);
+
+        const uint64_t resumed = Checked(up);
+
+        check_address_changed();
+        stack.poll(resumed + address_claim_test_access::ANNOUNCE_INTERVAL_MS);
+
+        //  RENEWED at T1, with the server's MAC learned first so the request goes out.
+
+        const uint64_t renewal = stack.dhcp(nic)->lease_.renew_ms_;
+
+        Feed(ArpRequestFrame(SERVER), renewal - 1);
+        nic.taken = nic.count;
+        stack.poll(renewal);
+        CHECK_TRUE(NextDatagram());
+
+        const dhcp_message::parse_result renew = dhcp_message::parse(sent.udp_->payload());
+
+        CHECK_TRUE(renew.has_value());
+        check_no_completions(stack);
+        Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, renew->xid_), HOST), renewal);
+        CHECK_EQUAL(1, stack.count(Counter::DHCP_RENEWALS));
+        check_address_changed();
+
+        //  LOST to a second claim, having defended against the first.
+
+        const ethernet_frame claim = ArpFrom(INTRUDER_MAC, HOST, HOST).to_frame();
+
+        Feed(claim, renewal + 1);
+        check_no_completions(stack);
+        Feed(claim, renewal + 2);
+        CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES_LOST));
+        check_address_changed();
     }
 
     TEST(NetworkStackAddressingTests, WithoutAnAddressOnlyBroadcastsAreTaken)
@@ -2783,14 +2870,23 @@ namespace
         const ethernet_frame stray = UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = 1000, .destination_ = DHCP_CLIENT_PORT}, byte_view(payload));
         const uint64_t bound = Lease(0);
 
+        counter_values before = counter_snapshot(stack);
+
         Feed(stray, bound + address_claim_test_access::ANNOUNCE_INTERVAL_MS);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_NO_PORT});
         CHECK_EQUAL(1, stack.count(Counter::UDP_NO_PORT));
         CHECK_EQUAL(0, stack.count(Counter::ICMP_ERRORS_SENT));
         CHECK_EQUAL(0, nic.Pending());
 
         CHECK_TRUE(stack.unbind(nic, bound + address_claim_test_access::ANNOUNCE_INTERVAL_MS));
         Configure();
+
+        before = counter_snapshot(stack);
         Feed(stray, 1);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_NO_PORT},
+                              counter_change{Counter::ICMP_ERRORS_SENT}, counter_change{Counter::IP_SENT});
         CHECK_EQUAL(2, stack.count(Counter::UDP_NO_PORT));
         CHECK_EQUAL(1, stack.count(Counter::ICMP_ERRORS_SENT));
         CHECK_EQUAL(1, nic.Pending());
@@ -2816,16 +2912,25 @@ namespace
 
         const icmp_error_fields refused = {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE};
 
+        auto feed_error = [&](const ethernet_frame &input_frame, uint64_t at)
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            Feed(input_frame, at);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
+        };
+
         //  Another port, another service, another reporter, or an error a retry may outlast.
 
-        Feed(error(SERVER, static_cast<uint16_t>(port + 1), DNS_SERVER_PORT, refused), 1);
-        Feed(error(SERVER, port, 5353, refused), 1);
-        Feed(error(OTHER, port, DNS_SERVER_PORT, refused), 1);
-        Feed(error(SERVER, port, DNS_SERVER_PORT, {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = 1}), 1);
-        Feed(error(SERVER, port, DNS_SERVER_PORT, {.type_ = icmp_message::TIME_EXCEEDED, .code_ = 0}), 1);
+        feed_error(error(SERVER, static_cast<uint16_t>(port + 1), DNS_SERVER_PORT, refused), 1);
+        feed_error(error(SERVER, port, 5353, refused), 1);
+        feed_error(error(OTHER, port, DNS_SERVER_PORT, refused), 1);
+        feed_error(error(SERVER, port, DNS_SERVER_PORT, {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = 1}), 1);
+        feed_error(error(SERVER, port, DNS_SERVER_PORT, {.type_ = icmp_message::TIME_EXCEEDED, .code_ = 0}), 1);
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(stack.lookup(slot).state_));
 
-        Feed(error(SERVER, port, DNS_SERVER_PORT, refused), 2);
+        feed_error(error(SERVER, port, DNS_SERVER_PORT, refused), 2);
         CHECK_EQUAL(static_cast<int>(LookupState::SERVER_UNREACHABLE), static_cast<int>(stack.lookup(slot).state_));
         CHECK_EQUAL(1, stack.lookup(slot).queries_);
     }
@@ -2843,13 +2948,152 @@ namespace
         const dns_message forged = DnsResponse(static_cast<uint16_t>(id + 1), "peer.tnic", true, OTHER, 60);
         const dns_message response = DnsResponse(id, "peer.tnic", true, OTHER, 60);
 
-        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, forged.bytes()), 1);
-        Feed(UdpFrame(HOST_MAC, {.source_ = OTHER, .destination_ = HOST}, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes()), 1);
-        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = 5353, .destination_ = port}, response.bytes()), 1);
-        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes().first(5)), 1);
+        auto feed_ignored = [&](const ethernet_frame &input_frame)
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            Feed(input_frame, 1);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::DNS_RESPONSES_IGNORED});
+        };
+
+        feed_ignored(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, forged.bytes()));
+        feed_ignored(UdpFrame(HOST_MAC, {.source_ = OTHER, .destination_ = HOST}, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes()));
+        feed_ignored(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = 5353, .destination_ = port}, response.bytes()));
+        feed_ignored(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes().first(5)));
 
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(stack.lookup(slot).state_));
         CHECK_EQUAL(4, stack.count(Counter::DNS_RESPONSES_IGNORED));
+        CHECK_EQUAL(0, nic.Pending());
+    }
+
+    TEST(NetworkStackAddressingTests, ASettledLookupsPortIsUnreachableUntilFinished)
+    {
+        Configure();
+
+        const network_stack::lookup_handle slot = Started(stack.start_lookup("peer.tnic", 0));
+
+        CHECK_TRUE(NextDatagram());
+
+        const uint16_t port = sent.udp_->source_port();
+        const dns_message response = DnsResponse(sent.udp_->payload().be16(0), "peer.tnic", true, OTHER, 60);
+        const ethernet_frame answer = UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes());
+
+        counter_values before = counter_snapshot(stack);
+
+        Feed(answer, 1);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::DNS_RESPONSES});
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(stack.lookup(slot).state_));
+        CHECK_EQUAL(0, nic.Pending());
+
+        auto feed_refused = [&](uint64_t at)
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            Feed(answer, at);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_NO_PORT},
+                                  counter_change{Counter::ICMP_ERRORS_SENT}, counter_change{Counter::IP_SENT});
+            CHECK_EQUAL(1, nic.Pending());
+
+            const ipv4_header::parse_result error = ipv4_header::parse(*nic.Take());
+
+            CHECK_TRUE(error.has_value());
+
+            const icmp_message::parse_result message = icmp_message::parse(*error);
+
+            CHECK_TRUE(message.has_value());
+            CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, message->type());
+            CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, message->code());
+        };
+
+        //  Far enough apart for the limit on ICMP errors to let both out.
+
+        feed_refused(1000);
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(stack.lookup(slot).state_));
+
+        stack.finish_lookup(slot);
+        feed_refused(2000);
+    }
+
+    TEST(NetworkStackAddressingTests, AnErrorQuotingASettledLookupChangesNothing)
+    {
+        Configure();
+
+        const network_stack::lookup_handle slot = Started(stack.start_lookup("peer.tnic", 0));
+
+        CHECK_TRUE(NextDatagram());
+
+        const uint16_t port = sent.udp_->source_port();
+        const dns_message response = DnsResponse(sent.udp_->payload().be16(0), "peer.tnic", true, OTHER, 60);
+
+        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes()), 1);
+
+        const network_stack::lookup_status settled = stack.lookup(slot);
+
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(settled.state_));
+
+        const ipv4_datagram query = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = port, .destination_ = DNS_SERVER_PORT}, byte_view());
+        const icmp_error_fields refused = {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE};
+        const counter_values before = counter_snapshot(stack);
+
+        take_completions(stack);
+
+        Feed(icmp_error_datagram_for({.source_ = SERVER, .destination_ = HOST}, 2, refused, query.bytes())
+                 .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC}),
+             2);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
+
+        const network_stack::lookup_status after = stack.lookup(slot);
+
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(after.state_));
+        CHECK_TRUE(after.ip_address_ == OTHER);
+        CHECK_EQUAL(settled.queries_, after.queries_);
+        check_no_completions(stack);
+        CHECK_EQUAL(0, nic.Pending());
+    }
+
+    TEST(NetworkStackAddressingTests, AnErrorQuotingDhcpChangesNothing)
+    {
+        const ipv4_datagram request = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, byte_view());
+        const icmp_error_fields refused = {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE};
+        const ethernet_frame error = icmp_error_datagram_for({.source_ = SERVER, .destination_ = HOST}, 2, refused, request.bytes())
+                                         .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC});
+
+        auto feed_error = [&](State state, uint64_t at)
+        {
+            const network_stack::configuration configured = *stack.configured(nic);
+            const counter_values before = counter_snapshot(stack);
+
+            take_completions(stack);
+
+            CHECK_EQUAL(static_cast<int>(state), static_cast<int>(stack.dhcp(nic)->state_));
+
+            Feed(error, at);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
+
+            const network_stack::configuration after = *stack.configured(nic);
+
+            CHECK_EQUAL(static_cast<int>(state), static_cast<int>(stack.dhcp(nic)->state_));
+            CHECK_TRUE(after.ip_address_ == HOST);
+            CHECK_TRUE(after.ip_address_ == configured.ip_address_);
+            CHECK_EQUAL(configured.prefix_length_, after.prefix_length_);
+            CHECK_TRUE(after.gateway_ip_address_ == configured.gateway_ip_address_);
+            CHECK_TRUE(after.dns_server_ip_address_ == configured.dns_server_ip_address_);
+            check_no_completions(stack);
+            CHECK_EQUAL(0, nic.Pending());
+        };
+
+        const uint64_t announced = Lease(0) + address_claim_test_access::ANNOUNCE_INTERVAL_MS;
+
+        feed_error(State::BOUND, announced);
+
+        CHECK_TRUE(stack.unbind(nic, announced));
+        Configure();
+        feed_error(State::STOPPED, announced);
     }
 
     TEST(NetworkStackAddressingTests, LookupsWithoutAServerOrWithABadNameEndAtOnce)
@@ -2883,8 +3127,12 @@ namespace
         for (uint8_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH + 1; i++)
         {
             const minstd::array<uint8_t, 3> payload = {i, i, i};
+            const uint64_t dropped = (i < network_stack_test_access::UDP_QUEUE_DEPTH) ? 0 : 1;
+            const counter_values before = counter_snapshot(stack);
 
             Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = static_cast<uint16_t>(100 + i), .destination_ = 5000}, byte_view(payload)), 0);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_QUEUE_DROPS, dropped});
         }
 
         CHECK_EQUAL(1, stack.count(Counter::UDP_QUEUE_DROPS));
@@ -2906,8 +3154,12 @@ namespace
                     static_cast<int>(stack.receive_udp(network_stack::udp_socket_handle()).result_code()));
 
         const minstd::array<uint8_t, 1> one = {1};
+        const counter_values before = counter_snapshot(stack);
 
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = 1, .destination_ = 5001}, byte_view(one)), 0);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::UDP_NO_PORT},
+                              counter_change{Counter::ICMP_ERRORS_SENT}, counter_change{Counter::IP_SENT});
         CHECK_EQUAL(1, stack.count(Counter::UDP_NO_PORT));
 
         stack.close_udp(socket);
@@ -2935,6 +3187,51 @@ namespace
         stack.close_udp(closed);
         CHECK_EQUAL(5001, stack.udp_port(successor));
         CHECK_TRUE(stack.receive_udp(successor).has_value());
+    }
+
+    TEST(NetworkStackAddressingTests, AReopenedSocketStartsWithAnEmptyQueue)
+    {
+        Configure();
+
+        const minstd::array<uint8_t, 1> one = {1};
+
+        auto feed_from = [&](uint16_t port)
+        {
+            Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = port, .destination_ = 5000}, byte_view(one)), 0);
+        };
+
+        //  Closed with its oldest datagram in the middle of the ring.
+
+        const network_stack::udp_socket_handle closed = Started(stack.open_udp(5000));
+
+        feed_from(1);
+        feed_from(2);
+        feed_from(3);
+        CHECK_TRUE(stack.receive_udp(closed).has_value());
+        stack.close_udp(closed);
+
+        const network_stack::udp_socket_handle reopened = Started(stack.open_udp(5000));
+
+        CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::EMPTY),
+                    static_cast<int>(stack.receive_udp(reopened).result_code()));
+
+        for (uint16_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
+        {
+            feed_from(100 + i);
+        }
+
+        CHECK_EQUAL(0, stack.count(Counter::UDP_QUEUE_DROPS));
+
+        for (uint16_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
+        {
+            const network_stack::receive_udp_result received = stack.receive_udp(reopened);
+
+            CHECK_TRUE(received.has_value());
+            CHECK_EQUAL(100 + i, received->source_.port_);
+            CHECK_TRUE(received->payload_.view() == byte_view(one));
+        }
+
+        CHECK_FALSE(stack.receive_udp(reopened).has_value());
     }
 
     TEST(NetworkStackAddressingTests, AFinishedLookupsHandleNamesNothingOnceItsSlotIsReused)

@@ -1545,12 +1545,6 @@ namespace
         CHECK_EQUAL(up + 1800000, client.current_lease().renew_ms_);
         CHECK_TRUE(client.current_lease().server_ == SERVER);
         CHECK_EQUAL(1, client.counts().leases_);
-
-        //  Without a lease, a link-up changes nothing.
-
-        client.start(HOST_MAC, 42, 0, sender);
-        CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.link_up(1, sender)));
-        CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
     }
 
     TEST(DhcpClientTests, ALinkUpWithoutALeaseDiscoversAfreshExceptDuringADeclinesWait)
@@ -1589,6 +1583,11 @@ namespace
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 100001, sender);
         CHECK_EQUAL(static_cast<int>(State::REQUESTING), static_cast<int>(client.state()));
         discovers_afresh(100002);
+
+        client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 100003, sender);
+        client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_), 100003, sender);
+        CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
+        discovers_afresh(100003);
 
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 100003, sender);
         client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_), 100003, sender);
@@ -1713,16 +1712,9 @@ namespace
         CHECK_EQUAL(2, client.counts().leases_);
     }
 
-    TEST(DhcpClientTests, ALinkUpDuringACheckStartsItAgainAndGivesUpAMovedRenewalsOldAddress)
+    TEST(DhcpClientTests, ALinkUpWhileAMovedRenewalIsCheckedLosesBothAddressesAndDiscoversAfresh)
     {
-        Acknowledged(0);
-        client.poll(client.next_deadline(), sender);
-        CHECK_EQUAL(1, sender.probes_sent);
-
-        CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.link_up(1500, sender)));
-        CHECK(client.next_deadline() <= 1500 + address_claim_test_access::PROBE_WAIT_MS);
-        Checked(1500);
-        CHECK_EQUAL(1 + address_claim_test_access::PROBE_NUM, sender.probes_sent);
+        Lease(0);
 
         const uint64_t renew = client.current_lease().renew_ms_;
 
@@ -1730,12 +1722,183 @@ namespace
         client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, OTHER), renew, sender);
         CHECK_TRUE(client.has_lease());
 
+        const uint32_t probes = sender.probes_sent;
+
         CHECK_EQUAL(static_cast<int>(Event::LOST), static_cast<int>(client.link_up(renew + 10, sender)));
         CHECK_FALSE(client.has_lease());
         CHECK_EQUAL(1, client.counts().losses_);
+        CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+        CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DISCOVER), static_cast<int>(sender.Last().type_));
 
-        Checked(renew + 10);
-        CHECK_TRUE(client.current_lease().ip_address_ == OTHER);
+        client.poll(client.next_deadline(), sender);
+        CHECK_EQUAL(probes, sender.probes_sent);
+    }
+
+    TEST(DhcpClientTests, ALeaseThatExpiresWhileItsAddressIsCheckedIsNeverUsed)
+    {
+        //  Its time counts from the REQUEST, so a late ACK leaves too little to check it.
+
+        client.start(HOST_MAC, 42, 0, sender);
+        client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
+        client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, 8), 5000, sender);
+        CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
+
+        const uint32_t discovers = client.counts().discovers_;
+
+        while (client.next_deadline() < 8000)
+        {
+            CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.poll(client.next_deadline(), sender)));
+        }
+
+        CHECK_EQUAL(8000, client.next_deadline());
+        CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.poll(8000, sender)));
+        CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+        CHECK_EQUAL(discovers + 1, client.counts().discovers_);
+
+        //  Only the DISCOVER's retry is left: the check is over.
+
+        CHECK_TRUE(client.next_deadline() >= 8000 + dhcp_client_test_access::FIRST_RETRY_MS - dhcp_client_test_access::RETRY_JITTER_MS);
+
+        //  One held when the link came up is lost, even if the next poll comes late, with the check over too.
+
+        for (const bool late : {false, true})
+        {
+            Lease(0, 100);
+            client.link_up(late ? 75000 : 85000, sender);
+
+            while (client.state() == State::REBOOTING)
+            {
+                client.poll(client.next_deadline(), sender);
+            }
+
+            CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
+
+            const uint32_t all_sent = sender.probes_sent + address_claim_test_access::PROBE_NUM;
+
+            while (late ? (sender.probes_sent < all_sent) : (client.next_deadline() < 100000))
+            {
+                client.poll(client.next_deadline(), sender);
+            }
+
+            const uint64_t lost = late ? 110000 : 100000;
+
+            CHECK_EQUAL(static_cast<int>(Event::LOST), static_cast<int>(client.poll(lost, sender)));
+            CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+            CHECK_EQUAL(1, client.counts().losses_);
+
+            //  The next lease is LEASED, not RESUMED, though its address is the same.
+
+            client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), lost, sender);
+            client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_), lost, sender);
+            Checked(lost);
+        }
+
+        //  A moved renewal's expires too, soon after the old address, which is LOST once.
+
+        Lease(0, 100);
+        client.poll(50000, sender);
+        client.poll(87500, sender);
+        client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, OTHER, 14), 99000, sender);
+
+        while (client.state() == State::CHECKING)
+        {
+            CHECK_TRUE(client.next_deadline() <= 87500 + 14000);
+            client.poll(client.next_deadline(), sender);
+        }
+
+        CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+        CHECK_EQUAL(1, client.counts().losses_);
+    }
+
+    TEST(DhcpClientTests, NewLeasesTooShortToCheckAreIgnored)
+    {
+        constexpr uint32_t TOO_SHORT = address_claim::MAX_CHECK_MS / 1000;
+
+        client.start(HOST_MAC, 42, 0, sender);
+
+        client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_, HOST, TOO_SHORT), 0, sender);
+        CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+
+        //  An offer needn't say, as the ACK must.
+
+        for (const uint32_t long_enough : {0U, TOO_SHORT + 1})
+        {
+            client.start(HOST_MAC, 42, 0, sender);
+            client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_, HOST, long_enough), 0, sender);
+            CHECK_EQUAL(static_cast<int>(State::REQUESTING), static_cast<int>(client.state()));
+        }
+
+        client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, TOO_SHORT), 0, sender);
+        CHECK_EQUAL(static_cast<int>(State::REQUESTING), static_cast<int>(client.state()));
+
+        //  A renewal of the address in use needs no check.
+
+        Lease(0);
+        client.poll(client.current_lease().renew_ms_, sender);
+
+        const uint64_t renew = client.current_lease().renew_ms_;
+
+        CHECK_EQUAL(static_cast<int>(Event::RENEWED),
+                    static_cast<int>(client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, TOO_SHORT), renew, sender)));
+        CHECK_EQUAL(renew + TOO_SHORT * 1000, client.current_lease().expires_ms_);
+    }
+
+    TEST(DhcpClientTests, AConfirmedAddressKeepsWhatTheServerLeavesOut)
+    {
+        const auto bare = [&](ipv4_address address)
+        {
+            dhcp_message ack = Reply(dhcp_message::message_type::ACK, sender.Last().xid_, address);
+
+            ack.subnet_mask_ = ipv4_address();
+            ack.router_ip_address_ = ipv4_address();
+            ack.dns_server_ip_address_ = ipv4_address();
+
+            return ack;
+        };
+
+        const auto check_kept = [&]()
+        {
+            CHECK_EQUAL(24, client.current_lease().prefix_length_);
+            CHECK_TRUE(client.current_lease().gateway_ip_address_ == SERVER);
+            CHECK_TRUE(client.current_lease().dns_server_ip_address_ == SERVER);
+        };
+
+        //  Renewed, and confirmed when the link comes up.
+
+        Lease(0);
+        client.poll(client.current_lease().renew_ms_, sender);
+        CHECK_EQUAL(static_cast<int>(Event::RENEWED), static_cast<int>(client.input(bare(HOST), client.current_lease().renew_ms_, sender)));
+        check_kept();
+
+        const uint64_t up = client.current_lease().acquired_ms_ + 1000;
+
+        client.link_up(up, sender);
+        client.input(bare(HOST), up, sender);
+        CHECK_EQUAL(static_cast<int>(Event::RESUMED), static_cast<int>(Resumed(up)));
+        check_kept();
+
+        //  With a new mask, only what is still usable: a /31's gateway is the other end.
+
+        client.poll(client.current_lease().renew_ms_, sender);
+
+        dhcp_message narrower = bare(HOST);
+
+        narrower.subnet_mask_ = ipv4_address(255, 255, 255, 254);
+        client.input(narrower, client.current_lease().renew_ms_, sender);
+        CHECK_EQUAL(31, client.current_lease().prefix_length_);
+        CHECK_TRUE(client.current_lease().gateway_ip_address_.is_unspecified());
+        CHECK_TRUE(client.current_lease().dns_server_ip_address_ == SERVER);
+
+        //  Another address keeps nothing.
+
+        const uint64_t moved = client.current_lease().renew_ms_;
+
+        client.poll(moved, sender);
+        client.input(bare(OTHER), moved, sender);
+        Checked(moved);
+        CHECK_EQUAL(8, client.current_lease().prefix_length_);
+        CHECK_TRUE(client.current_lease().gateway_ip_address_.is_unspecified());
+        CHECK_TRUE(client.current_lease().dns_server_ip_address_.is_unspecified());
     }
 
     TEST(DhcpClientTests, ReleaseGoesToTheServerOnlyWithALease)
@@ -2145,36 +2308,66 @@ namespace
     TEST_GROUP(DnsCacheTests)
     {
         dns_cache cache;
+
+        const dns_source SOURCE{.server_ = SERVER, .our_address_ = HOST};
+
+        void setup() override
+        {
+            cache.use_source(SOURCE);
+        }
     };
 #pragma GCC diagnostic pop
 
     TEST(DnsCacheTests, EntriesLastTheirTtlCappedAtADay)
     {
-        cache.insert(Name("peer.tnic"), SERVER, 60, 1000);
+        cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, 1000);
 
         CHECK_TRUE(cache.lookup(Name("peer.tnic"), 60999).has_value());
         CHECK_TRUE(cache.lookup(Name("peer.tnic"), 60999).value() == SERVER);
         CHECK_FALSE(cache.lookup(Name("peer.tnic"), 61000).has_value());
         CHECK_FALSE(cache.lookup(Name("other.tnic"), 1000).has_value());
 
-        cache.insert(Name("zero.tnic"), SERVER, 0, 1000);
+        cache.insert(SOURCE, Name("zero.tnic"), SERVER, 0, 1000);
         CHECK_FALSE(cache.lookup(Name("zero.tnic"), 1000).has_value());
 
-        cache.insert(Name("long.tnic"), SERVER, 0xFFFFFFFF, 0);
+        cache.insert(SOURCE, Name("long.tnic"), SERVER, 0xFFFFFFFF, 0);
         CHECK_TRUE(cache.lookup(Name("long.tnic"), 86399999).has_value());
         CHECK_FALSE(cache.lookup(Name("long.tnic"), 86400000).has_value());
     }
 
     TEST(DnsCacheTests, ReinsertingANameReplacesIt)
     {
-        cache.insert(Name("peer.tnic"), SERVER, 60, 0);
-        cache.insert(Name("peer.tnic"), OTHER, 60, 0);
+        cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, 0);
+        cache.insert(SOURCE, Name("peer.tnic"), OTHER, 60, 0);
 
         CHECK_TRUE(cache.lookup(Name("peer.tnic"), 0).has_value());
         CHECK_TRUE(cache.lookup(Name("peer.tnic"), 0).value() == OTHER);
 
         cache.clear();
         CHECK_FALSE(cache.lookup(Name("peer.tnic"), 0).has_value());
+    }
+
+    TEST(DnsCacheTests, AnythingThatMayMeanAnotherNetworkIsAnotherSource)
+    {
+        constexpr control_block_id BINDING = {.kind_ = control_block_kind::BINDING, .slot_ = 1, .generation_ = 2};
+
+        for (const dns_source &other : {dns_source{.server_ = OTHER, .our_address_ = HOST}, dns_source{.server_ = SERVER, .our_address_ = OTHER},
+                                        dns_source{.server_ = SERVER, .our_address_ = HOST, .binding_ = BINDING},
+                                        dns_source{.server_ = SERVER, .our_address_ = HOST, .link_ups_ = 1}})
+        {
+            cache.use_source(SOURCE);
+            cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, 0);
+
+            //  Neither an answer from another source, nor using the same one again, changes anything.
+
+            cache.insert(other, Name("peer.tnic"), OTHER, 60, 0);
+            cache.use_source(SOURCE);
+            CHECK_TRUE(cache.lookup(Name("peer.tnic"), 0).has_value());
+            CHECK_TRUE(cache.lookup(Name("peer.tnic"), 0).value() == SERVER);
+
+            cache.use_source(other);
+            CHECK_FALSE(cache.lookup(Name("peer.tnic"), 0).has_value());
+        }
     }
 
     TEST(DnsCacheTests, FullCacheEvictsTheEntryExpiringFirst)
@@ -2185,10 +2378,10 @@ namespace
         {
             name[4] = static_cast<char>('a' + i / 10);
             name[5] = static_cast<char>('0' + i % 10);
-            cache.insert(Name(minstd::string_view(name.data(), 11)), ipv4_address(10, 0, 0, static_cast<uint8_t>(i)), (i == 5) ? 10 : 100 + i, 0);
+            cache.insert(SOURCE, Name(minstd::string_view(name.data(), 11)), ipv4_address(10, 0, 0, static_cast<uint8_t>(i)), (i == 5) ? 10 : 100 + i, 0);
         }
 
-        cache.insert(Name("new.tnic"), SERVER, 100, 0);
+        cache.insert(SOURCE, Name("new.tnic"), SERVER, 100, 0);
 
         CHECK_TRUE(cache.lookup(Name("new.tnic"), 0).has_value());
         CHECK_FALSE(cache.lookup(Name("hosta5.tnic"), 0).has_value());
@@ -2281,6 +2474,35 @@ namespace
             nic.taken = nic.count;
 
             return bound;
+        }
+
+        //  Whether a lookup of peer.tnic started now is answered from the cache.  Empties the interface.
+
+        bool IsCached(uint64_t now)
+        {
+            const network_stack::lookup_handle lookup = Started(stack.start_lookup("peer.tnic", now));
+            const bool was_cached = stack.lookup(lookup).cached_;
+
+            stack.finish_lookup(lookup);
+            nic.taken = nic.count = 0;
+
+            return was_cached;
+        }
+
+        //  Looks peer.tnic up, has SERVER answer for a day, and checks that the answer is cached.
+
+        void CacheAnAnswer(uint64_t now)
+        {
+            const network_stack::lookup_handle lookup = Started(stack.start_lookup("peer.tnic", now));
+
+            CHECK_TRUE(NextDatagram());
+
+            const dns_message response = DnsResponse(sent.udp_->payload().be16(0), "peer.tnic", true, OTHER, 86400);
+
+            Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = sent.udp_->source_port()}, response.bytes()), now);
+            CHECK_EQUAL(static_cast<int>(network_stack::lookup_state::RESOLVED), static_cast<int>(stack.lookup(lookup).state_));
+            stack.finish_lookup(lookup);
+            CHECK_TRUE(IsCached(now));
         }
 
         void Configure()
@@ -2835,6 +3057,97 @@ namespace
         stack.finish_lookup(again);
 
         CHECK_TRUE(stack.lookup(Started(stack.start_lookup("peer.tnic", 60100))).state_ == LookupState::WAITING);
+    }
+
+    TEST(NetworkStackAddressingTests, AnAnswerIsCachedOnlyForTheServerAndLinkItCameFrom)
+    {
+        //  Bound again, though with the same server.
+
+        Configure();
+        CacheAnAnswer(0);
+        Configure();
+        CHECK_FALSE(IsCached(0));
+
+        //  The link comes up again.
+
+        CacheAnAnswer(0);
+        nic.link_up_count++;
+
+        const uint64_t up = Checked(10000);
+
+        Feed(ArpRequestFrame(SERVER), up);
+        nic.taken = nic.count = 0;
+        CHECK_FALSE(IsCached(up));
+
+        //  Another link's server takes over, and then an answer comes to a lookup from before that.
+
+        FakeInterface second;
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = ipv4_address(192, 168, 1, 50);
+        configuration.prefix_length_ = 24;
+        configuration.dns_server_ip_address_ = ipv4_address(192, 168, 1, 1);
+        CHECK_TRUE(stack.bind(second, configuration, up));
+
+        uint64_t now = up;
+
+        while (stack.configured(second)->ip_address_.is_unspecified())
+        {
+            now = stack.next_deadline();
+            stack.poll(now);
+        }
+
+        Feed(ArpRequestFrame(SERVER), now);
+        nic.taken = nic.count = 0;
+        CacheAnAnswer(now);
+
+        const network_stack::lookup_handle before = Started(stack.start_lookup("other.tnic", now));
+
+        CHECK_TRUE(NextDatagram());
+
+        const uint16_t id = sent.udp_->payload().be16(0);
+        const uint16_t port = sent.udp_->source_port();
+
+        nic.link_is_up = false;
+        CHECK_FALSE(IsCached(now));
+
+        const dns_message late = DnsResponse(id, "other.tnic", true, OTHER, 86400);
+
+        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, late.bytes()), now);
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(stack.lookup(before).state_));
+        CHECK_FALSE(stack.lookup(Started(stack.start_lookup("other.tnic", now))).cached_);
+
+        CHECK_TRUE(stack.unbind(second, now));
+    }
+
+    TEST(NetworkStackAddressingTests, ARenewalThatMovesUsForgetsCachedAnswers)
+    {
+        Lease(0);
+
+        const uint64_t renewal = stack.dhcp(nic)->lease_.renew_ms_;
+
+        Feed(ArpRequestFrame(SERVER), renewal - 1);
+        nic.taken = nic.count = 0;
+        CacheAnAnswer(renewal - 1);
+
+        //  The same link, binding and server, but another address.
+
+        stack.poll(renewal);
+        CHECK_TRUE(NextDatagram());
+        Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, dhcp_message::parse(sent.udp_->payload())->xid_, OTHER), HOST), renewal);
+
+        uint64_t now = renewal;
+
+        while (stack.configured(nic)->ip_address_ == HOST)
+        {
+            CHECK_TRUE(now <= renewal + address_claim_test_access::MAX_CHECK_MS);
+            now = stack.next_deadline();
+            stack.poll(now);
+        }
+
+        CHECK_TRUE(stack.configured(nic)->ip_address_ == OTHER);
+        CHECK_TRUE(stack.configured(nic)->dns_server_ip_address_ == SERVER);
+        CHECK_FALSE(IsCached(now));
     }
 
     TEST(NetworkStackAddressingTests, LookupRetriesThenTimesOut)

@@ -34,6 +34,13 @@ namespace minimaltcpip
             return (first < 128) ? 8 : (first < 192) ? 16 : 24;
         }
 
+        //  It would expire before its address could be checked, however soon the check began.
+
+        bool is_too_short_to_check( uint32_t        lease_seconds )
+        {
+            return static_cast<uint64_t>(lease_seconds) * 1000 <= address_claim::MAX_CHECK_MS;
+        }
+
         void append( dhcp_message::message_buffer            &bytes,
                      dhcp_option                         option,
                      byte_view                           value )
@@ -500,9 +507,17 @@ namespace minimaltcpip
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
+        //  A server that only confirms the address may leave out what it sent before.
+
+        const lease &held = (state_ == client_state::REBOOTING) ? suspended_ : lease_;
+        const lease previous = (held.ip_address_ == address) ? held : lease();
+
         uint32_t prefix = message.subnet_mask_.is_unspecified() ? 0 : prefix_length_of(message.subnet_mask_);
 
-        prefix = (prefix != 0) ? prefix : classful_prefix(address);
+        if (prefix == 0)
+        {
+            prefix = (previous.prefix_length_ != 0) ? previous.prefix_length_ : classful_prefix(address);
+        }
 
         if (address.is_network_or_broadcast_of(address, prefix))
         {
@@ -513,8 +528,12 @@ namespace minimaltcpip
 
         lease.ip_address_ = address;
         lease.prefix_length_ = prefix;
-        lease.gateway_ip_address_ = message.router_ip_address_.is_gateway_for(address, prefix) ? message.router_ip_address_ : ipv4_address();
-        lease.dns_server_ip_address_ = message.dns_server_ip_address_.is_another_host_from(address, prefix) ? message.dns_server_ip_address_ : ipv4_address();
+        lease.gateway_ip_address_ = message.router_ip_address_.is_gateway_for(address, prefix)       ? message.router_ip_address_
+                                    : previous.gateway_ip_address_.is_gateway_for(address, prefix) ? previous.gateway_ip_address_
+                                                                                                   : ipv4_address();
+        lease.dns_server_ip_address_ = message.dns_server_ip_address_.is_another_host_from(address, prefix)       ? message.dns_server_ip_address_
+                                       : previous.dns_server_ip_address_.is_another_host_from(address, prefix) ? previous.dns_server_ip_address_
+                                                                                                               : ipv4_address();
         lease.server_ = !message.server_identifier_.is_unspecified() ? message.server_identifier_
                        : (state_ == client_state::REQUESTING)          ? offer_server_ip_address_
                        : (state_ == client_state::REBOOTING)           ? suspended_.server_
@@ -557,7 +576,25 @@ namespace minimaltcpip
         state_ = client_state::CHECKING;
         candidate_ = granted;
         checking_.start(mac_address_, granted.ip_address_, random(), now_ms);
-        deadline_ms_ = has_lease() ? lease_.expires_ms_ : NO_DEADLINE;
+        deadline_ms_ = (has_lease() && (lease_.expires_ms_ < granted.expires_ms_)) ? lease_.expires_ms_ : granted.expires_ms_;
+    }
+
+    dhcp_client::event dhcp_client::abandon_check(uint64_t now_ms, dhcp_sender &sender)
+    {
+        const bool held = has_lease() || !suspended_.ip_address_.is_unspecified();
+
+        candidate_ = lease();
+        checking_.stop();
+        suspended_ = lease();
+
+        if (held)
+        {
+            return lose(now_ms, sender);
+        }
+
+        begin_selecting(now_ms, sender);
+
+        return event::NONE;
     }
 
     //  Nobody answered the probes: the checked address is ours, already announced once.  The lease's times still count
@@ -617,7 +654,7 @@ namespace minimaltcpip
         statistics_.losses_++;
         lease_ = lease();
         claim_.stop();
-        deadline_ms_ = NO_DEADLINE;
+        deadline_ms_ = candidate_.expires_ms_;
 
         return event::LOST;
     }
@@ -651,7 +688,8 @@ namespace minimaltcpip
         switch (state_)
         {
         case client_state::SELECTING:
-            if ((message.type_ == dhcp_message::message_type::OFFER) && message.your_address_.is_assignable_host() && !message.server_identifier_.is_unspecified())
+            if ((message.type_ == dhcp_message::message_type::OFFER) && message.your_address_.is_assignable_host() && !message.server_identifier_.is_unspecified() &&
+                ((message.lease_seconds_ == 0) || !is_too_short_to_check(message.lease_seconds_)))
             {
                 statistics_.offers_++;
                 offered_ip_address_ = message.your_address_;
@@ -666,7 +704,8 @@ namespace minimaltcpip
             break;
 
         case client_state::REQUESTING:
-            if ((message.type_ == dhcp_message::message_type::ACK) && (message.your_address_ == offered_ip_address_) && from_offer_server)
+            if ((message.type_ == dhcp_message::message_type::ACK) && (message.your_address_ == offered_ip_address_) && from_offer_server &&
+                !is_too_short_to_check(message.lease_seconds_))
             {
                 if (const lease_result granted = lease_from(message))
                 {
@@ -790,10 +829,7 @@ namespace minimaltcpip
 
         if (state_ == client_state::CHECKING)
         {
-            const event dropped = has_lease() ? give_up_old_address() : event::NONE;
-
-            checking_.start(mac_address_, candidate_.ip_address_, random(), now_ms);
-            return dropped;
+            return abandon_check(now_ms, sender);
         }
 
         if (!has_lease())
@@ -856,6 +892,11 @@ namespace minimaltcpip
 
         if (state_ == client_state::CHECKING)
         {
+            if (now_ms >= candidate_.expires_ms_)
+            {
+                return abandon_check(now_ms, sender);
+            }
+
             if (checking_.poll(now_ms, sender) == address_claim::event::CLAIMED)
             {
                 return bind();

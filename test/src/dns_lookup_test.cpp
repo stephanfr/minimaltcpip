@@ -62,7 +62,7 @@ namespace
     TEST_GROUP(DnsLookupTests)
     {
         recording_sender sender;
-        dns_lookup lookup{Name(), SERVER, ID, PORT};
+        dns_lookup lookup{Name(), {.server_ = SERVER}, ID, PORT};
 
         void Start()
         {
@@ -170,7 +170,7 @@ namespace
 
         for (const auto &response : responses)
         {
-            dns_lookup failing{Name(), SERVER, ID, PORT};
+            dns_lookup failing{Name(), {.server_ = SERVER}, ID, PORT};
             const Message message = Response(ID, response.flags_);
 
             failing.start(START, sender);
@@ -228,7 +228,7 @@ namespace
 
         for (const uint8_t code : {PORT_CODE, icmp_message::CODE_PROTOCOL_UNREACHABLE})
         {
-            dns_lookup refused{Name(), SERVER, ID, PORT};
+            dns_lookup refused{Name(), {.server_ = SERVER}, ID, PORT};
 
             refused.start(START, sender);
             check_step(refused.on_icmp_error({.destination_ = {SERVER, DNS_SERVER_PORT}, .reporter_ = SERVER, .type_ = UNREACHABLE, .code_ = code}),

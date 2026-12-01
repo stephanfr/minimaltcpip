@@ -26,7 +26,7 @@ namespace minimaltcpip
         TRUNCATED,                  //  the answer needs TCP, which this resolver doesn't have
         SERVER_UNREACHABLE,         //  the server answered port or protocol unreachable
         TIMED_OUT,                  //  no answer after dns_lookup::ATTEMPTS queries
-        NO_SERVER,                  //  no configured interface names a DNS server
+        NO_SERVER,                  //  no interface that is up has a DNS server
         BAD_NAME,                   //  not a host name dns_name::parse() accepts
     };
 
@@ -59,7 +59,7 @@ namespace minimaltcpip
 
         //  WAITING, and nothing sent until start().
 
-        dns_lookup( const dns_name &name, ipv4_address server, uint16_t id, uint16_t port ) noexcept;
+        dns_lookup( const dns_name &name, const dns_source &source, uint16_t id, uint16_t port ) noexcept;
 
         //  Settled from the start, with no port: a bad name, no server to ask, or the cached address.
 
@@ -94,6 +94,11 @@ namespace minimaltcpip
             return name_;
         }
 
+        const dns_source                            &source() const noexcept
+        {
+            return source_;
+        }
+
         //  0 if it has none.
 
         uint16_t                                    port() const noexcept
@@ -104,7 +109,7 @@ namespace minimaltcpip
     private:
 
         dns_name                                    name_;
-        ipv4_address                                server_;
+        dns_source                                  source_;
         uint16_t                                    id_ = 0;
         uint16_t                                    port_ = 0;
         uint64_t                                    deadline_ms_ = NO_DEADLINE;

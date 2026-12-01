@@ -384,6 +384,15 @@ namespace minimaltcpip
         return "unknown";
     }
 
+    void dns_cache::use_source(const dns_source &source) noexcept
+    {
+        if (source != source_)
+        {
+            clear();
+            source_ = source;
+        }
+    }
+
     dns_cache::lookup_result dns_cache::lookup(const dns_name &name, uint64_t now_ms) const noexcept
     {
         for (const entry &cached : entries_)
@@ -397,9 +406,9 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    void dns_cache::insert(const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept
+    void dns_cache::insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept
     {
-        if (ttl_seconds == 0)
+        if ((ttl_seconds == 0) || (source != source_))
         {
             return;
         }

@@ -551,7 +551,7 @@ namespace minimaltcpip
         {
             if (const auto lookup = lookups_.find(owner); lookup && lookup->result())
             {
-                dns_cache_.insert(lookup->name(), lookup->result()->ip_address_, lookup->result()->ttl_seconds_, lookup->result()->received_ms_);
+                dns_cache_.insert(lookup->source(), lookup->name(), lookup->result()->ip_address_, lookup->result()->ttl_seconds_, lookup->result()->received_ms_);
             }
         }
 
@@ -1041,6 +1041,24 @@ namespace minimaltcpip
         echoes_.release(which.id());
     }
 
+    minstd::optional<dns_source> network_stack::find_dns_source() const
+    {
+        for (uint32_t i = 0; i < MAX_BINDINGS; i++)
+        {
+            const configuration &in_use = links_[i].config_;
+
+            if (links_[i].can_send() && !in_use.dns_server_ip_address_.is_unspecified())
+            {
+                return dns_source{.server_ = in_use.dns_server_ip_address_,
+                                  .our_address_ = in_use.ip_address_,
+                                  .binding_ = binding_id(i),
+                                  .link_ups_ = bindings_[i].link_ups_};
+            }
+        }
+
+        return minstd::nullopt;
+    }
+
     network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, uint64_t now_ms)
     {
         recheck_links(now_ms);
@@ -1066,31 +1084,24 @@ namespace minimaltcpip
             return settled(lookup_state::BAD_NAME);
         }
 
+        const minstd::optional<dns_source> source = find_dns_source();
+
+        if (!source)
+        {
+            return settled(lookup_state::NO_SERVER);
+        }
+
+        dns_cache_.use_source(*source);
+
         if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now_ms))
         {
             increment(counter::DNS_CACHE_HITS);
             return settled(lookup_state::RESOLVED, *cached);
         }
 
-        ipv4_address server;
-
-        for (const ipv4_link &link : links_)
-        {
-            if (link.can_send() && !link.config_.dns_server_ip_address_.is_unspecified())
-            {
-                server = link.config_.dns_server_ip_address_;
-                break;
-            }
-        }
-
-        if (server.is_unspecified())
-        {
-            return settled(lookup_state::NO_SERVER);
-        }
-
         const uint16_t id = static_cast<uint16_t>(random() >> 48);
         const uint16_t port = ephemeral_port();
-        const control_block_id which = *lookups_.allocate(*parsed, server, id, port);
+        const control_block_id which = *lookups_.allocate(*parsed, *source, id, port);
 
         dispatcher_.bind(dispatch_key::for_udp(port), which);
 

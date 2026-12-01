@@ -6,9 +6,9 @@
 
 namespace minimaltcpip
 {
-    dns_lookup::dns_lookup(const dns_name &name, ipv4_address server, uint16_t id, uint16_t port) noexcept
+    dns_lookup::dns_lookup(const dns_name &name, const dns_source &source, uint16_t id, uint16_t port) noexcept
         : name_(name),
-          server_(server),
+          source_(source),
           id_(id),
           port_(port)
     {
@@ -40,7 +40,7 @@ namespace minimaltcpip
             return {.delivery_ = delivery::REFUSED};
         }
 
-        if ((input.source_.ip_address_ != server_) || (input.source_.port_ != DNS_SERVER_PORT))
+        if ((input.source_.ip_address_ != source_.server_) || (input.source_.port_ != DNS_SERVER_PORT))
         {
             return {.delivery_ = delivery::IGNORED, .counts_ = counter_set().add(stack_counters::DNS_RESPONSES_IGNORED)};
         }
@@ -83,12 +83,12 @@ namespace minimaltcpip
 
     step dns_lookup::on_icmp_error(const icmp_report &report)
     {
-        const bool about_a_query = (status_.state_ == lookup_state::WAITING) && (report.destination_.ip_address_ == server_) &&
+        const bool about_a_query = (status_.state_ == lookup_state::WAITING) && (report.destination_.ip_address_ == source_.server_) &&
                                    (report.destination_.port_ == DNS_SERVER_PORT);
         const bool not_served = (report.type_ == icmp_message::DESTINATION_UNREACHABLE) &&
                                 ((report.code_ == icmp_message::CODE_PORT_UNREACHABLE) || (report.code_ == icmp_message::CODE_PROTOCOL_UNREACHABLE));
 
-        if (!about_a_query || !not_served || (report.reporter_ != server_))
+        if (!about_a_query || !not_served || (report.reporter_ != source_.server_))
         {
             return {};
         }
@@ -124,7 +124,7 @@ namespace minimaltcpip
 
         status_.queries_++;
         deadline_ms_ = now_ms + RETRY_MS;
-        sender.send_udp(port_, {.ip_address_ = server_, .port_ = DNS_SERVER_PORT}, query.view());
+        sender.send_udp(port_, {.ip_address_ = source_.server_, .port_ = DNS_SERVER_PORT}, query.view());
 
         return {.counts_ = counter_set().add(stack_counters::DNS_QUERIES_SENT)};
     }

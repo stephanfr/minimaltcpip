@@ -242,10 +242,10 @@ namespace minimaltcpip
         event poll( uint64_t                        now_ms,
                     dhcp_sender                     &sender );
 
-        //  The link came up again: a lease held is SUSPENDED until it is confirmed and its address checked, a lease being
-        //      confirmed or checked is confirmed afresh, an address being checked is checked afresh, and a moved renewal's
-        //      old address is given up.  Without any of those, discovery starts again at once, unless a DECLINE's wait
-        //      isn't over.
+        //  The link came up again, perhaps on another network.  A lease held is SUSPENDED until it is confirmed and its
+        //      address checked, and one already SUSPENDED is confirmed afresh.  Otherwise discovery starts again at once,
+        //      unless a DECLINE's wait isn't over: a lease granted but still being checked is dropped, and with it the
+        //      old address of a renewal that moved, which is LOST.
 
         event link_up( uint64_t             now_ms,
                        dhcp_sender          &sender );
@@ -319,7 +319,7 @@ namespace minimaltcpip
         uint16_t                discover_seconds_ = 0;          //  a REQUEST repeats its DISCOVER's 'secs', for relays (RFC 2131 3.1)
         uint64_t                request_sent_ms_ = 0;           //  the first REQUEST of this transaction
         uint64_t                retry_ms_ = FIRST_RETRY_MS;
-        uint64_t                deadline_ms_ = NO_DEADLINE;     //  in CHECKING, when a held lease expires
+        uint64_t                deadline_ms_ = NO_DEADLINE;     //  in CHECKING, when the candidate or a held lease expires
         uint32_t                requests_sent_ = 0;
         uint32_t                recent_conflicts_ = 0;          //  since the last lease bound
         lease                   suspended_;                     //  held when the link came up, until it is confirmed, kept or lost
@@ -365,6 +365,12 @@ namespace minimaltcpip
 
         void            begin_checking( const lease         &granted,
                                         uint64_t            now_ms );
+
+        //  Drops the candidate and starts over.  LOST if a lease was held or suspended.
+
+        event           abandon_check( uint64_t             now_ms,
+                                       dhcp_sender          &sender );
+
         event           bind();
 
         void            decline( const lease                &declined,

@@ -12,6 +12,7 @@
 #include <result>
 #include <string_view>
 
+#include "control_block.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
@@ -153,7 +154,19 @@ namespace minimaltcpip
         uint32_t ttl_seconds_ = 0;
     };
 
-    //  Names to addresses until their TTLs run out.  Times are milliseconds on any monotonic clock.
+    //  A server, and what tells its link's network from another: the same server address can be on both.
+
+    struct dns_source
+    {
+        ipv4_address             server_;
+        ipv4_address             our_address_;
+        control_block_id         binding_;             //  another each time an interface is bound
+        uint32_t                 link_ups_ = 0;
+
+        bool operator==( const dns_source & ) const noexcept = default;
+    };
+
+    //  Names to addresses until their TTLs run out, all from one source.  Times are milliseconds on any monotonic clock.
 
     class dns_cache
     {
@@ -163,11 +176,16 @@ namespace minimaltcpip
 
         using lookup_result = minstd::value_result<minstd::simple_success_or_failure, ipv4_address>;
 
+        //  Forgets any other source's answers.
+
+        void use_source(const dns_source &source) noexcept;
+
         lookup_result lookup(const dns_name &name, uint64_t now_ms) const noexcept;
 
-        //  A TTL of 0 isn't cached.  When full, the entry that expires first makes way.
+        //  Nothing for a TTL of 0, or an answer from a source other than the one in use.  When full, the entry that
+        //      expires first makes way.
 
-        void insert(const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept;
+        void insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept;
 
         void clear() noexcept;
 
@@ -180,6 +198,7 @@ namespace minimaltcpip
             uint64_t expires_ms_ = 0;
         };
 
+        dns_source source_;
         minstd::array<entry, ENTRIES> entries_;
     };
 } // namespace minimaltcpip

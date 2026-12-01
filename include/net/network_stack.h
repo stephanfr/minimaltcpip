@@ -593,10 +593,16 @@ private:
                                         const classification&        decided,
                                         uint64_t                     now_ms );
 
+	//  Runs each of the table's deadlines that is due.
+
+	template <typename TABLE>
+	void                       poll_table( TABLE&          				table,
+                                           uint64_t        				now_ms );
+
 	//  Counts and completes what a control block did.
 
-	void                       apply_step( control_block_id        owner,
-                                           const step&             taken );
+	void                       apply_step( control_block_id        		owner,
+                                           const step&             		taken );
 
 	//  As above, for the packet 'decided' is about: a REFUSED step answers it as unclaimed.
 
@@ -612,13 +618,10 @@ private:
                                           const classification&        decided,
                                           uint64_t                     now_ms );
 
-	void                       deliver_udp_legacy( uint32_t                     binding,
-                                                   const classification&        decided,
-                                                   uint64_t                     now_ms );
+	//  A datagram to the DHCP client's port, on a binding whose client is running.
 
-	void                       input_dhcp( uint32_t         binding,
-                                           byte_view        data,
-                                           uint64_t         now_ms );
+	step                       deliver_dhcp( uint32_t                binding,
+                                             const udp_input&        input );
 
 	//  The source address of a datagram sent that way.
 

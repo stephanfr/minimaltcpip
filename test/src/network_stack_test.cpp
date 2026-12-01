@@ -2280,6 +2280,59 @@ namespace
             .to_frame({.source_ = PEER_MAC, .destination_ = to_mac});
     }
 
+    TEST(NetworkStackTests, AFragmentWaitingForTheRestIsADeadline)
+    {
+        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+
+        stack.input(nic, FragmentOf(UdpToHost(5000, 200), 0, 104, true), now);
+        CHECK_EQUAL(now + ipv4_reassembler::TIMEOUT_MS, stack.next_deadline());
+
+        stack.poll(stack.next_deadline());
+        CHECK_EQUAL(1, Count(Counter::IP_REASSEMBLY_TIMEOUTS));
+        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+    }
+
+    TEST(NetworkStackTests, ALearnedRouteIsADeadline)
+    {
+        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+
+        stack.input(nic, RedirectFrame({}), now);
+        CHECK_EQUAL(1, Count(Counter::ICMP_REDIRECTS_ACCEPTED));
+        CHECK_EQUAL(now + route_cache::LIFETIME_MS, stack.next_deadline());
+
+        stack.poll(stack.next_deadline());
+        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+    }
+
+    TEST(NetworkStackTests, AHeldDatagramWhoseResolutionWasEvictedIsADeadline)
+    {
+        const network_stack::echo_handle held = Started(stack.start_echo(SILENT, 1, 0, now));
+
+        //  Enough newer resolutions to push out SILENT's, the oldest.
+
+        for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
+        {
+            stack.finish_echo(Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), 1, 0, now + 1)));
+            nic.count = nic.taken = 0;
+        }
+
+        //  They all fail first, and leave only the held datagram.
+
+        for (uint64_t at = now + 1; at <= now + 1 + arp_cache_test_access::MAX_REQUESTS * arp_cache_test_access::RETRY_MS; at += 100)
+        {
+            stack.poll(at);
+            nic.count = nic.taken = 0;
+        }
+
+        CHECK_EQUAL(arp_cache_test_access::ENTRIES, Count(Counter::ARP_FAILURES));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(held).state_));
+        CHECK_EQUAL(now + network_stack::HOLD_MS, stack.next_deadline());
+
+        stack.poll(stack.next_deadline());
+        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(stack.echo(held).state_));
+        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+    }
+
     TEST(NetworkStackTests, ARedirectMovesOnlyThatDestinationToTheNewGateway)
     {
         LearnPeer();

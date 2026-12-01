@@ -2892,6 +2892,24 @@ namespace
         CHECK_EQUAL(1, nic.Pending());
     }
 
+    TEST(NetworkStackAddressingTests, AMalformedDhcpMessageIsCountedAndChangesNothing)
+    {
+        const uint64_t announced = Lease(0) + address_claim_test_access::ANNOUNCE_INTERVAL_MS;
+        const minstd::array<uint8_t, 8> payload = {};
+
+        take_completions(stack);
+
+        const counter_values before = counter_snapshot(stack);
+
+        Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DHCP_SERVER_PORT, .destination_ = DHCP_CLIENT_PORT}, byte_view(payload)), announced);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::DHCP_MALFORMED});
+        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(stack.dhcp(nic)->state_));
+        CHECK_TRUE(stack.configured(nic)->ip_address_ == HOST);
+        CHECK_EQUAL(0, nic.Pending());
+        check_no_completions(stack);
+    }
+    
     TEST(NetworkStackAddressingTests, OnlyTheServerRefusingThePortEndsALookup)
     {
         Configure();

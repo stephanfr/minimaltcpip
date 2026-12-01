@@ -632,12 +632,18 @@ void network_stack::dispatch(uint32_t index, const classification &decided, uint
         deliver(sockets_, *owner, udp_input_from, index, decided, now_ms);
         break;
 
-    case control_block_kind::NONE:
     case control_block_kind::BINDING:
-        if (decided.parsed().udp_)
+
+        //  An error about what its DHCP client sent changes nothing: the client's retries ride it out.
+
+        if (decided.event() == dispatch_event::DATA)
         {
-            deliver_udp_legacy(index, decided, now_ms);
+            apply_step(*owner, deliver_dhcp(index, udp_input_from(decided, now_ms)), index, decided, now_ms);
         }
+        break;
+
+    case control_block_kind::NONE:
+        unclaimed(index, decided, now_ms);
         break;
     }
 }
@@ -743,48 +749,27 @@ void network_stack::observe_redirect(uint32_t index, const ipv4_header &packet, 
     increment(counter::ICMP_REDIRECTS_ACCEPTED);
 }
 
-//  DHCP replies go to the binding's client.
-
-void network_stack::deliver_udp_legacy(uint32_t index, const classification &decided, uint64_t now_ms)
+step network_stack::deliver_dhcp(uint32_t index, const udp_input &input)
 {
-    const udp_datagram &datagram = *decided.parsed().udp_;
+    //  The client is listening here, whatever the source, so this isn't refused.
 
-    if (datagram.destination_port() == DHCP_CLIENT_PORT)
+    if (input.source_.port_ != DHCP_SERVER_PORT)
     {
-        if (bindings_[index].dhcp_.state() == dhcp_client::client_state::STOPPED)
-        {
-            unclaimed(index, decided, now_ms);
-        }
-        else if (datagram.source_port() == DHCP_SERVER_PORT)
-        {
-            input_dhcp(index, datagram.payload(), now_ms);
-        }
-        else
-        {
-            //  A running client is listening here, whatever this datagram's source, so it isn't refused.
-
-            increment(counter::UDP_NO_PORT);
-        }
-
-        return;
+        return {.delivery_ = delivery::IGNORED, .counts_ = counter_set().add(counter::UDP_NO_PORT)};
     }
 
-    unclaimed(index, decided, now_ms);
-}
-
-void network_stack::input_dhcp(uint32_t index, byte_view data, uint64_t now_ms)
-{
-    const dhcp_message::parse_result message = dhcp_message::parse(data);
+    const dhcp_message::parse_result message = dhcp_message::parse(input.payload_);
 
     if (!message)
     {
-        increment(counter::DHCP_MALFORMED);
-        return;
+        return {.counts_ = counter_set().add(counter::DHCP_MALFORMED)};
     }
 
-    binding_sender sender(*this, index, now_ms);
+    binding_sender sender(*this, index, input.now_ms_);
 
-    apply_dhcp(index, bindings_[index].dhcp_.input(*message, now_ms, sender));
+    apply_dhcp(index, bindings_[index].dhcp_.input(*message, input.now_ms_, sender));
+
+    return {};
 }
 
 void network_stack::apply_dhcp(uint32_t index, dhcp_client::event event)
@@ -1183,6 +1168,21 @@ void network_stack::forget_link_state(uint32_t index)
     routes_.forget(index);
 }
 
+template <typename TABLE>
+void network_stack::poll_table(TABLE &table, uint64_t now_ms)
+{
+    table.for_each([&](control_block_id which, auto &block)
+                   {
+                       if (now_ms >= block.next_deadline())
+                       {
+                           owner_sender sender(*this, which, now_ms);
+
+                           apply_step(which, block.on_deadline(now_ms, sender));
+                       } });
+}
+
+//  next_deadline() covers the same things.
+
 void network_stack::poll(uint64_t now_ms)
 {
     for (uint32_t index = 0; index < MAX_BINDINGS; index++)
@@ -1241,47 +1241,45 @@ void network_stack::poll(uint64_t now_ms)
         }
     }
 
-    lookups_.for_each([&](control_block_id which, dns_lookup &lookup)
-                      {
-                          if (now_ms >= lookup.next_deadline())
-                          {
-                              owner_sender sender(*this, which, now_ms);
-
-                              apply_step(which, lookup.on_deadline(now_ms, sender));
-                          } });
+    poll_table(echoes_, now_ms);
+    poll_table(lookups_, now_ms);
+    poll_table(sockets_, now_ms);
 }
 
 uint64_t network_stack::next_deadline() const
 {
     uint64_t next = NO_DEADLINE;
 
+    const auto consider = [&next](uint64_t deadline)
+    { next = (deadline < next) ? deadline : next; };
+
+    const auto consider_block = [&consider](control_block_id, const auto &block)
+    { consider(block.next_deadline()); };
+
     for (const binding_record &binding : bindings_)
     {
         if (binding.bound())
         {
-            const uint64_t arp = binding.neighbours_.next_deadline();
-            const uint64_t dhcp = binding.dhcp_.next_deadline();
-            const uint64_t claim = binding.claim_.next_deadline();
-
-            next = (arp < next) ? arp : next;
-            next = (dhcp < next) ? dhcp : next;
-            next = (claim < next) ? claim : next;
+            consider(binding.neighbours_.next_deadline());
+            consider(binding.dhcp_.next_deadline());
+            consider(binding.claim_.next_deadline());
         }
     }
+
+    consider(routes_.next_deadline());
+    consider(reassembler_.next_deadline());
 
     for (const held_datagram &held : held_)
     {
-        if (held.used_ && (held.expires_ms_ < next))
+        if (held.used_)
         {
-            next = held.expires_ms_;
+            consider(held.expires_ms_);
         }
     }
 
-    next = (reassembler_.next_deadline() < next) ? reassembler_.next_deadline() : next;
-    next = (routes_.next_deadline() < next) ? routes_.next_deadline() : next;
-
-    lookups_.for_each([&](control_block_id, const dns_lookup &lookup)
-                      { next = (lookup.next_deadline() < next) ? lookup.next_deadline() : next; });
+    echoes_.for_each(consider_block);
+    lookups_.for_each(consider_block);
+    sockets_.for_each(consider_block);
 
     return next;
 }

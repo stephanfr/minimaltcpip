@@ -6,59 +6,62 @@
 
 #include "network_stack.h"
 
-class network_stack_test_access
+namespace minimaltcpip
 {
-public:
-    static constexpr uint32_t MAX_ECHOES = network_stack::MAX_ECHOES;
-    static constexpr uint32_t MAX_HELD_FRAMES = ipv4_output::MAX_HELD_FRAMES;
-    static constexpr uint32_t MAX_UDP_SOCKETS = network_stack::MAX_UDP_SOCKETS;
-    static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket::QUEUE_DEPTH;
-    static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
-    static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
-    static constexpr uint64_t DNS_RETRY_MS = dns_lookup::RETRY_MS;
-    static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
-
-    static control_block_id binding_id(const network_stack &stack, uint32_t binding)
+    class network_stack_test_access
     {
-        return stack.binding_id(binding);
-    }
+    public:
+        static constexpr uint32_t MAX_ECHOES = network_stack::MAX_ECHOES;
+        static constexpr uint32_t MAX_HELD_FRAMES = ipv4_output::MAX_HELD_FRAMES;
+        static constexpr uint32_t MAX_UDP_SOCKETS = network_stack::MAX_UDP_SOCKETS;
+        static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket::QUEUE_DEPTH;
+        static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
+        static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
+        static constexpr uint64_t DNS_RETRY_MS = dns_lookup::RETRY_MS;
+        static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
 
-    //  Insure that each live control block is found by its own key, and nothing but those and the reserved port is bound.
-
-    static bool dispatcher_agrees(const network_stack &stack)
-    {
-        size_t expected = 1;
-        bool agrees = true;
-
-        auto expect = [&](const dispatch_key &key, control_block_id owner)
+        static control_block_id binding_id(const network_stack &stack, uint32_t binding)
         {
-            const frame_dispatcher::find_result found = stack.dispatcher_.find(key);
-
-            agrees = agrees && found && (*found == owner);
-            expected++;
-        };
-
-        stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
-                               { expect(dispatch_key::for_echo(echo.identifier()), which); });
-
-        stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
-                                {
-                                    if (lookup.port() != 0)
-                                    {
-                                        expect(dispatch_key::for_udp(lookup.port()), which);
-                                    } });
-
-        stack.sockets_.for_each([&](control_block_id which, const udp_socket &socket)
-                                { expect(dispatch_key::for_udp(socket.port()), which); });
-
-        for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
-        {
-            if (stack.links_[i].bound() && (stack.bindings_[i].dhcp_.state() != dhcp_client::client_state::STOPPED))
-            {
-                expect(dispatch_key::for_udp(DHCP_CLIENT_PORT, i), stack.binding_id(i));
-            }
+            return stack.binding_id(binding);
         }
 
-        return agrees && (stack.dispatcher_.size() == expected);
-    }
-};
+        //  Insure that each live control block is found by its own key, and nothing but those and the reserved port is bound.
+
+        static bool dispatcher_agrees(const network_stack &stack)
+        {
+            size_t expected = 1;
+            bool agrees = true;
+
+            auto expect = [&](const dispatch_key &key, control_block_id owner)
+            {
+                const frame_dispatcher::find_result found = stack.dispatcher_.find(key);
+
+                agrees = agrees && found && (*found == owner);
+                expected++;
+            };
+
+            stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
+                                   { expect(dispatch_key::for_echo(echo.identifier()), which); });
+
+            stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
+                                    {
+                                        if (lookup.port() != 0)
+                                        {
+                                            expect(dispatch_key::for_udp(lookup.port()), which);
+                                        } });
+
+            stack.sockets_.for_each([&](control_block_id which, const udp_socket &socket)
+                                    { expect(dispatch_key::for_udp(socket.port()), which); });
+
+            for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
+            {
+                if (stack.links_[i].bound() && (stack.bindings_[i].dhcp_.state() != dhcp_client::client_state::STOPPED))
+                {
+                    expect(dispatch_key::for_udp(DHCP_CLIENT_PORT, i), stack.binding_id(i));
+                }
+            }
+
+            return agrees && (stack.dispatcher_.size() == expected);
+        }
+    };
+} // namespace minimaltcpip

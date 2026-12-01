@@ -4,142 +4,145 @@
 
 #include "dns_lookup.h"
 
-dns_lookup::dns_lookup(const dns_name &name, ipv4_address server, uint16_t id, uint16_t port) noexcept
-    : name_(name),
-      server_(server),
-      id_(id),
-      port_(port)
+namespace minimaltcpip
 {
-    status_.state_ = lookup_state::WAITING;
-}
-
-dns_lookup::dns_lookup(lookup_state settled, const minstd::optional<ipv4_address> &cached) noexcept
-{
-    status_.state_ = settled;
-
-    if (cached)
+    dns_lookup::dns_lookup(const dns_name &name, ipv4_address server, uint16_t id, uint16_t port) noexcept
+        : name_(name),
+          server_(server),
+          id_(id),
+          port_(port)
     {
-        status_.ip_address_ = *cached;
-        status_.cached_ = true;
-    }
-}
-
-step dns_lookup::start(uint64_t now_ms, control_block_sender &sender)
-{
-    return send_query(now_ms, sender);
-}
-
-step dns_lookup::on_input(const udp_input &input, control_block_sender &)
-{
-    //  A settled lookup keeps its port, so that nobody else gets it, but no longer listens on it.
-
-    if (status_.state_ != lookup_state::WAITING)
-    {
-        return {.delivery_ = delivery::REFUSED};
+        status_.state_ = lookup_state::WAITING;
     }
 
-    if ((input.source_.ip_address_ != server_) || (input.source_.port_ != DNS_SERVER_PORT))
+    dns_lookup::dns_lookup(lookup_state settled, const minstd::optional<ipv4_address> &cached) noexcept
     {
-        return {.delivery_ = delivery::IGNORED, .counts_ = counter_set().add(stack_counters::DNS_RESPONSES_IGNORED)};
+        status_.state_ = settled;
+
+        if (cached)
+        {
+            status_.ip_address_ = *cached;
+            status_.cached_ = true;
+        }
     }
 
-    const dns_response::parse_result response = dns_response::parse(input.payload_, id_, name_);
-
-    if (response)
+    step dns_lookup::start(uint64_t now_ms, control_block_sender &sender)
     {
-        status_.ip_address_ = response->address();
-        result_ = answer{.ip_address_ = response->address(), .ttl_seconds_ = response->ttl_seconds(), .received_ms_ = input.now_ms_};
-        return settle_with_response(lookup_state::RESOLVED);
+        return send_query(now_ms, sender);
     }
 
-    switch (response.result_code())
+    step dns_lookup::on_input(const udp_input &input, control_block_sender &)
     {
-    case dns_response::parse_result_code::SUCCESS: //  answered above
-        break;
+        //  A settled lookup keeps its port, so that nobody else gets it, but no longer listens on it.
 
-    case dns_response::parse_result_code::NO_ADDRESS:
-        return settle_with_response(lookup_state::NOT_FOUND);
+        if (status_.state_ != lookup_state::WAITING)
+        {
+            return {.delivery_ = delivery::REFUSED};
+        }
 
-    case dns_response::parse_result_code::SERVER_FAILED:
-        return settle_with_response(lookup_state::SERVER_FAILED);
+        if ((input.source_.ip_address_ != server_) || (input.source_.port_ != DNS_SERVER_PORT))
+        {
+            return {.delivery_ = delivery::IGNORED, .counts_ = counter_set().add(stack_counters::DNS_RESPONSES_IGNORED)};
+        }
 
-    case dns_response::parse_result_code::TRUNCATED:
-        return settle_with_response(lookup_state::TRUNCATED);
+        const dns_response::parse_result response = dns_response::parse(input.payload_, id_, name_);
 
-    //  Anyone can send a datagram to the port: only a matching response ends the lookup.
+        if (response)
+        {
+            status_.ip_address_ = response->address();
+            result_ = answer{.ip_address_ = response->address(), .ttl_seconds_ = response->ttl_seconds(), .received_ms_ = input.now_ms_};
+            return settle_with_response(lookup_state::RESOLVED);
+        }
 
-    case dns_response::parse_result_code::NOT_OURS:
-    case dns_response::parse_result_code::MALFORMED:
-        break;
+        switch (response.result_code())
+        {
+        case dns_response::parse_result_code::SUCCESS: //  answered above
+            break;
+
+        case dns_response::parse_result_code::NO_ADDRESS:
+            return settle_with_response(lookup_state::NOT_FOUND);
+
+        case dns_response::parse_result_code::SERVER_FAILED:
+            return settle_with_response(lookup_state::SERVER_FAILED);
+
+        case dns_response::parse_result_code::TRUNCATED:
+            return settle_with_response(lookup_state::TRUNCATED);
+
+        //  Anyone can send a datagram to the port: only a matching response ends the lookup.
+
+        case dns_response::parse_result_code::NOT_OURS:
+        case dns_response::parse_result_code::MALFORMED:
+            break;
+        }
+
+        return {.counts_ = counter_set().add(stack_counters::DNS_RESPONSES_IGNORED)};
     }
 
-    return {.counts_ = counter_set().add(stack_counters::DNS_RESPONSES_IGNORED)};
-}
+    //  Only the server itself saying nobody serves the port ends a lookup: a router's error may pass, and the retries ride
+    //      it out.
 
-//  Only the server itself saying nobody serves the port ends a lookup: a router's error may pass, and the retries ride
-//      it out.
+    step dns_lookup::on_icmp_error(const icmp_report &report)
+    {
+        const bool about_a_query = (status_.state_ == lookup_state::WAITING) && (report.destination_.ip_address_ == server_) &&
+                                   (report.destination_.port_ == DNS_SERVER_PORT);
+        const bool not_served = (report.type_ == icmp_message::DESTINATION_UNREACHABLE) &&
+                                ((report.code_ == icmp_message::CODE_PORT_UNREACHABLE) || (report.code_ == icmp_message::CODE_PROTOCOL_UNREACHABLE));
 
-step dns_lookup::on_icmp_error(const icmp_report &report)
-{
-    const bool about_a_query = (status_.state_ == lookup_state::WAITING) && (report.destination_.ip_address_ == server_) &&
-                               (report.destination_.port_ == DNS_SERVER_PORT);
-    const bool not_served = (report.type_ == icmp_message::DESTINATION_UNREACHABLE) &&
-                            ((report.code_ == icmp_message::CODE_PORT_UNREACHABLE) || (report.code_ == icmp_message::CODE_PROTOCOL_UNREACHABLE));
+        if (!about_a_query || !not_served || (report.reporter_ != server_))
+        {
+            return {};
+        }
 
-    if (!about_a_query || !not_served || (report.reporter_ != server_))
+        return settle(lookup_state::SERVER_UNREACHABLE);
+    }
+
+    step dns_lookup::on_deadline(uint64_t now_ms, control_block_sender &sender)
+    {
+        if (status_.state_ != lookup_state::WAITING)
+        {
+            return {};
+        }
+
+        return (status_.queries_ >= ATTEMPTS) ? settle(lookup_state::TIMED_OUT) : send_query(now_ms, sender);
+    }
+
+    step dns_lookup::on_send_failed(send_failure)
     {
         return {};
     }
 
-    return settle(lookup_state::SERVER_UNREACHABLE);
-}
-
-step dns_lookup::on_deadline(uint64_t now_ms, control_block_sender &sender)
-{
-    if (status_.state_ != lookup_state::WAITING)
+    uint64_t dns_lookup::next_deadline() const noexcept
     {
-        return {};
+        return deadline_ms_;
     }
 
-    return (status_.queries_ >= ATTEMPTS) ? settle(lookup_state::TIMED_OUT) : send_query(now_ms, sender);
-}
+    //  Whether it was sent doesn't matter: a retry covers it.
 
-step dns_lookup::on_send_failed(send_failure)
-{
-    return {};
-}
+    step dns_lookup::send_query(uint64_t now_ms, control_block_sender &sender)
+    {
+        const dns_query::bytes_type query = dns_query{id_, name_}.to_bytes();
 
-uint64_t dns_lookup::next_deadline() const noexcept
-{
-    return deadline_ms_;
-}
+        status_.queries_++;
+        deadline_ms_ = now_ms + RETRY_MS;
+        sender.send_udp(port_, {.ip_address_ = server_, .port_ = DNS_SERVER_PORT}, query.view());
 
-//  Whether it was sent doesn't matter: a retry covers it.
+        return {.counts_ = counter_set().add(stack_counters::DNS_QUERIES_SENT)};
+    }
 
-step dns_lookup::send_query(uint64_t now_ms, control_block_sender &sender)
-{
-    const dns_query::bytes_type query = dns_query{id_, name_}.to_bytes();
+    step dns_lookup::settle(lookup_state state)
+    {
+        status_.state_ = state;
+        deadline_ms_ = NO_DEADLINE;
 
-    status_.queries_++;
-    deadline_ms_ = now_ms + RETRY_MS;
-    sender.send_udp(port_, {.ip_address_ = server_, .port_ = DNS_SERVER_PORT}, query.view());
+        return {.event_ = completion_event::SETTLED};
+    }
 
-    return {.counts_ = counter_set().add(stack_counters::DNS_QUERIES_SENT)};
-}
+    step dns_lookup::settle_with_response(lookup_state state)
+    {
+        step taken = settle(state);
 
-step dns_lookup::settle(lookup_state state)
-{
-    status_.state_ = state;
-    deadline_ms_ = NO_DEADLINE;
+        taken.counts_.add(stack_counters::DNS_RESPONSES);
 
-    return {.event_ = completion_event::SETTLED};
-}
-
-step dns_lookup::settle_with_response(lookup_state state)
-{
-    step taken = settle(state);
-
-    taken.counts_.add(stack_counters::DNS_RESPONSES);
-
-    return taken;
-}
+        return taken;
+    }
+} // namespace minimaltcpip

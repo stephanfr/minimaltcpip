@@ -18,84 +18,87 @@
 #include "ring_queue.h"
 #include "udp.h"
 
-struct received_datagram
+namespace minimaltcpip
 {
-    udp_endpoint                                source_;
-    byte_buffer<udp_datagram::MAX_PAYLOAD>      payload_;
-};
-
-//  An ICMP error about a datagram a socket sent (RFC 1122 4.1.3.3).
-
-struct udp_error
-{
-    udp_endpoint        destination_;                     //  of the datagram it is about
-    ipv4_address        reporter_;
-    uint8_t             type_ = 0;
-    uint8_t             code_ = 0;
-};
-
-enum class receive_udp_result_code : uint32_t
-{
-    SUCCESS = 0,
-    NO_SOCKET,
-    EMPTY,
-};
-
-//  An open port's queue of datagrams, and the latest error about what was sent from it.
-
-class udp_socket
-{
-public:
-
-    using input_type = udp_input;
-
-    static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
-    static constexpr uint64_t        NO_DEADLINE = ~0ULL;
-
-    using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
-    using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
-
-    explicit udp_socket( uint16_t port ) noexcept
-        : port_(port)
+    struct received_datagram
     {
-    }
+        udp_endpoint                                source_;
+        byte_buffer<udp_datagram::MAX_PAYLOAD>      payload_;
+    };
 
-    //  RECEIVED only when the queue was empty: whoever reads it reads until it is empty again.
+    //  An ICMP error about a datagram a socket sent (RFC 1122 4.1.3.3).
 
-    step                             on_input( const udp_input              &input,
-                                               control_block_sender         &sender );
-
-    step                             on_icmp_error( const icmp_report       &report );
-    step                             on_deadline( uint64_t                  now_ms,
-                                                  control_block_sender      &sender );
-
-    //  Nothing: UDP promises no more.
-
-    step                             on_send_failed( send_failure failure );
-
-    uint64_t                         next_deadline() const noexcept
+    struct udp_error
     {
-        return NO_DEADLINE;
-    }
+        udp_endpoint        destination_;                     //  of the datagram it is about
+        ipv4_address        reporter_;
+        uint8_t             type_ = 0;
+        uint8_t             code_ = 0;
+    };
 
-    uint16_t                         port() const noexcept
+    enum class receive_udp_result_code : uint32_t
     {
-        return port_;
-    }
+        SUCCESS = 0,
+        NO_SOCKET,
+        EMPTY,
+    };
 
-    //  The oldest datagram, or EMPTY.
+    //  An open port's queue of datagrams, and the latest error about what was sent from it.
 
-    receive_result                   receive();
+    class udp_socket
+    {
+    public:
 
-    //  The latest error, once, or EMPTY.
+        using input_type = udp_input;
 
-    error_result                     take_error();
+        static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
+        static constexpr uint64_t        NO_DEADLINE = ~0ULL;
 
-private:
+        using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
+        using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
-    uint16_t                                              port_;
-    minstd::optional<udp_error>                           error_;
-    ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
-};
+        explicit udp_socket( uint16_t port ) noexcept
+            : port_(port)
+        {
+        }
 
-static_assert(control_block<udp_socket>);
+        //  RECEIVED only when the queue was empty: whoever reads it reads until it is empty again.
+
+        step                             on_input( const udp_input              &input,
+                                                   control_block_sender         &sender );
+
+        step                             on_icmp_error( const icmp_report       &report );
+        step                             on_deadline( uint64_t                  now_ms,
+                                                      control_block_sender      &sender );
+
+        //  Nothing: UDP promises no more.
+
+        step                             on_send_failed( send_failure failure );
+
+        uint64_t                         next_deadline() const noexcept
+        {
+            return NO_DEADLINE;
+        }
+
+        uint16_t                         port() const noexcept
+        {
+            return port_;
+        }
+
+        //  The oldest datagram, or EMPTY.
+
+        receive_result                   receive();
+
+        //  The latest error, once, or EMPTY.
+
+        error_result                     take_error();
+
+    private:
+
+        uint16_t                                              port_;
+        minstd::optional<udp_error>                           error_;
+        ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
+    };
+
+    static_assert(control_block<udp_socket>);
+} // namespace minimaltcpip

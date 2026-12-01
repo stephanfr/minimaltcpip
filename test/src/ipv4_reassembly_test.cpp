@@ -12,6 +12,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Code = ipv4_reassembler::add_result_code;
 
     const ipv4_address SOURCE(10, 0, 2, 2);

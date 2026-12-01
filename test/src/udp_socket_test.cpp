@@ -12,6 +12,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = stack_counters;
     using ReceiveCode = receive_udp_result_code;
 

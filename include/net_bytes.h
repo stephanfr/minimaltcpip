@@ -10,273 +10,276 @@
 
 #include <array>
 
-//  Bytes someone else owns, read-only, which must outlive the view.  Every read is bounds-checked: past the end it
-//      gives zeros, never the bytes beyond, and a subview past the end is empty.
-
-class byte_view
+namespace minimaltcpip
 {
-public:
-    constexpr byte_view() noexcept = default;
+    //  Bytes someone else owns, read-only, which must outlive the view.  Every read is bounds-checked: past the end it
+    //      gives zeros, never the bytes beyond, and a subview past the end is empty.
 
-    //  Bytes from outside the library: a device's ring or a C structure.
-
-    constexpr byte_view(const uint8_t *data, size_t length) noexcept
-        : data_((length == 0) ? nullptr : data),
-          length_((data == nullptr) ? 0 : length)
+    class byte_view
     {
-    }
+    public:
+        constexpr byte_view() noexcept = default;
 
-    template <size_t LENGTH>
-    constexpr byte_view(const uint8_t (&bytes)[LENGTH]) noexcept
-        : data_(bytes),
-          length_(LENGTH)
-    {
-    }
+        //  Bytes from outside the library: a device's ring or a C structure.
 
-    template <size_t LENGTH>
-    constexpr byte_view(const minstd::array<uint8_t, LENGTH> &bytes) noexcept
-        : data_(bytes.data()),
-          length_(LENGTH)
-    {
-    }
-
-    template <size_t LENGTH>
-    constexpr byte_view(const minstd::array<uint8_t, LENGTH> &bytes, size_t length) noexcept
-        : data_((length == 0) ? nullptr : bytes.data()),
-          length_((bytes.data() == nullptr) ? 0 : (length < LENGTH ? length : LENGTH))
-    {
-    }
-
-    //  For copying out to something outside the library; null when empty.
-
-    constexpr const uint8_t *data() const noexcept
-    {
-        return data_;
-    }
-
-    constexpr size_t length() const noexcept
-    {
-        return length_;
-    }
-
-    constexpr bool empty() const noexcept
-    {
-        return length_ == 0;
-    }
-
-    constexpr uint8_t operator[](size_t index) const noexcept
-    {
-        return (index < length_) ? data_[index] : 0;
-    }
-
-    //  Network byte order (big-endian), at any alignment.
-
-    constexpr uint16_t be16(size_t offset) const noexcept
-    {
-        return static_cast<uint16_t>((operator[](offset) << 8) | operator[](offset + 1));
-    }
-
-    constexpr uint32_t be32(size_t offset) const noexcept
-    {
-        return (static_cast<uint32_t>(be16(offset)) << 16) | be16(offset + 2);
-    }
-
-    constexpr byte_view first(size_t length) const noexcept
-    {
-        return byte_view(data_, (length < length_) ? length : length_);
-    }
-
-    //  At most 'length' bytes from 'offset'.
-
-    constexpr byte_view subview(size_t offset, size_t length = SIZE_MAX) const noexcept
-    {
-        if (offset >= length_)
+        constexpr byte_view(const uint8_t *data, size_t length) noexcept
+            : data_((length == 0) ? nullptr : data),
+              length_((data == nullptr) ? 0 : length)
         {
-            return byte_view();
         }
 
-        const size_t available = length_ - offset;
-        return byte_view(data_ + offset, (length < available) ? length : available);
-    }
-
-    bool operator==(const byte_view &other) const noexcept
-    {
-        return (length_ == other.length_) && ((length_ == 0) || (memcmp(data_, other.data_, length_) == 0));
-    }
-
-private:
-    const uint8_t *data_ = nullptr;
-    size_t length_ = 0;
-};
-
-//  Up to CAPACITY bytes of its own, written in order.  What doesn't fit is cut off, so nothing is written past the
-//      storage, and only what was written can be read.
-//
-//      byte_buffer<8> header;
-//      header.append_be16(source_port);  ...  send(header.view());
-
-template <size_t CAPACITY>
-class byte_buffer
-{
-public:
-    static constexpr size_t MAX_LENGTH = CAPACITY;
-
-    byte_buffer() noexcept
-    {
-    }
-
-    explicit byte_buffer(byte_view bytes) noexcept
-    {
-        append(bytes);
-    }
-
-    //  Only the bytes in use are copied: a frame-sized buffer is mostly empty.
-
-    byte_buffer(const byte_buffer &other) noexcept
-    {
-        append(other.view());
-    }
-
-    byte_buffer &operator=(const byte_buffer &other) noexcept
-    {
-        if (this != &other)
+        template <size_t LENGTH>
+        constexpr byte_view(const uint8_t (&bytes)[LENGTH]) noexcept
+            : data_(bytes),
+              length_(LENGTH)
         {
-            clear();
+        }
+
+        template <size_t LENGTH>
+        constexpr byte_view(const minstd::array<uint8_t, LENGTH> &bytes) noexcept
+            : data_(bytes.data()),
+              length_(LENGTH)
+        {
+        }
+
+        template <size_t LENGTH>
+        constexpr byte_view(const minstd::array<uint8_t, LENGTH> &bytes, size_t length) noexcept
+            : data_((length == 0) ? nullptr : bytes.data()),
+              length_((bytes.data() == nullptr) ? 0 : (length < LENGTH ? length : LENGTH))
+        {
+        }
+
+        //  For copying out to something outside the library; null when empty.
+
+        constexpr const uint8_t *data() const noexcept
+        {
+            return data_;
+        }
+
+        constexpr size_t length() const noexcept
+        {
+            return length_;
+        }
+
+        constexpr bool empty() const noexcept
+        {
+            return length_ == 0;
+        }
+
+        constexpr uint8_t operator[](size_t index) const noexcept
+        {
+            return (index < length_) ? data_[index] : 0;
+        }
+
+        //  Network byte order (big-endian), at any alignment.
+
+        constexpr uint16_t be16(size_t offset) const noexcept
+        {
+            return static_cast<uint16_t>((operator[](offset) << 8) | operator[](offset + 1));
+        }
+
+        constexpr uint32_t be32(size_t offset) const noexcept
+        {
+            return (static_cast<uint32_t>(be16(offset)) << 16) | be16(offset + 2);
+        }
+
+        constexpr byte_view first(size_t length) const noexcept
+        {
+            return byte_view(data_, (length < length_) ? length : length_);
+        }
+
+        //  At most 'length' bytes from 'offset'.
+
+        constexpr byte_view subview(size_t offset, size_t length = SIZE_MAX) const noexcept
+        {
+            if (offset >= length_)
+            {
+                return byte_view();
+            }
+
+            const size_t available = length_ - offset;
+            return byte_view(data_ + offset, (length < available) ? length : available);
+        }
+
+        bool operator==(const byte_view &other) const noexcept
+        {
+            return (length_ == other.length_) && ((length_ == 0) || (memcmp(data_, other.data_, length_) == 0));
+        }
+
+    private:
+        const uint8_t *data_ = nullptr;
+        size_t length_ = 0;
+    };
+
+    //  Up to CAPACITY bytes of its own, written in order.  What doesn't fit is cut off, so nothing is written past the
+    //      storage, and only what was written can be read.
+    //
+    //      byte_buffer<8> header;
+    //      header.append_be16(source_port);  ...  send(header.view());
+
+    template <size_t CAPACITY>
+    class byte_buffer
+    {
+    public:
+        static constexpr size_t MAX_LENGTH = CAPACITY;
+
+        byte_buffer() noexcept
+        {
+        }
+
+        explicit byte_buffer(byte_view bytes) noexcept
+        {
+            append(bytes);
+        }
+
+        //  Only the bytes in use are copied: a frame-sized buffer is mostly empty.
+
+        byte_buffer(const byte_buffer &other) noexcept
+        {
             append(other.view());
         }
 
-        return *this;
-    }
-
-    byte_view view() const noexcept
-    {
-        return byte_view(bytes_, length_);
-    }
-
-    size_t length() const noexcept
-    {
-        return length_;
-    }
-
-    size_t remaining() const noexcept
-    {
-        return CAPACITY - length_;
-    }
-
-    void clear() noexcept
-    {
-        length_ = 0;
-    }
-
-    void append(uint8_t value) noexcept
-    {
-        if (length_ < CAPACITY)
+        byte_buffer &operator=(const byte_buffer &other) noexcept
         {
-            bytes_[length_++] = value;
+            if (this != &other)
+            {
+                clear();
+                append(other.view());
+            }
+
+            return *this;
         }
-    }
 
-    void append_be16(uint16_t value) noexcept
-    {
-        append(static_cast<uint8_t>(value >> 8));
-        append(static_cast<uint8_t>(value));
-    }
-
-    void append_be32(uint32_t value) noexcept
-    {
-        append_be16(static_cast<uint16_t>(value >> 16));
-        append_be16(static_cast<uint16_t>(value));
-    }
-
-    void append(byte_view bytes) noexcept
-    {
-        const size_t count = (bytes.length() < remaining()) ? bytes.length() : remaining();
-
-        if (count > 0)
+        byte_view view() const noexcept
         {
-            memcpy(bytes_.data() + length_, bytes.data(), count);
-            length_ += count;
+            return byte_view(bytes_, length_);
         }
-    }
 
-    void append_zeros(size_t count) noexcept
-    {
-        count = (count < remaining()) ? count : remaining();
-
-        memset(bytes_.data() + length_, 0, count);
-        length_ += count;
-    }
-
-    //  Rewrites two bytes already written, as a checksum or a length filled in last.  Past length() it does nothing.
-
-    void put_be16(size_t offset, uint16_t value) noexcept
-    {
-        if ((offset < length_) && (length_ - offset >= 2))
+        size_t length() const noexcept
         {
-            bytes_[offset] = static_cast<uint8_t>(value >> 8);
-            bytes_[offset + 1] = static_cast<uint8_t>(value);
+            return length_;
         }
-    }
 
-    //  Rewrites bytes already written, from 'offset'.  What would run past length() is cut off.
-
-    void put(size_t offset, byte_view bytes) noexcept
-    {
-        if (offset < length_)
+        size_t remaining() const noexcept
         {
-            const size_t room = length_ - offset;
-            const size_t count = (bytes.length() < room) ? bytes.length() : room;
+            return CAPACITY - length_;
+        }
+
+        void clear() noexcept
+        {
+            length_ = 0;
+        }
+
+        void append(uint8_t value) noexcept
+        {
+            if (length_ < CAPACITY)
+            {
+                bytes_[length_++] = value;
+            }
+        }
+
+        void append_be16(uint16_t value) noexcept
+        {
+            append(static_cast<uint8_t>(value >> 8));
+            append(static_cast<uint8_t>(value));
+        }
+
+        void append_be32(uint32_t value) noexcept
+        {
+            append_be16(static_cast<uint16_t>(value >> 16));
+            append_be16(static_cast<uint16_t>(value));
+        }
+
+        void append(byte_view bytes) noexcept
+        {
+            const size_t count = (bytes.length() < remaining()) ? bytes.length() : remaining();
 
             if (count > 0)
             {
-                memcpy(bytes_.data() + offset, bytes.data(), count);
+                memcpy(bytes_.data() + length_, bytes.data(), count);
+                length_ += count;
             }
         }
-    }
 
-private:
-    size_t length_ = 0;
-    minstd::array<uint8_t, CAPACITY> bytes_;
-};
+        void append_zeros(size_t count) noexcept
+        {
+            count = (count < remaining()) ? count : remaining();
 
-//  The Internet checksum (RFC 1071).
+            memset(bytes_.data() + length_, 0, count);
+            length_ += count;
+        }
 
-//  The one's-complement sum of 'bytes' added to 'sum', not yet folded: chain calls to cover a pseudo-header.  Every
-//      call but the last must cover an even number of bytes.
+        //  Rewrites two bytes already written, as a checksum or a length filled in last.  Past length() it does nothing.
 
-inline uint32_t checksum_add(uint32_t sum, byte_view bytes) noexcept
-{
-    const size_t length = bytes.length();
-    size_t i = 0;
+        void put_be16(size_t offset, uint16_t value) noexcept
+        {
+            if ((offset < length_) && (length_ - offset >= 2))
+            {
+                bytes_[offset] = static_cast<uint8_t>(value >> 8);
+                bytes_[offset + 1] = static_cast<uint8_t>(value);
+            }
+        }
 
-    for (; i + 1 < length; i += 2)
+        //  Rewrites bytes already written, from 'offset'.  What would run past length() is cut off.
+
+        void put(size_t offset, byte_view bytes) noexcept
+        {
+            if (offset < length_)
+            {
+                const size_t room = length_ - offset;
+                const size_t count = (bytes.length() < room) ? bytes.length() : room;
+
+                if (count > 0)
+                {
+                    memcpy(bytes_.data() + offset, bytes.data(), count);
+                }
+            }
+        }
+
+    private:
+        size_t length_ = 0;
+        minstd::array<uint8_t, CAPACITY> bytes_;
+    };
+
+    //  The Internet checksum (RFC 1071).
+
+    //  The one's-complement sum of 'bytes' added to 'sum', not yet folded: chain calls to cover a pseudo-header.  Every
+    //      call but the last must cover an even number of bytes.
+
+    inline uint32_t checksum_add(uint32_t sum, byte_view bytes) noexcept
     {
-        sum += bytes.be16(i);
-        sum = (sum & 0xFFFF) + (sum >> 16);
+        const size_t length = bytes.length();
+        size_t i = 0;
+
+        for (; i + 1 < length; i += 2)
+        {
+            sum += bytes.be16(i);
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+
+        if (i < length)
+        {
+            sum += static_cast<uint32_t>(bytes[i]) << 8;
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+
+        return sum;
     }
 
-    if (i < length)
+    //  The checksum to store, from a sum.  Over data that holds its own correct checksum, this is 0.
+
+    inline uint16_t checksum_finish(uint32_t sum) noexcept
     {
-        sum += static_cast<uint32_t>(bytes[i]) << 8;
-        sum = (sum & 0xFFFF) + (sum >> 16);
+        while ((sum >> 16) != 0)
+        {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+
+        return static_cast<uint16_t>(~sum);
     }
 
-    return sum;
-}
-
-//  The checksum to store, from a sum.  Over data that holds its own correct checksum, this is 0.
-
-inline uint16_t checksum_finish(uint32_t sum) noexcept
-{
-    while ((sum >> 16) != 0)
+    inline uint16_t internet_checksum(byte_view bytes) noexcept
     {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+        return checksum_finish(checksum_add(0, bytes));
     }
-
-    return static_cast<uint16_t>(~sum);
-}
-
-inline uint16_t internet_checksum(byte_view bytes) noexcept
-{
-    return checksum_finish(checksum_add(0, bytes));
-}
+} // namespace minimaltcpip

@@ -6,12 +6,15 @@
 
 #include "control_block_table.h"
 
-class control_block_table_test_access
+namespace minimaltcpip
 {
-public:
-    template <typename TABLE>
-    static void set_generation(TABLE &table, uint32_t slot, uint32_t generation)
+    class control_block_table_test_access
     {
-        table.slots_[slot].generation_ = generation;
-    }
-};
+    public:
+        template <typename TABLE>
+        static void set_generation(TABLE &table, uint32_t slot, uint32_t generation)
+        {
+            table.slots_[slot].generation_ = generation;
+        }
+    };
+} // namespace minimaltcpip

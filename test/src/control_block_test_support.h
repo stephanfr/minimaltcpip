@@ -14,89 +14,92 @@
 #include "control_block.h"
 #include "control_block_sender.h"
 
-//  Records what a control block sends, and answers each send with result_.
-
-class recording_sender : public control_block_sender
+namespace minimaltcpip
 {
-public:
-    static constexpr size_t CAPACITY = 8;
+    //  Records what a control block sends, and answers each send with result_.
 
-    struct sent_datagram
+    class recording_sender : public control_block_sender
     {
-        uint16_t                              source_port_ = 0;
-        udp_endpoint                          destination_{};
-        byte_buffer<udp_datagram::MAX_PAYLOAD> payload_;
-    };
+    public:
+        static constexpr size_t CAPACITY = 8;
 
-    struct sent_echo
-    {
-        ipv4_address                          destination_;
-        icmp_echo_fields                      fields_{};
-        size_t                                payload_length_ = 0;
-    };
-
-    send_result send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload) override
-    {
-        CHECK_TRUE(datagrams_sent_ < CAPACITY);
-
-        sent_datagram &sent = datagrams_[datagrams_sent_++];
-
-        sent.source_port_ = source_port;
-        sent.destination_ = destination;
-        sent.payload_.clear();
-        sent.payload_.append(payload);
-
-        return result();
-    }
-
-    send_result send_echo_request(ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length) override
-    {
-        CHECK_TRUE(echoes_sent_ < CAPACITY);
-        echoes_[echoes_sent_++] = {.destination_ = destination, .fields_ = fields, .payload_length_ = payload_length};
-
-        return result();
-    }
-
-    send_result_code                           result_ = send_result_code::SUCCESS;
-    minstd::array<sent_datagram, CAPACITY>     datagrams_;
-    size_t                                     datagrams_sent_ = 0;
-    minstd::array<sent_echo, CAPACITY>         echoes_;
-    size_t                                     echoes_sent_ = 0;
-
-private:
-    send_result result() const
-    {
-        if (result_ != send_result_code::SUCCESS)
+        struct sent_datagram
         {
-            return minstd::unexpected(result_);
+            uint16_t                              source_port_ = 0;
+            udp_endpoint                          destination_{};
+            byte_buffer<udp_datagram::MAX_PAYLOAD> payload_;
+        };
+
+        struct sent_echo
+        {
+            ipv4_address                          destination_;
+            icmp_echo_fields                      fields_{};
+            size_t                                payload_length_ = 0;
+        };
+
+        send_result send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload) override
+        {
+            CHECK_TRUE(datagrams_sent_ < CAPACITY);
+
+            sent_datagram &sent = datagrams_[datagrams_sent_++];
+
+            sent.source_port_ = source_port;
+            sent.destination_ = destination;
+            sent.payload_.clear();
+            sent.payload_.append(payload);
+
+            return result();
         }
 
-        return {};
-    }
-};
+        send_result send_echo_request(ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length) override
+        {
+            CHECK_TRUE(echoes_sent_ < CAPACITY);
+            echoes_[echoes_sent_++] = {.destination_ = destination, .fields_ = fields, .payload_length_ = payload_length};
 
-//  That a step did exactly this.  A failure names the counter.
+            return result();
+        }
 
-template <typename... COUNTERS>
-void check_step( const step &taken, delivery expected, const minstd::optional<completion_event> &event, COUNTERS... counted )
-{
-    counter_set wanted;
+        send_result_code                           result_ = send_result_code::SUCCESS;
+        minstd::array<sent_datagram, CAPACITY>     datagrams_;
+        size_t                                     datagrams_sent_ = 0;
+        minstd::array<sent_echo, CAPACITY>         echoes_;
+        size_t                                     echoes_sent_ = 0;
 
-    (wanted.add(counted), ...);
+    private:
+        send_result result() const
+        {
+            if (result_ != send_result_code::SUCCESS)
+            {
+                return minstd::unexpected(result_);
+            }
 
-    CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(taken.delivery_));
-    CHECK_EQUAL(event.has_value(), taken.event_.has_value());
+            return {};
+        }
+    };
 
-    if (event && taken.event_)
+    //  That a step did exactly this.  A failure names the counter.
+
+    template <typename... COUNTERS>
+    void check_step( const step &taken, delivery expected, const minstd::optional<completion_event> &event, COUNTERS... counted )
     {
-        CHECK_EQUAL(static_cast<int>(*event), static_cast<int>(*taken.event_));
-    }
+        counter_set wanted;
 
-    for (size_t i = 0; i < stack_statistics::SIZE; i++)
-    {
-        const stack_counters which = static_cast<stack_counters>(i);
+        (wanted.add(counted), ...);
 
-        //  CppUTest takes a C string: a descriptor's name is a literal, so its data() is null-terminated.
-        CHECK_EQUAL_TEXT(wanted.contains(which), taken.counts_.contains(which), stack_statistics::describe(which).name_.data());
+        CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(taken.delivery_));
+        CHECK_EQUAL(event.has_value(), taken.event_.has_value());
+
+        if (event && taken.event_)
+        {
+            CHECK_EQUAL(static_cast<int>(*event), static_cast<int>(*taken.event_));
+        }
+
+        for (size_t i = 0; i < stack_statistics::SIZE; i++)
+        {
+            const stack_counters which = static_cast<stack_counters>(i);
+
+            //  CppUTest takes a C string: a descriptor's name is a literal, so its data() is null-terminated.
+            CHECK_EQUAL_TEXT(wanted.contains(which), taken.counts_.contains(which), stack_statistics::describe(which).name_.data());
+        }
     }
-}
+} // namespace minimaltcpip

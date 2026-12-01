@@ -15,42 +15,45 @@
 #include "net_bytes.h"
 #include "udp.h"
 
-//  What a control block sends with.  A failure at once is only returned, never also reported to on_send_failed().
-
-class control_block_sender
+namespace minimaltcpip
 {
-public:
-    enum class send_result_code : uint32_t
-    {
-        SUCCESS = 0,            //  handed to the interface, or held while ARP resolves the next hop
-        NO_ROUTE,
-        TOO_LONG,
-        NOT_SENT,               //  the interface refused it, or no room to hold it for ARP
-    };
+    //  What a control block sends with.  A failure at once is only returned, never also reported to on_send_failed().
 
-    using send_result = minstd::status_result<send_result_code>;
-
-    static minstd::string_view to_string( send_result_code code ) noexcept
+    class control_block_sender
     {
-        switch (code)
+    public:
+        enum class send_result_code : uint32_t
         {
-        case send_result_code::SUCCESS:
-            return "success";
-        case send_result_code::NO_ROUTE:
-            return "no route";
-        case send_result_code::TOO_LONG:
-            return "too long";
-        case send_result_code::NOT_SENT:
-            return "not sent";
+            SUCCESS = 0,            //  handed to the interface, or held while ARP resolves the next hop
+            NO_ROUTE,
+            TOO_LONG,
+            NOT_SENT,               //  the interface refused it, or no room to hold it for ARP
+        };
+
+        using send_result = minstd::status_result<send_result_code>;
+
+        static minstd::string_view to_string( send_result_code code ) noexcept
+        {
+            switch (code)
+            {
+            case send_result_code::SUCCESS:
+                return "success";
+            case send_result_code::NO_ROUTE:
+                return "no route";
+            case send_result_code::TOO_LONG:
+                return "too long";
+            case send_result_code::NOT_SENT:
+                return "not sent";
+            }
+
+            return "unknown";
         }
 
-        return "unknown";
-    }
+        virtual send_result send_udp( uint16_t source_port, const udp_endpoint &destination, byte_view payload ) = 0;
 
-    virtual send_result send_udp( uint16_t source_port, const udp_endpoint &destination, byte_view payload ) = 0;
+        virtual send_result send_echo_request( ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length ) = 0;
 
-    virtual send_result send_echo_request( ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length ) = 0;
-
-protected:
-    ~control_block_sender() = default;
-};
+    protected:
+        ~control_block_sender() = default;
+    };
+} // namespace minimaltcpip

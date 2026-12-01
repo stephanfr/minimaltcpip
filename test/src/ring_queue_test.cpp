@@ -11,6 +11,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     constexpr size_t CAPACITY = 3;
 
     using Queue = ring_queue<uint32_t, CAPACITY>;

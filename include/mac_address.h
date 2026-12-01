@@ -15,87 +15,90 @@
 
 #include "net_bytes.h"
 
-//
-//  A MAC (IEEE 802) address - six bytes held in wire order, byte zero first.
-//
-
-class mac_address
+namespace minimaltcpip
 {
-public:
-    static constexpr size_t LENGTH = 6;
-    static constexpr size_t STRING_LENGTH = 17; //  "xx:xx:xx:xx:xx:xx"
+    //
+    //  A MAC (IEEE 802) address - six bytes held in wire order, byte zero first.
+    //
 
-    using string_type = minstd::fixed_string<STRING_LENGTH>;
-
-    mac_address() noexcept
-        : ip_address_{0, 0, 0, 0, 0, 0}
+    class mac_address
     {
-    }
+    public:
+        static constexpr size_t LENGTH = 6;
+        static constexpr size_t STRING_LENGTH = 17; //  "xx:xx:xx:xx:xx:xx"
 
-    explicit mac_address(const uint8_t (&bytes)[LENGTH]) noexcept
-    {
-        memcpy(ip_address_.data(), bytes, LENGTH);
-    }
+        using string_type = minstd::fixed_string<STRING_LENGTH>;
 
-    //  The first LENGTH bytes, zero-filled if there are fewer.
-
-    explicit mac_address(byte_view bytes) noexcept
-    {
-        for (size_t i = 0; i < LENGTH; i++)
+        mac_address() noexcept
+            : ip_address_{0, 0, 0, 0, 0, 0}
         {
-            ip_address_[i] = bytes[i];
         }
-    }
 
-    explicit mac_address(const minstd::array<uint8_t, LENGTH> &bytes) noexcept
-    {
-        memcpy(ip_address_.data(), bytes.data(), LENGTH);
-    }
+        explicit mac_address(const uint8_t (&bytes)[LENGTH]) noexcept
+        {
+            memcpy(ip_address_.data(), bytes, LENGTH);
+        }
 
-    mac_address(uint8_t byte0, uint8_t byte1, uint8_t byte2, uint8_t byte3, uint8_t byte4, uint8_t byte5) noexcept
-        : ip_address_{byte0, byte1, byte2, byte3, byte4, byte5}
-    {
-    }
+        //  The first LENGTH bytes, zero-filled if there are fewer.
 
-    mac_address(const mac_address &address_to_copy) = default;
-    mac_address &operator=(const mac_address &address_to_copy) = default;
+        explicit mac_address(byte_view bytes) noexcept
+        {
+            for (size_t i = 0; i < LENGTH; i++)
+            {
+                ip_address_[i] = bytes[i];
+            }
+        }
 
-    static const mac_address NULL_ADDRESS;
+        explicit mac_address(const minstd::array<uint8_t, LENGTH> &bytes) noexcept
+        {
+            memcpy(ip_address_.data(), bytes.data(), LENGTH);
+        }
 
-    using parse_result = minstd::value_result<minstd::simple_success_or_failure, mac_address>;
+        constexpr mac_address(uint8_t byte0, uint8_t byte1, uint8_t byte2, uint8_t byte3, uint8_t byte4, uint8_t byte5) noexcept
+            : ip_address_{byte0, byte1, byte2, byte3, byte4, byte5}
+        {
+        }
 
-    //  Six pairs of hex digits joined by colons, with nothing after them.
+        mac_address(const mac_address &address_to_copy) = default;
+        mac_address &operator=(const mac_address &address_to_copy) = default;
 
-    static parse_result from_string(minstd::string_view text) noexcept;
+        static const mac_address NULL_ADDRESS;
 
-    uint8_t operator[](size_t index) const noexcept
-    {
-        return (index < LENGTH) ? ip_address_[index] : 0;
-    }
+        using parse_result = minstd::value_result<minstd::simple_success_or_failure, mac_address>;
 
-    byte_view bytes() const noexcept
-    {
-        return byte_view(ip_address_);
-    }
+        //  Six pairs of hex digits joined by colons, with nothing after them.
 
-    //  C++20 synthesizes operator!= from operator==
+        static parse_result from_string(minstd::string_view text) noexcept;
 
-    bool operator==(const mac_address &address) const noexcept
-    {
-        return memcmp(ip_address_.data(), address.ip_address_.data(), LENGTH) == 0;
-    }
+        uint8_t operator[](size_t index) const noexcept
+        {
+            return (index < LENGTH) ? ip_address_[index] : 0;
+        }
 
-    //  Lower-case hex.
+        byte_view bytes() const noexcept
+        {
+            return byte_view(ip_address_);
+        }
 
-    string_type to_string() const noexcept;
+        //  C++20 synthesizes operator!= from operator==
 
-private:
-    minstd::array<uint8_t, LENGTH> ip_address_;
-};
+        bool operator==(const mac_address &address) const noexcept
+        {
+            return memcmp(ip_address_.data(), address.ip_address_.data(), LENGTH) == 0;
+        }
 
-static_assert(sizeof(mac_address) == mac_address::LENGTH, "mac_address must be exactly six bytes with no padding");
+        //  Lower-case hex.
+
+        string_type to_string() const noexcept;
+
+    private:
+        minstd::array<uint8_t, LENGTH> ip_address_;
+    };
+
+    static_assert(sizeof(mac_address) == mac_address::LENGTH, "mac_address must be exactly six bytes with no padding");
+} // namespace minimaltcpip
 
 namespace FMT_FORMATTERS_NAMESPACE
 {
-    DECLARE_TYPE_FORMATTER(const mac_address&, mac_address_formatter, DEFAULT_STRING_FORMAT)
+    DECLARE_TYPE_FORMATTER(const minimaltcpip::mac_address&, mac_address_formatter, DEFAULT_STRING_FORMAT)
 }

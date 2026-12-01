@@ -11,6 +11,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     constexpr size_t COUNT = 3;
 
     //  Not copyable, so the table must build it in its slot.

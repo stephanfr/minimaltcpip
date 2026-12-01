@@ -7,11 +7,7 @@
 #include "address_claim_test_access.h"
 #include "arp_test_access.h"
 #include "frame_editor.h"
-#include "arp.h"
-#include "ethernet.h"
-#include "icmp.h"
-#include "ipv4.h"
-#include "network_stack.h"
+#include "minimaltcpip.h"
 #include "network_stack_test_access.h"
 #include "stack_test_support.h"
 
@@ -22,6 +18,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = network_stack::counter;
     using AddressState = network_stack::address_state;
     using EchoState = network_stack::echo_state;

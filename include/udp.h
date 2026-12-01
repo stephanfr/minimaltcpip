@@ -13,73 +13,76 @@
 #include "ipv4_address.h"
 #include "net_bytes.h"
 
-//  UDP (RFC 768) over IPv4.
-
-//  A received datagram: its ports, and its payload where it lies in the received frame.  Valid while that frame is.
-
-class udp_datagram
+namespace minimaltcpip
 {
-public:
-    static constexpr size_t HEADER_SIZE = 8;
-    static constexpr size_t MAX_PAYLOAD = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+    //  UDP (RFC 768) over IPv4.
 
-    enum class parse_result_code : uint32_t
+    //  A received datagram: its ports, and its payload where it lies in the received frame.  Valid while that frame is.
+
+    class udp_datagram
     {
-        SUCCESS = 0,
-        NOT_UDP,      //  the packet's protocol isn't UDP
-        TOO_SHORT,
-        BAD_LENGTH,   //  the length field is shorter than the header or runs past the packet
-        BAD_CHECKSUM, //  present and wrong
+    public:
+        static constexpr size_t HEADER_SIZE = 8;
+        static constexpr size_t MAX_PAYLOAD = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+
+        enum class parse_result_code : uint32_t
+        {
+            SUCCESS = 0,
+            NOT_UDP,      //  the packet's protocol isn't UDP
+            TOO_SHORT,
+            BAD_LENGTH,   //  the length field is shorter than the header or runs past the packet
+            BAD_CHECKSUM, //  present and wrong
+        };
+
+        using parse_result = minstd::value_result<parse_result_code, udp_datagram>;
+
+        //  The datagram an IPv4 packet carries; its checksum covers the packet's addresses.  Bytes past the length field
+        //      are ignored.
+
+        static parse_result parse(const ipv4_header &packet) noexcept;
+
+        static minstd::string_view to_string(parse_result_code code) noexcept;
+
+        uint16_t source_port() const noexcept
+        {
+            return source_port_;
+        }
+
+        uint16_t destination_port() const noexcept
+        {
+            return destination_port_;
+        }
+
+        byte_view payload() const noexcept
+        {
+            return payload_;
+        }
+
+    private:
+        udp_datagram() noexcept = default;
+
+        uint16_t source_port_ = 0;
+        uint16_t destination_port_ = 0;
+        byte_view payload_;
     };
 
-    using parse_result = minstd::value_result<parse_result_code, udp_datagram>;
-
-    //  The datagram an IPv4 packet carries; its checksum covers the packet's addresses.  Bytes past the length field
-    //      are ignored.
-
-    static parse_result parse(const ipv4_header &packet) noexcept;
-
-    static minstd::string_view to_string(parse_result_code code) noexcept;
-
-    uint16_t source_port() const noexcept
+    struct udp_endpoint
     {
-        return source_port_;
-    }
+        ipv4_address ip_address_;
+        uint16_t port_;
+    };
 
-    uint16_t destination_port() const noexcept
+    struct udp_ports
     {
-        return destination_port_;
-    }
+        uint16_t source_;
+        uint16_t destination_;
+    };
 
-    byte_view payload() const noexcept
-    {
-        return payload_;
-    }
+    //  A UDP datagram in an IPv4 datagram, its checksum computed over 'endpoints'.  A payload past
+    //      udp_datagram::MAX_PAYLOAD is cut off.
+    //
+    //      const ipv4_datagram datagram = udp_datagram_for({.source_ = our_address, .destination_ = server}, identification,
+    //                                                      {.source_ = 49152, .destination_ = 53}, query);
 
-private:
-    udp_datagram() noexcept = default;
-
-    uint16_t source_port_ = 0;
-    uint16_t destination_port_ = 0;
-    byte_view payload_;
-};
-
-struct udp_endpoint
-{
-    ipv4_address ip_address_;
-    uint16_t port_;
-};
-
-struct udp_ports
-{
-    uint16_t source_;
-    uint16_t destination_;
-};
-
-//  A UDP datagram in an IPv4 datagram, its checksum computed over 'endpoints'.  A payload past
-//      udp_datagram::MAX_PAYLOAD is cut off.
-//
-//      const ipv4_datagram datagram = udp_datagram_for({.source_ = our_address, .destination_ = server}, identification,
-//                                                      {.source_ = 49152, .destination_ = 53}, query);
-
-ipv4_datagram udp_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const udp_ports &ports, byte_view payload) noexcept;
+    ipv4_datagram udp_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const udp_ports &ports, byte_view payload) noexcept;
+} // namespace minimaltcpip

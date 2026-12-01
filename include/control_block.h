@@ -15,113 +15,116 @@
 #include "stack_counters.h"
 #include "udp.h"
 
-enum class control_block_kind : uint8_t
+namespace minimaltcpip
 {
-    NONE = 0,                   //  a reserved key, or a send nobody waits on
-    ECHO,
-    LOOKUP,
-    UDP_SOCKET,
-    BINDING,                    //  an interface's address: its DHCP client and address claim
-};
+    enum class control_block_kind : uint8_t
+    {
+        NONE = 0,                   //  a reserved key, or a send nobody waits on
+        ECHO,
+        LOOKUP,
+        UDP_SOCKET,
+        BINDING,                    //  an interface's address: its DHCP client and address claim
+    };
 
-struct control_block_id
-{
-    control_block_kind       kind_ = control_block_kind::NONE;
-    uint32_t                 slot_ = 0;
-    uint32_t                 generation_ = 0;           //  0: never issued
+    struct control_block_id
+    {
+        control_block_kind       kind_ = control_block_kind::NONE;
+        uint32_t                 slot_ = 0;
+        uint32_t                 generation_ = 0;           //  0: never issued
 
-    bool operator==( const control_block_id & ) const noexcept = default;
-};
+        bool operator==( const control_block_id & ) const noexcept = default;
+    };
 
-//  Never 0, which no id is issued with.
+    //  Never 0, which no id is issued with.
 
-constexpr uint32_t next_generation( uint32_t generation ) noexcept
-{
-    return (generation == UINT32_MAX) ? 1 : generation + 1;
-}
+    constexpr uint32_t next_generation( uint32_t generation ) noexcept
+    {
+        return (generation == UINT32_MAX) ? 1 : generation + 1;
+    }
 
-enum class completion_event : uint32_t
-{
-    SETTLED = 0,                //  an echo or lookup reached a final state
-    RECEIVED,                   //  a socket's queue went from empty to not empty
-    ERROR_REPORTED,
-    ADDRESS_CHANGED,            //  a binding's address came into or went out of use
-};
+    enum class completion_event : uint32_t
+    {
+        SETTLED = 0,                //  an echo or lookup reached a final state
+        RECEIVED,                   //  a socket's queue went from empty to not empty
+        ERROR_REPORTED,
+        ADDRESS_CHANGED,            //  a binding's address came into or went out of use
+    };
 
-struct completion
-{
-    control_block_id         which_;
-    completion_event         event_ = completion_event::SETTLED;
+    struct completion
+    {
+        control_block_id         which_;
+        completion_event         event_ = completion_event::SETTLED;
 
-    bool operator==( const completion & ) const noexcept = default;
-};
+        bool operator==( const completion & ) const noexcept = default;
+    };
 
-//  What a control block did with a packet that reached its key.
+    //  What a control block did with a packet that reached its key.
 
-enum class delivery : uint32_t
-{
-    ACCEPTED = 0,
-    IGNORED,                    //  not for it, but not answered
-    REFUSED,                    //  answered as if nobody had the key
-};
+    enum class delivery : uint32_t
+    {
+        ACCEPTED = 0,
+        IGNORED,                    //  not for it, but not answered
+        REFUSED,                    //  answered as if nobody had the key
+    };
 
-//  What a control block did, for the stack to act on: it never calls the stack back.
+    //  What a control block did, for the stack to act on: it never calls the stack back.
 
-struct step
-{
-    delivery                                    delivery_ = delivery::ACCEPTED;
-    minstd::optional<completion_event>          event_;
-    counter_set                                 counts_;
-};
+    struct step
+    {
+        delivery                                    delivery_ = delivery::ACCEPTED;
+        minstd::optional<completion_event>          event_;
+        counter_set                                 counts_;
+    };
 
-//  Its payload is borrowed: valid only during the call.
+    //  Its payload is borrowed: valid only during the call.
 
-struct udp_input
-{
-    uint32_t                 binding_ = 0;
-    udp_endpoint             source_{};
-    byte_view                payload_;
-    uint64_t                 now_ms_ = 0;
-};
+    struct udp_input
+    {
+        uint32_t                 binding_ = 0;
+        udp_endpoint             source_{};
+        byte_view                payload_;
+        uint64_t                 now_ms_ = 0;
+    };
 
-struct echo_input
-{
-    ipv4_address             source_;
-    uint16_t                 sequence_ = 0;
-    size_t                   payload_length_ = 0;
-    uint64_t                 now_ms_ = 0;
-};
+    struct echo_input
+    {
+        ipv4_address             source_;
+        uint16_t                 sequence_ = 0;
+        size_t                   payload_length_ = 0;
+        uint64_t                 now_ms_ = 0;
+    };
 
-//  An ICMP error about something a control block sent.
+    //  An ICMP error about something a control block sent.
 
-struct icmp_report
-{
-    udp_endpoint             destination_{};            //  of the quoted datagram; port 0 for an echo
-    ipv4_address             reporter_;
-    uint8_t                  type_ = 0;
-    uint8_t                  code_ = 0;
-    uint16_t                 sequence_ = 0;             //  of a quoted echo request
-    uint64_t                 now_ms_ = 0;
-};
+    struct icmp_report
+    {
+        udp_endpoint             destination_{};            //  of the quoted datagram; port 0 for an echo
+        ipv4_address             reporter_;
+        uint8_t                  type_ = 0;
+        uint8_t                  code_ = 0;
+        uint16_t                 sequence_ = 0;             //  of a quoted echo request
+        uint64_t                 now_ms_ = 0;
+    };
 
-//  Why a datagram that was held for ARP was never sent.
+    //  Why a datagram that was held for ARP was never sent.
 
-enum class send_failure : uint32_t
-{
-    NO_ROUTE = 0,
-    UNRESOLVED,                 //  the next hop never answered ARP
-    NOT_SENT,                   //  refused by the interface, over its MTU, or its address or link went away
-};
+    enum class send_failure : uint32_t
+    {
+        NO_ROUTE = 0,
+        UNRESOLVED,                 //  the next hop never answered ARP
+        NOT_SENT,                   //  refused by the interface, over its MTU, or its address or link went away
+    };
 
-class control_block_sender;
+    class control_block_sender;
 
-template <typename T>
-concept control_block = requires( T &block, const typename T::input_type &input, const icmp_report &report,
-                                  control_block_sender &sender, uint64_t now_ms, send_failure failure )
-{
-    { block.on_input(input, sender) } -> minstd::same_as<step>;
-    { block.on_icmp_error(report) } -> minstd::same_as<step>;
-    { block.on_deadline(now_ms, sender) } -> minstd::same_as<step>;
-    { block.on_send_failed(failure) } -> minstd::same_as<step>;
-    { block.next_deadline() } -> minstd::same_as<uint64_t>;
-};
+    template <typename T>
+    concept control_block = requires( T &block, const typename T::input_type &input, const icmp_report &report,
+                                      control_block_sender &sender, uint64_t now_ms, send_failure failure )
+    {
+        { block.on_input(input, sender) } -> minstd::same_as<step>;
+        { block.on_icmp_error(report) } -> minstd::same_as<step>;
+        { block.on_deadline(now_ms, sender) } -> minstd::same_as<step>;
+        { block.on_send_failed(failure) } -> minstd::same_as<step>;
+        { block.next_deadline() } -> minstd::same_as<uint64_t>;
+    };
+} // namespace minimaltcpip

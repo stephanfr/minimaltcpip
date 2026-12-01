@@ -16,6 +16,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = stack_counters;
     using SendCode = ipv4_output::send_result_code;
 

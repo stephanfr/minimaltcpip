@@ -19,6 +19,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(IPv4AddressTests)

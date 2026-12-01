@@ -10,6 +10,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     constexpr size_t CAPACITY = 3;
 
     using Queue = completion_queue<CAPACITY>;

@@ -13,6 +13,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = stack_counters;
     using ReplyKind = immediate_reply::reply_kind;
 

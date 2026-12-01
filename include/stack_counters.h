@@ -6,65 +6,68 @@
 #include <array>
 #include <statistics_table>
 
-enum class stack_counters : uint32_t
+namespace minimaltcpip
 {
-    FRAMES_RECEIVED = 0,
-    FRAMES_NOT_FOR_US,
-    UNKNOWN_ETHERTYPES,
-    ARP_RECEIVED,
-    ARP_MALFORMED,
-    ARP_REQUESTS_SENT,
-    ARP_REPLIES_SENT,
-    ARP_PROBES_SENT,
-    ARP_ANNOUNCEMENTS_SENT,
-    ARP_FAILURES,
-    ADDRESS_CONFLICTS,
-    ADDRESS_RECHECKS,
-    IP_RECEIVED,
-    IP_MALFORMED,
-    IP_FRAGMENTS_DROPPED,
-    IP_REASSEMBLED,
-    IP_REASSEMBLY_TIMEOUTS,
-    IP_REASSEMBLY_EVICTIONS,
-    IP_NOT_FOR_US,
-    IP_UNKNOWN_PROTOCOLS,
-    IP_SENT,
-    IP_NO_ROUTE,
-    IP_OVER_MTU,
-    TRANSMIT_FAILURES,
-    HELD_FRAMES_DROPPED,
-    ICMP_RECEIVED,
-    ICMP_MALFORMED,
-    ICMP_ECHOES_ANSWERED,
-    ICMP_ECHO_REPLIES,
-    ICMP_ERRORS_RECEIVED,
-    ICMP_ERRORS_SENT,
-    ICMP_ERRORS_SUPPRESSED,
-    ICMP_REDIRECTS_ACCEPTED,
-    ICMP_REDIRECTS_IGNORED,
-    UDP_RECEIVED,
-    UDP_MALFORMED,
-    UDP_NO_PORT,
-    UDP_QUEUE_DROPS,
-    UDP_SENT,
-    DHCP_MALFORMED,
-    DHCP_LEASES,
-    DHCP_RENEWALS,
-    DHCP_LEASES_LOST,
-    DNS_QUERIES_SENT,
-    DNS_RESPONSES,
-    DNS_RESPONSES_IGNORED,
-    DNS_CACHE_HITS,
-    COUNT
-};
+    enum class stack_counters : uint32_t
+    {
+        FRAMES_RECEIVED = 0,
+        FRAMES_NOT_FOR_US,
+        UNKNOWN_ETHERTYPES,
+        ARP_RECEIVED,
+        ARP_MALFORMED,
+        ARP_REQUESTS_SENT,
+        ARP_REPLIES_SENT,
+        ARP_PROBES_SENT,
+        ARP_ANNOUNCEMENTS_SENT,
+        ARP_FAILURES,
+        ADDRESS_CONFLICTS,
+        ADDRESS_RECHECKS,
+        IP_RECEIVED,
+        IP_MALFORMED,
+        IP_FRAGMENTS_DROPPED,
+        IP_REASSEMBLED,
+        IP_REASSEMBLY_TIMEOUTS,
+        IP_REASSEMBLY_EVICTIONS,
+        IP_NOT_FOR_US,
+        IP_UNKNOWN_PROTOCOLS,
+        IP_SENT,
+        IP_NO_ROUTE,
+        IP_OVER_MTU,
+        TRANSMIT_FAILURES,
+        HELD_FRAMES_DROPPED,
+        ICMP_RECEIVED,
+        ICMP_MALFORMED,
+        ICMP_ECHOES_ANSWERED,
+        ICMP_ECHO_REPLIES,
+        ICMP_ERRORS_RECEIVED,
+        ICMP_ERRORS_SENT,
+        ICMP_ERRORS_SUPPRESSED,
+        ICMP_REDIRECTS_ACCEPTED,
+        ICMP_REDIRECTS_IGNORED,
+        UDP_RECEIVED,
+        UDP_MALFORMED,
+        UDP_NO_PORT,
+        UDP_QUEUE_DROPS,
+        UDP_SENT,
+        DHCP_MALFORMED,
+        DHCP_LEASES,
+        DHCP_RENEWALS,
+        DHCP_LEASES_LOST,
+        DNS_QUERIES_SENT,
+        DNS_RESPONSES,
+        DNS_RESPONSES_IGNORED,
+        DNS_CACHE_HITS,
+        COUNT
+    };
 
-
-static_assert(static_cast<uint32_t>(stack_counters::COUNT) <= 64, "counter_set is one 64-bit word");
-
+    static_assert(static_cast<uint32_t>(stack_counters::COUNT) <= 64, "counter_set is one 64-bit word");
+} // namespace minimaltcpip
 
 template <>
-struct minstd::statistics_traits<stack_counters>
+struct minstd::statistics_traits<minimaltcpip::stack_counters>
 {
+    using stack_counters = minimaltcpip::stack_counters;
+
     static constexpr array<minstd::statistic_descriptor<stack_counters>, static_cast<size_t>(stack_counters::COUNT)> DESCRIPTORS = {{
         {stack_counters::FRAMES_RECEIVED,         "frames_received",         "Frames the interfaces passed to the stack"},
         {stack_counters::FRAMES_NOT_FOR_US,       "frames_not_for_us",       "Frames that did not parse, or addressed to another host"},
@@ -116,45 +119,47 @@ struct minstd::statistics_traits<stack_counters>
     }};
 };
 
-
-using stack_statistics = minstd::statistics_table<stack_counters>;
-
-//  Counters one packet or one step bumps, each by one.
-
-class counter_set
+namespace minimaltcpip
 {
-public:
-    constexpr counter_set() noexcept = default;
+    using stack_statistics = minstd::statistics_table<stack_counters>;
 
-    constexpr counter_set &add( stack_counters which ) noexcept
-    {
-        bits_ |= (1ULL << static_cast<uint32_t>(which));
-        return *this;
-    }
+    //  Counters one packet or one step bumps, each by one.
 
-    constexpr bool contains( stack_counters which ) const noexcept
+    class counter_set
     {
-        return (bits_ & (1ULL << static_cast<uint32_t>(which))) != 0;
-    }
+    public:
+        constexpr counter_set() noexcept = default;
 
-    constexpr counter_set &merge( const counter_set &other ) noexcept
-    {
-        bits_ |= other.bits_;
-        return *this;
-    }
-
-    template <typename F>
-    void for_each( F &&f ) const
-    {
-        for (uint32_t i = 0; i < static_cast<uint32_t>(stack_counters::COUNT); i++)
+        constexpr counter_set &add( stack_counters which ) noexcept
         {
-            if ((bits_ & (1ULL << i)) != 0)
+            bits_ |= (1ULL << static_cast<uint32_t>(which));
+            return *this;
+        }
+
+        constexpr bool contains( stack_counters which ) const noexcept
+        {
+            return (bits_ & (1ULL << static_cast<uint32_t>(which))) != 0;
+        }
+
+        constexpr counter_set &merge( const counter_set &other ) noexcept
+        {
+            bits_ |= other.bits_;
+            return *this;
+        }
+
+        template <typename F>
+        void for_each( F &&f ) const
+        {
+            for (uint32_t i = 0; i < static_cast<uint32_t>(stack_counters::COUNT); i++)
             {
-                f(static_cast<stack_counters>(i));
+                if ((bits_ & (1ULL << i)) != 0)
+                {
+                    f(static_cast<stack_counters>(i));
+                }
             }
         }
-    }
 
-private:
-    uint64_t        bits_ = 0;
-};
+    private:
+        uint64_t        bits_ = 0;
+    };
+} // namespace minimaltcpip

@@ -13,197 +13,200 @@
 #include "ipv4_address.h"
 #include "net_bytes.h"
 
-//  ICMP for IPv4 (RFC 792): echo, and the errors that answer one.
-
-//  A received message: its header's fields, and the bytes after the header where they lie in the received frame.
-//      Valid while that frame is.
-
-class icmp_message
+namespace minimaltcpip
 {
-public:
-    static constexpr size_t HEADER_SIZE = 8;
-    static constexpr size_t MAX_ECHO_DATA = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+    //  ICMP for IPv4 (RFC 792): echo, and the errors that answer one.
 
-    static constexpr uint8_t ECHO_REPLY = 0;
-    static constexpr uint8_t DESTINATION_UNREACHABLE = 3;
-    static constexpr uint8_t SOURCE_QUENCH = 4;
-    static constexpr uint8_t REDIRECT = 5;
-    static constexpr uint8_t ECHO_REQUEST = 8;
-    static constexpr uint8_t TIME_EXCEEDED = 11;
-    static constexpr uint8_t PARAMETER_PROBLEM = 12;
+    //  A received message: its header's fields, and the bytes after the header where they lie in the received frame.
+    //      Valid while that frame is.
 
-    static constexpr uint8_t CODE_PROTOCOL_UNREACHABLE = 2;
-    static constexpr uint8_t CODE_PORT_UNREACHABLE = 3;
-    static constexpr uint8_t CODE_REASSEMBLY_TIME_EXCEEDED = 1;
-    static constexpr uint8_t MAX_REDIRECT_CODE = 3;     //  network, host, and each with a type of service
-
-    enum class parse_result_code : uint32_t
+    class icmp_message
     {
-        SUCCESS = 0,
-        NOT_ICMP,          //  the packet's protocol isn't ICMP
-        TOO_SHORT,
-        BAD_CHECKSUM,
+    public:
+        static constexpr size_t HEADER_SIZE = 8;
+        static constexpr size_t MAX_ECHO_DATA = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+
+        static constexpr uint8_t ECHO_REPLY = 0;
+        static constexpr uint8_t DESTINATION_UNREACHABLE = 3;
+        static constexpr uint8_t SOURCE_QUENCH = 4;
+        static constexpr uint8_t REDIRECT = 5;
+        static constexpr uint8_t ECHO_REQUEST = 8;
+        static constexpr uint8_t TIME_EXCEEDED = 11;
+        static constexpr uint8_t PARAMETER_PROBLEM = 12;
+
+        static constexpr uint8_t CODE_PROTOCOL_UNREACHABLE = 2;
+        static constexpr uint8_t CODE_PORT_UNREACHABLE = 3;
+        static constexpr uint8_t CODE_REASSEMBLY_TIME_EXCEEDED = 1;
+        static constexpr uint8_t MAX_REDIRECT_CODE = 3;     //  network, host, and each with a type of service
+
+        enum class parse_result_code : uint32_t
+        {
+            SUCCESS = 0,
+            NOT_ICMP,          //  the packet's protocol isn't ICMP
+            TOO_SHORT,
+            BAD_CHECKSUM,
+        };
+
+        using parse_result = minstd::value_result<parse_result_code, icmp_message>;
+
+        static parse_result parse(const ipv4_header &packet) noexcept;
+
+        static minstd::string_view to_string(parse_result_code code) noexcept;
+
+        static constexpr bool is_error(uint8_t type) noexcept
+        {
+            return (type == DESTINATION_UNREACHABLE) || (type == SOURCE_QUENCH) || (type == REDIRECT) || (type == TIME_EXCEEDED) ||
+                   (type == PARAMETER_PROBLEM);
+        }
+
+        uint8_t type() const noexcept
+        {
+            return type_;
+        }
+
+        uint8_t code() const noexcept
+        {
+            return code_;
+        }
+
+        //  Meaningful for echoes only.
+
+        uint16_t identifier() const noexcept
+        {
+            return identifier_;
+        }
+
+        uint16_t sequence() const noexcept
+        {
+            return sequence_;
+        }
+
+        //  Meaningful for a redirect only.
+
+        ipv4_address redirect_gateway() const noexcept
+        {
+            return ipv4_address((static_cast<uint32_t>(identifier_) << 16) | sequence_);
+        }
+
+        //  What follows the header: an echo's data, or the quote in an error.
+
+        byte_view payload() const noexcept
+        {
+            return payload_;
+        }
+
+    private:
+        icmp_message() noexcept = default;
+
+        uint8_t type_ = 0;
+        uint8_t code_ = 0;
+        uint16_t identifier_ = 0;
+        uint16_t sequence_ = 0;
+        byte_view payload_;
     };
 
-    using parse_result = minstd::value_result<parse_result_code, icmp_message>;
+    //  An echo request or reply's header fields; build it with designated initializers, as the two counters share a type.
 
-    static parse_result parse(const ipv4_header &packet) noexcept;
-
-    static minstd::string_view to_string(parse_result_code code) noexcept;
-
-    static constexpr bool is_error(uint8_t type) noexcept
+    struct icmp_echo_fields
     {
-        return (type == DESTINATION_UNREACHABLE) || (type == SOURCE_QUENCH) || (type == REDIRECT) || (type == TIME_EXCEEDED) ||
-               (type == PARAMETER_PROBLEM);
-    }
-
-    uint8_t type() const noexcept
-    {
-        return type_;
-    }
-
-    uint8_t code() const noexcept
-    {
-        return code_;
-    }
-
-    //  Meaningful for echoes only.
-
-    uint16_t identifier() const noexcept
-    {
-        return identifier_;
-    }
-
-    uint16_t sequence() const noexcept
-    {
-        return sequence_;
-    }
-
-    //  Meaningful for a redirect only.
-
-    ipv4_address redirect_gateway() const noexcept
-    {
-        return ipv4_address((static_cast<uint32_t>(identifier_) << 16) | sequence_);
-    }
-
-    //  What follows the header: an echo's data, or the quote in an error.
-
-    byte_view payload() const noexcept
-    {
-        return payload_;
-    }
-
-private:
-    icmp_message() noexcept = default;
-
-    uint8_t type_ = 0;
-    uint8_t code_ = 0;
-    uint16_t identifier_ = 0;
-    uint16_t sequence_ = 0;
-    byte_view payload_;
-};
-
-//  An echo request or reply's header fields; build it with designated initializers, as the two counters share a type.
-
-struct icmp_echo_fields
-{
-    uint8_t type_;
-    uint16_t identifier_;
-    uint16_t sequence_;
-};
-
-//  An echo request or reply in an IPv4 datagram.  Data past icmp_message::MAX_ECHO_DATA is cut off.
-//
-//      const ipv4_datagram datagram = icmp_echo_datagram_for({.source_ = our_address, .destination_ = peer}, identification,
-//                                                             {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = id, .sequence_ = 1}, data);
-
-ipv4_datagram icmp_echo_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_echo_fields &echo,
-                                     byte_view data) noexcept;
-
-struct icmp_error_fields
-{
-    uint8_t type_;
-    uint8_t code_;
-};
-
-//  An error message quoting 'quote': the offending datagram's header and at least the first 8 bytes of its data.
-
-ipv4_datagram icmp_error_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_error_fields &error,
-                                      byte_view quote) noexcept;
-
-//  What an error message quotes: the original datagram's addresses and, for an echo, its identifier and sequence, or
-//      for UDP, its ports.
-
-class icmp_quote
-{
-public:
-    enum class parse_result_code : uint32_t
-    {
-        SUCCESS = 0,
-        TOO_SHORT,         //  less than an IPv4 header and the 8 bytes it carried
-        NOT_IPV4,
-        BAD_HEADER_LENGTH,
+        uint8_t type_;
+        uint16_t identifier_;
+        uint16_t sequence_;
     };
 
-    using parse_result = minstd::value_result<parse_result_code, icmp_quote>;
+    //  An echo request or reply in an IPv4 datagram.  Data past icmp_message::MAX_ECHO_DATA is cut off.
+    //
+    //      const ipv4_datagram datagram = icmp_echo_datagram_for({.source_ = our_address, .destination_ = peer}, identification,
+    //                                                             {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = id, .sequence_ = 1}, data);
 
-    //  The quote in an error message's data: the original IP header and at least 8 bytes of what it carried.
+    ipv4_datagram icmp_echo_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_echo_fields &echo,
+                                         byte_view data) noexcept;
 
-    static parse_result parse(const icmp_message &message) noexcept;
-
-    static minstd::string_view to_string(parse_result_code code) noexcept;
-
-    ipv4_address source() const noexcept
+    struct icmp_error_fields
     {
-        return source_;
-    }
+        uint8_t type_;
+        uint8_t code_;
+    };
 
-    ipv4_address destination() const noexcept
+    //  An error message quoting 'quote': the offending datagram's header and at least the first 8 bytes of its data.
+
+    ipv4_datagram icmp_error_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_error_fields &error,
+                                          byte_view quote) noexcept;
+
+    //  What an error message quotes: the original datagram's addresses and, for an echo, its identifier and sequence, or
+    //      for UDP, its ports.
+
+    class icmp_quote
     {
-        return destination_;
-    }
+    public:
+        enum class parse_result_code : uint32_t
+        {
+            SUCCESS = 0,
+            TOO_SHORT,         //  less than an IPv4 header and the 8 bytes it carried
+            NOT_IPV4,
+            BAD_HEADER_LENGTH,
+        };
 
-    uint8_t protocol() const noexcept
-    {
-        return protocol_;
-    }
+        using parse_result = minstd::value_result<parse_result_code, icmp_quote>;
 
-    bool echo_request() const noexcept
-    {
-        return echo_request_;
-    }
+        //  The quote in an error message's data: the original IP header and at least 8 bytes of what it carried.
 
-    //  0 unless the datagram was UDP.
+        static parse_result parse(const icmp_message &message) noexcept;
 
-    uint16_t source_port() const noexcept
-    {
-        return source_port_;
-    }
+        static minstd::string_view to_string(parse_result_code code) noexcept;
 
-    uint16_t destination_port() const noexcept
-    {
-        return destination_port_;
-    }
+        ipv4_address source() const noexcept
+        {
+            return source_;
+        }
 
-    uint16_t identifier() const noexcept
-    {
-        return identifier_;
-    }
+        ipv4_address destination() const noexcept
+        {
+            return destination_;
+        }
 
-    uint16_t sequence() const noexcept
-    {
-        return sequence_;
-    }
+        uint8_t protocol() const noexcept
+        {
+            return protocol_;
+        }
 
-private:
-    icmp_quote() noexcept = default;
+        bool echo_request() const noexcept
+        {
+            return echo_request_;
+        }
 
-    ipv4_address source_;
-    ipv4_address destination_;
-    uint8_t protocol_ = 0;
-    bool echo_request_ = false;
-    uint16_t identifier_ = 0;
-    uint16_t sequence_ = 0;
-    uint16_t source_port_ = 0;
-    uint16_t destination_port_ = 0;
-};
+        //  0 unless the datagram was UDP.
+
+        uint16_t source_port() const noexcept
+        {
+            return source_port_;
+        }
+
+        uint16_t destination_port() const noexcept
+        {
+            return destination_port_;
+        }
+
+        uint16_t identifier() const noexcept
+        {
+            return identifier_;
+        }
+
+        uint16_t sequence() const noexcept
+        {
+            return sequence_;
+        }
+
+    private:
+        icmp_quote() noexcept = default;
+
+        ipv4_address source_;
+        ipv4_address destination_;
+        uint8_t protocol_ = 0;
+        bool echo_request_ = false;
+        uint16_t identifier_ = 0;
+        uint16_t sequence_ = 0;
+        uint16_t source_port_ = 0;
+        uint16_t destination_port_ = 0;
+    };
+} // namespace minimaltcpip

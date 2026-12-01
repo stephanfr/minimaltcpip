@@ -12,7 +12,7 @@
 //
 //  This header includes nothing from the stack, so any header can include it.
 
-namespace network_stack_limits
+namespace minimaltcpip::network_stack_limits
 {
     //  Interfaces
 
@@ -69,4 +69,4 @@ namespace network_stack_limits
     static_assert(FIRST_EPHEMERAL_PORT >= 1024, "below 1024 are the well-known ports");
     static_assert((IPV4_REASSEMBLY_TIMEOUT_MS >= 60000) && (IPV4_REASSEMBLY_TIMEOUT_MS <= 120000), "RFC 1122 3.3.2: 60 to 120 s");
     static_assert((ARP_MAX_REQUESTS >= 1) && (DNS_ATTEMPTS >= 1) && (DHCP_MAX_REQUESTS >= 1));
-}
+} // namespace minimaltcpip::network_stack_limits

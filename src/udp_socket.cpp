@@ -4,71 +4,74 @@
 
 #include "udp_socket.h"
 
-step udp_socket::on_input(const udp_input &input, control_block_sender &)
+namespace minimaltcpip
 {
-    const bool was_empty = queue_.empty();
-    const ring_queue<received_datagram, QUEUE_DEPTH>::claim_result queued = queue_.claim_back();
-
-    if (!queued)
+    step udp_socket::on_input(const udp_input &input, control_block_sender &)
     {
-        return {.counts_ = counter_set().add(stack_counters::UDP_QUEUE_DROPS)};
+        const bool was_empty = queue_.empty();
+        const ring_queue<received_datagram, QUEUE_DEPTH>::claim_result queued = queue_.claim_back();
+
+        if (!queued)
+        {
+            return {.counts_ = counter_set().add(stack_counters::UDP_QUEUE_DROPS)};
+        }
+
+        queued->source_ = input.source_;
+        queued->payload_.clear();
+        queued->payload_.append(input.payload_);
+
+        if (!was_empty)
+        {
+            return {};
+        }
+
+        return {.event_ = completion_event::RECEIVED};
     }
 
-    queued->source_ = input.source_;
-    queued->payload_.clear();
-    queued->payload_.append(input.payload_);
+    step udp_socket::on_icmp_error(const icmp_report &report)
+    {
+        error_ = udp_error{.destination_ = report.destination_, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_};
 
-    if (!was_empty)
+        return {.event_ = completion_event::ERROR_REPORTED};
+    }
+
+    step udp_socket::on_deadline(uint64_t, control_block_sender &)
     {
         return {};
     }
 
-    return {.event_ = completion_event::RECEIVED};
-}
-
-step udp_socket::on_icmp_error(const icmp_report &report)
-{
-    error_ = udp_error{.destination_ = report.destination_, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_};
-
-    return {.event_ = completion_event::ERROR_REPORTED};
-}
-
-step udp_socket::on_deadline(uint64_t, control_block_sender &)
-{
-    return {};
-}
-
-step udp_socket::on_send_failed(send_failure)
-{
-    return {};
-}
-
-udp_socket::receive_result udp_socket::receive()
-{
-    const ring_queue<received_datagram, QUEUE_DEPTH>::front_result oldest = queue_.front();
-
-    if (!oldest)
+    step udp_socket::on_send_failed(send_failure)
     {
-        return minstd::unexpected(receive_udp_result_code::EMPTY);
+        return {};
     }
 
-    const receive_result received = *oldest;
-
-    queue_.pop_front();
-
-    return received;
-}
-
-udp_socket::error_result udp_socket::take_error()
-{
-    if (!error_)
+    udp_socket::receive_result udp_socket::receive()
     {
-        return minstd::unexpected(receive_udp_result_code::EMPTY);
+        const ring_queue<received_datagram, QUEUE_DEPTH>::front_result oldest = queue_.front();
+
+        if (!oldest)
+        {
+            return minstd::unexpected(receive_udp_result_code::EMPTY);
+        }
+
+        const receive_result received = *oldest;
+
+        queue_.pop_front();
+
+        return received;
     }
 
-    const udp_error error = *error_;
+    udp_socket::error_result udp_socket::take_error()
+    {
+        if (!error_)
+        {
+            return minstd::unexpected(receive_udp_result_code::EMPTY);
+        }
 
-    error_.reset();
+        const udp_error error = *error_;
 
-    return error;
-}
+        error_.reset();
+
+        return error;
+    }
+} // namespace minimaltcpip

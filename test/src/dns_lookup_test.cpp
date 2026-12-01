@@ -12,6 +12,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = stack_counters;
     using State = lookup_state;
 

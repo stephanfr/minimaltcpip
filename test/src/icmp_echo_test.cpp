@@ -11,6 +11,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using Counter = stack_counters;
     using State = echo_state;
     using SendCode = control_block_sender::send_result_code;

@@ -22,206 +22,209 @@
 #include "route_cache.h"
 #include "stack_counters.h"
 
-//  Told that a datagram held for ARP was dropped.  It must not send anything.
-
-class send_failure_listener
+namespace minimaltcpip
 {
-public:
-    virtual void on_send_failed( control_block_id owner, send_failure failure ) = 0;
+    //  Told that a datagram held for ARP was dropped.  It must not send anything.
 
-protected:
-    ~send_failure_listener() = default;
-};
-
-//  Sends IPv4 datagrams and ARP packets: chooses the route, and holds a datagram while ARP resolves its next hop.
-//
-//      It reads the links but never changes them, and keeps references to all three things it is made with, so each
-//      must outlive it.  Call forget_link() before changing a link's interface, or the address it uses.
-//
-//      if (const ipv4_output::route_result way = output.route(destination))
-//      {
-//          output.send(*way, datagram, now_ms, owner);
-//      }
-
-class ipv4_output
-{
-private:
-    static constexpr uint32_t            MAX_LINKS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
-
-    //  Waiting for ARP to resolve its next hop.
-
-    struct held_datagram
-    {
-        bool                     used_ = false;
-        uint32_t                 link_ = 0;
-        ipv4_address             next_hop_;
-        uint64_t                 expires_ms_ = 0;
-        control_block_id         owner_;
-        ipv4_datagram            datagram_;
-    };
-
-public:
-    static constexpr uint32_t            MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
-    static constexpr uint64_t            HOLD_MS = arp_cache::RETRY_MS * (arp_cache::MAX_REQUESTS + 1);
-    static constexpr uint64_t            NO_DEADLINE = arp_cache::NO_DEADLINE;
-
-    static constexpr control_block_id    NO_OWNER{};        //  of a datagram nobody waits on
-
-    //  A way out, for use at once: a change to the links or the learned routes can make it wrong.
-
-    class route_entry
+    class send_failure_listener
     {
     public:
-        uint32_t link() const noexcept
+        virtual void on_send_failed( control_block_id owner, send_failure failure ) = 0;
+
+    protected:
+        ~send_failure_listener() = default;
+    };
+
+    //  Sends IPv4 datagrams and ARP packets: chooses the route, and holds a datagram while ARP resolves its next hop.
+    //
+    //      It reads the links but never changes them, and keeps references to all three things it is made with, so each
+    //      must outlive it.  Call forget_link() before changing a link's interface, or the address it uses.
+    //
+    //      if (const ipv4_output::route_result way = output.route(destination))
+    //      {
+    //          output.send(*way, datagram, now_ms, owner);
+    //      }
+
+    class ipv4_output
+    {
+    private:
+        static constexpr uint32_t            MAX_LINKS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
+
+        //  Waiting for ARP to resolve its next hop.
+
+        struct held_datagram
         {
-            return link_;
+            bool                     used_ = false;
+            uint32_t                 link_ = 0;
+            ipv4_address             next_hop_;
+            uint64_t                 expires_ms_ = 0;
+            control_block_id         owner_;
+            ipv4_datagram            datagram_;
+        };
+
+    public:
+        static constexpr uint32_t            MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
+        static constexpr uint64_t            HOLD_MS = arp_cache::RETRY_MS * (arp_cache::MAX_REQUESTS + 1);
+        static constexpr uint64_t            NO_DEADLINE = arp_cache::NO_DEADLINE;
+
+        static constexpr control_block_id    NO_OWNER{};        //  of a datagram nobody waits on
+
+        //  A way out, for use at once: a change to the links or the learned routes can make it wrong.
+
+        class route_entry
+        {
+        public:
+            uint32_t link() const noexcept
+            {
+                return link_;
+            }
+
+            ipv4_address next_hop() const noexcept
+            {
+                return next_hop_;
+            }
+
+        private:
+            friend class ipv4_output;
+
+            uint32_t            link_;
+            ipv4_address        next_hop_;
+
+            route_entry( uint32_t link, ipv4_address next_hop ) noexcept
+                : link_(link),
+                  next_hop_(next_hop)
+            {
+            }
+        };
+
+        //  Where a redirect sends one host's datagrams.
+
+        struct redirected_host
+        {
+            ipv4_address        destination_;
+            ipv4_address        gateway_;
+        };
+
+        using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
+        using send_result = control_block_sender::send_result;
+        using send_result_code = control_block_sender::send_result_code;
+
+        ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
+
+        ipv4_output( const ipv4_output & ) = delete;
+
+        ipv4_output &operator=( const ipv4_output & ) = delete;
+
+        //  A host that can be sent to: not unspecified, multicast or loopback, nor one of ours, as there is no loopback
+        //      here.  A broadcast, limited or a subnet's, only if 'broadcasts'; a subnet's own address never.
+
+        bool                     is_sendable_destination( ipv4_address destination, bool broadcasts ) const noexcept;
+
+        //  On-link first, then the first gateway.  The limited broadcast leaves by the first link with an address.
+
+        route_result             route( ipv4_address destination ) const noexcept;
+
+        //  The way out of this link alone, for what belongs to it: a reply, or its DHCP client's unicasts.
+
+        route_result             route_from( uint32_t link, ipv4_address destination ) const noexcept;
+
+        //  The limited broadcast out of this link, which needs no address: a DHCP client has none yet.
+
+        route_entry              broadcast_from( uint32_t link ) const noexcept;
+
+        ipv4_address             source_for( const route_entry &way ) const noexcept;
+
+        bool                     over_mtu( const route_entry &way, size_t datagram_length ) const noexcept;
+
+        bool                     hop_is_known( const route_entry &way, uint64_t now_ms ) noexcept;
+
+        //  Starts ARP for the next hop, unless it has already started.
+
+        void                     resolve_hop( const route_entry &way, uint64_t now_ms );
+
+        //  For the header of the next datagram built.
+
+        uint16_t                 next_identification() noexcept
+        {
+            return next_identification_++;
         }
 
-        ipv4_address next_hop() const noexcept
+        //  At once if the next hop's hardware address is known, else held while ARP resolves it.  Only a held datagram's
+        //      owner is told later that it was dropped: a failure at once is only returned, as the owner may be what is
+        //      sending it.
+
+        send_result              send( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
+
+        void                     send_arp_reply( uint32_t link, const mac_address &target_hardware, ipv4_address target );
+
+        //  Counted only if the interface took it.
+
+        minstd::simple_result    send_arp_probe( uint32_t link, ipv4_address address );
+
+        void                     send_arp_announcement( uint32_t link, ipv4_address address );
+
+        //  RFC 826's merge, as for arp_cache::update().  Sends what was held for a neighbour this resolves.
+
+        void                     learn_neighbour( uint32_t link, ipv4_address address, const mac_address &hardware, uint64_t now_ms,
+                                                  bool create );
+
+        void                     learn_route( uint32_t link, const redirected_host &host, uint64_t now_ms ) noexcept;
+
+        void                     forget_routes( uint32_t link ) noexcept;
+
+        //  Drops what the link holds, and forgets its neighbours and learned routes.
+
+        void                     forget_link( uint32_t link );
+
+        const arp_cache          &neighbours( uint32_t link ) const noexcept
         {
-            return next_hop_;
+            return neighbours_[link];
         }
+
+        //  ARP's retries and expiry on one bound link.
+
+        void                     poll_neighbours( uint32_t link, uint64_t now_ms );
+
+        //  Everything else that expires: learned routes, then held datagrams.
+
+        void                     poll( uint64_t now_ms );
+
+        //  Covers poll_neighbours() for every bound link, and poll().
+
+        uint64_t                 next_deadline() const noexcept;
 
     private:
-        friend class ipv4_output;
+        //  Data members
 
-        uint32_t            link_;
-        ipv4_address        next_hop_;
+        const ipv4_links                                 &links_;
+        stack_statistics                                 &statistics_;
+        send_failure_listener                            &listener_;
 
-        route_entry( uint32_t link, ipv4_address next_hop ) noexcept
-            : link_(link),
-              next_hop_(next_hop)
-        {
-        }
+        minstd::array<arp_cache, MAX_LINKS>              neighbours_;
+        minstd::array<held_datagram, MAX_HELD_FRAMES>    held_;
+        route_cache                                      routes_;
+        uint16_t                                         next_identification_ = 1;
+
+        //  Methods
+
+        //  The gateway for an off-link destination: the one a redirect named, else the configured one.
+
+        ipv4_address             gateway_for( uint32_t link, ipv4_address destination ) const noexcept;
+
+        bool                     is_broadcast_hop( const route_entry &way ) const noexcept;
+
+        minstd::simple_result    send_frame( uint32_t link, const ethernet_frame &frame );
+
+        void                     send_arp_request( uint32_t link, ipv4_address target );
+
+        //  Fails when there is no room.
+
+        minstd::simple_result    hold( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
+
+        void                     release( const route_entry &way, uint64_t now_ms );
+
+        void                     drop( held_datagram &held, send_failure failure );
+
+        void                     drop_held( const route_entry &way, send_failure failure );
     };
-
-    //  Where a redirect sends one host's datagrams.
-
-    struct redirected_host
-    {
-        ipv4_address        destination_;
-        ipv4_address        gateway_;
-    };
-
-    using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
-    using send_result = control_block_sender::send_result;
-    using send_result_code = control_block_sender::send_result_code;
-
-    ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
-
-    ipv4_output( const ipv4_output & ) = delete;
-
-    ipv4_output &operator=( const ipv4_output & ) = delete;
-
-    //  A host that can be sent to: not unspecified, multicast or loopback, nor one of ours, as there is no loopback
-    //      here.  A broadcast, limited or a subnet's, only if 'broadcasts'; a subnet's own address never.
-
-    bool                     is_sendable_destination( ipv4_address destination, bool broadcasts ) const noexcept;
-
-    //  On-link first, then the first gateway.  The limited broadcast leaves by the first link with an address.
-
-    route_result             route( ipv4_address destination ) const noexcept;
-
-    //  The way out of this link alone, for what belongs to it: a reply, or its DHCP client's unicasts.
-
-    route_result             route_from( uint32_t link, ipv4_address destination ) const noexcept;
-
-    //  The limited broadcast out of this link, which needs no address: a DHCP client has none yet.
-
-    route_entry              broadcast_from( uint32_t link ) const noexcept;
-
-    ipv4_address             source_for( const route_entry &way ) const noexcept;
-
-    bool                     over_mtu( const route_entry &way, size_t datagram_length ) const noexcept;
-
-    bool                     hop_is_known( const route_entry &way, uint64_t now_ms ) noexcept;
-
-    //  Starts ARP for the next hop, unless it has already started.
-
-    void                     resolve_hop( const route_entry &way, uint64_t now_ms );
-
-    //  For the header of the next datagram built.
-
-    uint16_t                 next_identification() noexcept
-    {
-        return next_identification_++;
-    }
-
-    //  At once if the next hop's hardware address is known, else held while ARP resolves it.  Only a held datagram's
-    //      owner is told later that it was dropped: a failure at once is only returned, as the owner may be what is
-    //      sending it.
-
-    send_result              send( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
-
-    void                     send_arp_reply( uint32_t link, const mac_address &target_hardware, ipv4_address target );
-
-    //  Counted only if the interface took it.
-
-    minstd::simple_result    send_arp_probe( uint32_t link, ipv4_address address );
-
-    void                     send_arp_announcement( uint32_t link, ipv4_address address );
-
-    //  RFC 826's merge, as for arp_cache::update().  Sends what was held for a neighbour this resolves.
-
-    void                     learn_neighbour( uint32_t link, ipv4_address address, const mac_address &hardware, uint64_t now_ms,
-                                              bool create );
-
-    void                     learn_route( uint32_t link, const redirected_host &host, uint64_t now_ms ) noexcept;
-
-    void                     forget_routes( uint32_t link ) noexcept;
-
-    //  Drops what the link holds, and forgets its neighbours and learned routes.
-
-    void                     forget_link( uint32_t link );
-
-    const arp_cache          &neighbours( uint32_t link ) const noexcept
-    {
-        return neighbours_[link];
-    }
-
-    //  ARP's retries and expiry on one bound link.
-
-    void                     poll_neighbours( uint32_t link, uint64_t now_ms );
-
-    //  Everything else that expires: learned routes, then held datagrams.
-
-    void                     poll( uint64_t now_ms );
-
-    //  Covers poll_neighbours() for every bound link, and poll().
-
-    uint64_t                 next_deadline() const noexcept;
-
-private:
-    //  Data members
-
-    const ipv4_links                                 &links_;
-    stack_statistics                                 &statistics_;
-    send_failure_listener                            &listener_;
-
-    minstd::array<arp_cache, MAX_LINKS>              neighbours_;
-    minstd::array<held_datagram, MAX_HELD_FRAMES>    held_;
-    route_cache                                      routes_;
-    uint16_t                                         next_identification_ = 1;
-
-    //  Methods
-
-    //  The gateway for an off-link destination: the one a redirect named, else the configured one.
-
-    ipv4_address             gateway_for( uint32_t link, ipv4_address destination ) const noexcept;
-
-    bool                     is_broadcast_hop( const route_entry &way ) const noexcept;
-
-    minstd::simple_result    send_frame( uint32_t link, const ethernet_frame &frame );
-
-    void                     send_arp_request( uint32_t link, ipv4_address target );
-
-    //  Fails when there is no room.
-
-    minstd::simple_result    hold( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
-
-    void                     release( const route_entry &way, uint64_t now_ms );
-
-    void                     drop( held_datagram &held, send_failure failure );
-
-    void                     drop_held( const route_entry &way, send_failure failure );
-};
+} // namespace minimaltcpip

@@ -12,29 +12,32 @@
 #include "network_interface.h"
 #include "network_stack_limits.h"
 
-//  An interface and the configuration it is using.  With no interface, it is free.
-
-struct ipv4_link
+namespace minimaltcpip
 {
-    minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
-    interface_configuration                                               config_;
+    //  An interface and the configuration it is using.  With no interface, it is free.
 
-    bool bound() const noexcept
+    struct ipv4_link
     {
-        return interface_.has_value();
-    }
+        minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
+        interface_configuration                                               config_;
 
-    bool has_address() const noexcept
-    {
-        return bound() && !config_.ip_address_.is_unspecified();
-    }
+        bool bound() const noexcept
+        {
+            return interface_.has_value();
+        }
 
-    //  Only for a bound link.
+        bool has_address() const noexcept
+        {
+            return bound() && !config_.ip_address_.is_unspecified();
+        }
 
-    network_interface &nic() const noexcept
-    {
-        return interface_->get();
-    }
-};
+        //  Only for a bound link.
 
-using ipv4_links = minstd::array<ipv4_link, network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS>;
+        network_interface &nic() const noexcept
+        {
+            return interface_->get();
+        }
+    };
+
+    using ipv4_links = minstd::array<ipv4_link, network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS>;
+} // namespace minimaltcpip

@@ -8,13 +8,7 @@
 #include "arp_test_access.h"
 #include "dhcp_test_access.h"
 #include "frame_editor.h"
-#include "arp.h"
-#include "dhcp.h"
-#include "dns.h"
-#include "ethernet.h"
-#include "ipv4.h"
-#include "network_stack.h"
-#include "udp.h"
+#include "minimaltcpip.h"
 #include "network_stack_test_access.h"
 #include "stack_test_support.h"
 
@@ -25,6 +19,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using dhcp_option = dhcp_client::dhcp_option;
     using Counter = network_stack::counter;
     using LookupState = network_stack::lookup_state;

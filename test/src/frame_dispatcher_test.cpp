@@ -10,6 +10,8 @@
 
 namespace
 {
+    using namespace minimaltcpip;
+
     using BindCode = frame_dispatcher::bind_result_code;
 
     constexpr control_block_id SOCKET = {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = 1, .generation_ = 3};

@@ -10,6 +10,10 @@ interfaces, frames, the time and a random seed, and serialises every call.
 - **`network_stack::execute()`** does what was decided: it answers, reassembles, observes or dispatches.
 - **`frame_dispatcher`** finds the control block that owns the packet's port or echo identifier.
 
+Everything the stack sends goes out through **`ipv4_output`**.  It chooses the route, and holds a datagram while ARP
+resolves its next hop.  It reads the stack's `ipv4_links`, which only the stack changes, so it can be tested by itself
+too.
+
 A control block (`icmp_echo`, `dns_lookup` or `udp_socket`) meets the `control_block` concept in
 `include/net/control_block.h`.  Each call to one returns a `step`: the counters to add to and anything that
 completed.  `network_stack::take_completion()` reports what completed, so a caller can wake only the task waiting for

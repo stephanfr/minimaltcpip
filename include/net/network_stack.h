@@ -30,10 +30,11 @@
 #include "net/interface_configuration.h"
 #include "net/ipv4.h"
 #include "net/ipv4_address.h"
+#include "net/ipv4_link.h"
+#include "net/ipv4_output.h"
 #include "net/ipv4_reassembly.h"
 #include "net/network_interface.h"
 #include "net/network_stack_limits.h"
-#include "net/route_cache.h"
 #include "net/stack_counters.h"
 #include "net/udp.h"
 #include "net/udp_socket.h"
@@ -45,7 +46,7 @@
 //      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
 //      echo, a lookup, a socket or an interface's DHCP client) reaches it through frame_dispatcher.  The control block
 //      returns what it did as a step, which the stack counts and, if something completed, queues for
-//      take_completion().
+//      take_completion().  Everything the stack sends goes out through ipv4_output.
 //
 //      It holds its tables and queues inline, some 50 KB: give it static storage, never a task stack.
 
@@ -53,66 +54,33 @@
 class network_stack_test_access;
 #endif
 
-class network_stack
+class network_stack final : private send_failure_listener
 {
 private:
 	//  Constants
 
 	static constexpr uint32_t        MAX_ECHOES = network_stack_limits::MAX_ECHOES;
-	static constexpr uint32_t        MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
 	static constexpr uint32_t        MAX_UDP_SOCKETS = network_stack_limits::MAX_UDP_SOCKETS;
 	static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
 	static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
 	static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
 
-	static constexpr control_block_id        NO_OWNER{};		//  of a datagram nobody waits on
-
 	static_assert((65536 % MAX_ECHOES) == 0, "an echo's slot must survive its identifier wrapping");
 
 	//  Private classes and structs
 
+	//  What the stack keeps for the link at the same index.
+
 	struct binding_record
 	{
-		minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
-
-		interface_configuration        config_;			   //  in use
 		interface_configuration        requested_;		   //  static, in use once claim_ has checked it
 		address_claim        claim_;
-		arp_cache            neighbours_;
 		dhcp_client          dhcp_;
 		uint32_t             link_ups_ = 0;		   //  the interface's count when last seen
 		uint32_t             generation_ = 0;		   //  advances each time an interface is bound or unbound
-
-		bool               bound() const noexcept
-		{
-			return interface_.has_value();
-		}
-
-		network_interface& nic() const noexcept
-		{
-			return interface_->get();
-		}
 	};
 
-	//  Waiting for ARP to resolve its next hop.
-
-	struct held_datagram
-	{
-		bool                 used_ = false;
-		uint32_t             binding_ = 0;
-		ipv4_address         next_hop_;
-		uint64_t             expires_ms_ = 0;
-		control_block_id     owner_;
-		ipv4_datagram        datagram_;
-	};
-
-	struct route_entry
-	{
-		uint32_t            binding_;
-		ipv4_address        next_hop_;
-	};
-
-	using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
+	using route_result = ipv4_output::route_result;
 	using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 
 	//  What a binding's DHCP client or address claim sends goes out on that binding.
@@ -174,7 +142,7 @@ public:
 	//	Public static constants
 
 	static constexpr uint32_t        MAX_BINDINGS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
-	static constexpr uint64_t        HOLD_MS = arp_cache::RETRY_MS * (arp_cache::MAX_REQUESTS + 1);
+	static constexpr uint64_t        HOLD_MS = ipv4_output::HOLD_MS;
 	static constexpr uint64_t        MAX_RELEASE_WAIT_MS = arp_cache::RETRY_MS * arp_cache::MAX_REQUESTS;
 	static constexpr size_t          MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;
 	static constexpr uint64_t        NO_DEADLINE = arp_cache::NO_DEADLINE;
@@ -461,8 +429,11 @@ private:
 
 	//  Private data members
 
+	stack_statistics                                     statistics_;
+
+	ipv4_links                                           links_;
 	minstd::array<binding_record, MAX_BINDINGS>          bindings_;
-	minstd::array<held_datagram, MAX_HELD_FRAMES>        held_;
+	ipv4_output                                          output_;
 
 	control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>            echoes_;
 	control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>        lookups_;
@@ -470,17 +441,13 @@ private:
 
 	dns_cache                                            dns_cache_;
 	ipv4_reassembler                                     reassembler_;
-	route_cache                                          routes_;
 	frame_dispatcher                                     dispatcher_;
 
 	completion_queue<network_stack_limits::COMPLETION_CAPACITY>        completion_queue_;
 
 	uint32_t                                             completions_ = 0;
-	uint16_t                                             next_identification_ = 1;
 	uint64_t                                             next_icmp_error_ms_ = 0;
 	uint64_t                                             random_ = 0x9E3779B97F4A7C15ULL;
-
-	stack_statistics                                     statistics_;
 
 	//  Private methods
 
@@ -513,29 +480,6 @@ private:
 	classify_context           context_for( uint32_t        binding ) const;
 
 	bool                       is_valid_source( ipv4_address        source ) const;
-
-	bool                       is_sendable_destination( ipv4_address        destination,
-                                                        bool                broadcasts ) const;
-
-	route_result               route( ipv4_address        destination ) const;
-
-	//  The way out of this binding alone, for what belongs to it: a reply, or its DHCP client's unicasts.
-
-	route_result               route_from( uint32_t            binding,
-                                           ipv4_address        destination ) const;
-
-	//  The gateway for an off-link destination: the one a redirect named, else the configured one.
-
-	ipv4_address               gateway_for( uint32_t            binding,
-                                            ipv4_address        destination ) const;
-
-	bool                       over_mtu( uint32_t        binding,
-                                         size_t          datagram_length ) const;
-
-	bool                       is_broadcast_hop( const route_entry&        way ) const;
-
-	bool                       hop_is_known( const route_entry&        way,
-                                             uint64_t                  now_ms );
 
 	uint16_t                   ephemeral_port();
 
@@ -607,52 +551,10 @@ private:
 	step                       deliver_dhcp( uint32_t                binding,
                                              const udp_input&        input );
 
-	//  The source address of a datagram sent that way.
+	//  Nothing for an owner that is gone, or NO_OWNER.
 
-	ipv4_address               source_for( const route_entry&        way ) const;
-
-	//  Out of the way's binding to its next hop: at once if its hardware address is known, else held while ARP
-	//      resolves it.  Only a held datagram's owner is told later that it was dropped: a failure at once is only
-	//      returned, as the owner may be what is sending it.
-
-	control_block_sender::send_result        send_ipv4( const route_entry&          way,
-                                                        const ipv4_datagram&        datagram,
-                                                        uint64_t                    now_ms,
-                                                        control_block_id            owner );
-
-	minstd::simple_result      send_frame( uint32_t                     binding,
-                                           const ethernet_frame&        frame );
-
-	void                       send_arp( uint32_t                  binding,
-                                         uint16_t                  operation,
-                                         const mac_address&        target_hardware,
-                                         ipv4_address              target );
-
-	minstd::simple_result      send_arp_request( uint32_t            binding,
-                                                 ipv4_address        sender_address,
-                                                 ipv4_address        target );
-
-	//  Fails when there is no room.
-
-	minstd::simple_result      hold( const route_entry&          way,
-                                     const ipv4_datagram&        datagram,
-                                     uint64_t                    now_ms,
-                                     control_block_id            owner );
-
-	void                       release( uint32_t            binding,
-                                        ipv4_address        next_hop,
-                                        uint64_t            now_ms );
-
-	void                       drop_held( uint32_t            binding,
-                                          ipv4_address        next_hop,
-                                          send_failure        failure );
-
-	void                       drop_all_held( uint32_t        binding );
-
-	//  Nothing for an owner that is gone, or NO_OWNER.  Never call it from a send: the owner may be what is sending.
-
-	void                       notify_send_failed( control_block_id        owner,
-                                                   send_failure            failure );
+	void                       on_send_failed( control_block_id        owner,
+                                               send_failure            failure ) override;
 
 	//  What was learned or held under the binding's address, which is changing.
 

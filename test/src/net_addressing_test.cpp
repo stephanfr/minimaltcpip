@@ -3096,6 +3096,47 @@ namespace
         feed_error(State::STOPPED, announced);
     }
 
+    TEST(NetworkStackAddressingTests, AHeldQueryThatIsDroppedLeavesItsLookupWaiting)
+    {
+        //  A server that never answers ARP.
+
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+        configuration.dns_server_ip_address_ = OTHER;
+
+        CHECK_TRUE(stack.bind(nic, configuration, 0));
+
+        const uint64_t start = Checked(0) + address_claim_test_access::ANNOUNCE_INTERVAL_MS;
+        const uint64_t arp_gives_up = start + arp_cache_test_access::MAX_REQUESTS * arp_cache_test_access::RETRY_MS;
+
+        stack.poll(start);
+        take_completions(stack);
+
+        const network_stack::lookup_handle lookup = Started(stack.start_lookup("peer.tnic", start));
+
+        for (uint64_t at = start; at < arp_gives_up; at += 100)
+        {
+            stack.poll(at);
+        }
+
+        CHECK_EQUAL(0, stack.count(Counter::HELD_FRAMES_DROPPED));
+
+        //  The first query and its retry were both held.
+
+        stack.poll(arp_gives_up);
+        CHECK_EQUAL(1, stack.count(Counter::ARP_FAILURES));
+        CHECK_EQUAL(2, stack.count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(stack.lookup(lookup).state_));
+        CHECK_EQUAL(2, stack.lookup(lookup).queries_);
+        check_no_completions(stack);
+
+        //  Its next retry is still due.
+
+        CHECK_EQUAL(start + 2 * network_stack_test_access::DNS_RETRY_MS, stack.next_deadline());
+    }
+
     TEST(NetworkStackAddressingTests, LookupsWithoutAServerOrWithABadNameEndAtOnce)
     {
         const network_stack::lookup_handle no_server = Started(stack.start_lookup("peer.tnic", 0));

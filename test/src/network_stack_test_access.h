@@ -15,8 +15,8 @@ public:
     static constexpr uint32_t UDP_QUEUE_DEPTH = network_stack::UDP_QUEUE_DEPTH;
     static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
     static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
-    static constexpr uint64_t DNS_RETRY_MS = network_stack::DNS_RETRY_MS;
-    static constexpr uint32_t DNS_ATTEMPTS = network_stack::DNS_ATTEMPTS;
+    static constexpr uint64_t DNS_RETRY_MS = dns_lookup::RETRY_MS;
+    static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
 
     static control_block_id binding_id(const network_stack &stack, uint32_t binding)
     {
@@ -38,25 +38,15 @@ public:
             expected++;
         };
 
-        for (uint32_t i = 0; i < network_stack::MAX_ECHOES; i++)
-        {
-            const network_stack::echo_slot &echo = stack.echoes_[i];
+        stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
+                               { expect(dispatch_key::for_echo(echo.identifier()), which); });
 
-            if (echo.status_.state_ != network_stack::echo_state::FREE)
-            {
-                expect(dispatch_key::for_echo(echo.identifier_), {.kind_ = control_block_kind::ECHO, .slot_ = i, .generation_ = echo.generation_});
-            }
-        }
-
-        for (uint32_t i = 0; i < network_stack::MAX_LOOKUPS; i++)
-        {
-            const network_stack::lookup_slot &lookup = stack.lookups_[i];
-
-            if ((lookup.status_.state_ != network_stack::lookup_state::FREE) && (lookup.port_ != 0))
-            {
-                expect(dispatch_key::for_udp(lookup.port_), {.kind_ = control_block_kind::LOOKUP, .slot_ = i, .generation_ = lookup.generation_});
-            }
-        }
+        stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
+                                {
+                                    if (lookup.port() != 0)
+                                    {
+                                        expect(dispatch_key::for_udp(lookup.port()), which);
+                                    } });
 
         for (uint32_t i = 0; i < network_stack::MAX_UDP_SOCKETS; i++)
         {

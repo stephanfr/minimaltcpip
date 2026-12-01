@@ -10,7 +10,6 @@ namespace
 {
     constexpr uint32_t MIN_PREFIX = 1;
     constexpr uint32_t MAX_PREFIX = 32;
-    constexpr size_t ICMP_QUOTED_DATA = 8;      //  of the offending datagram, after its header (RFC 792)
 
     //  What an echo request carries: byte i is i, cut to the requested length.
 
@@ -29,6 +28,40 @@ namespace
     };
 
     constexpr echo_data ECHO_DATA;
+
+    //  What a classification tells its owner.
+
+    udp_input udp_input_from(const classification &decided, uint64_t now_ms)
+    {
+        const udp_datagram &datagram = *decided.parsed().udp_;
+
+        return {.binding_ = *decided.key().binding_,
+                .source_ = {.ip_address_ = decided.parsed().ip_->source(), .port_ = datagram.source_port()},
+                .payload_ = datagram.payload(),
+                .now_ms_ = now_ms};
+    }
+
+    echo_input echo_input_from(const classification &decided, uint64_t now_ms)
+    {
+        const icmp_message &message = *decided.parsed().icmp_;
+
+        return {.source_ = decided.parsed().ip_->source(),
+                .sequence_ = message.sequence(),
+                .payload_length_ = message.payload().length(),
+                .now_ms_ = now_ms};
+    }
+
+    icmp_report icmp_report_from(const classification &decided, uint64_t now_ms)
+    {
+        const icmp_quote &quote = *decided.parsed().quote_;
+
+        return {.destination_ = {.ip_address_ = quote.destination(), .port_ = quote.destination_port()},
+                .reporter_ = decided.parsed().ip_->source(),
+                .type_ = decided.parsed().icmp_->type(),
+                .code_ = decided.parsed().icmp_->code(),
+                .sequence_ = quote.sequence(),
+                .now_ms_ = now_ms};
+    }
 } // namespace
 
 static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
@@ -309,11 +342,6 @@ classify_context network_stack::context_for(uint32_t binding) const
     return {.binding_ = binding, .hardware_ = nic.address(), .mtu_ = nic.mtu(), .configurations_ = configurations()};
 }
 
-bool network_stack::is_ours(const binding_record &binding, ipv4_address destination) const
-{
-    return frame_classifier::is_ours(binding.config_, destination);
-}
-
 bool network_stack::is_valid_source(ipv4_address source) const
 {
     return frame_classifier::is_valid_source(configurations(), source);
@@ -439,117 +467,101 @@ void network_stack::input(network_interface &interface, const ethernet_frame &fr
 {
     const index_result found = find(interface);
 
-    if (!found)
+    if (found)
     {
-        return;
+        execute(*found, frame_classifier::classify(context_for(*found), frame), now_ms);
     }
+}
 
-    increment(counter::FRAMES_RECEIVED);
+void network_stack::execute(uint32_t index, const classification &decided, uint64_t now_ms)
+{
+    decided.counts().for_each([this](stack_counters which)
+                             { increment(which); });
 
-    const ethernet_header::parse_result header = ethernet_header::parse(frame);
-
-    if (!header || ((header->destination() != interface.address()) && (header->destination() != ETHERNET_BROADCAST)))
+    switch (decided.action())
     {
-        increment(counter::FRAMES_NOT_FOR_US);
-        return;
-    }
-
-    const uint32_t index = *found;
-
-    switch (header->ethertype())
-    {
-    case ethernet_header::ETHERTYPE_ARP:
-        input_arp(index, frame, now_ms);
+    case disposition::DROP:
         break;
 
-    case ethernet_header::ETHERTYPE_IPV4:
-        input_ipv4(index, frame, header->destination() == ETHERNET_BROADCAST, now_ms);
+    case disposition::REPLY:
+        send_reply(index, *decided.reply_now(), now_ms);
         break;
 
-    default:
-        increment(counter::UNKNOWN_ETHERTYPES);
+    case disposition::REASSEMBLE:
+        reassemble(index, *decided.parsed().ip_, now_ms);
+        break;
+
+    case disposition::OBSERVE_ARP:
+        observe_arp(index, *decided.parsed().arp_, now_ms);
+        break;
+
+    case disposition::OBSERVE_REDIRECT:
+        observe_redirect(index, *decided.parsed().ip_, *decided.parsed().icmp_, now_ms);
+        break;
+
+    case disposition::DISPATCH:
+        dispatch(index, decided, now_ms);
         break;
     }
 }
 
-void network_stack::input_arp(uint32_t index, const ethernet_frame &frame, uint64_t now_ms)
+void network_stack::send_reply(uint32_t index, const immediate_reply &reply, uint64_t now_ms)
+{
+    switch (reply.kind())
+    {
+    case immediate_reply::reply_kind::ECHO_REPLY:
+        if (const route_result way = route_from(index, reply.addresses().destination_))
+        {
+            send_ipv4(*way, icmp_echo_datagram_for(reply.addresses(), next_identification_++, reply.echo(), reply.data()), now_ms, NO_OWNER);
+        }
+        else
+        {
+            increment(counter::IP_NO_ROUTE);
+        }
+        break;
+
+    case immediate_reply::reply_kind::ICMP_ERROR:
+        send_icmp_error(index, reply.data(), reply.error(), now_ms);
+        break;
+
+    case immediate_reply::reply_kind::ARP_REPLY:
+        send_arp(index, arp_packet::REPLY, reply.target_hardware(), reply.target());
+        break;
+    }
+}
+
+//  The DHCP client and the address claim see the packet first.  Either can give up the address, which is why
+//      decide_arp() comes after them.
+
+void network_stack::observe_arp(uint32_t index, const arp_packet &packet, uint64_t now_ms)
 {
     binding_record &binding = bindings_[index];
-
-    increment(counter::ARP_RECEIVED);
-
-    const arp_packet::parse_result packet = arp_packet::parse(frame);
-
-    if (!packet)
-    {
-        increment(counter::ARP_MALFORMED);
-        return;
-    }
-
     binding_sender sender(*this, index, now_ms);
 
     if (binding.dhcp_.state() != dhcp_client::client_state::STOPPED)
     {
-        apply_dhcp(index, binding.dhcp_.input(*packet, now_ms, sender));
+        apply_dhcp(index, binding.dhcp_.input(packet, now_ms, sender));
     }
 
-    apply_claim(index, binding.claim_.input(*packet, now_ms, sender));
+    apply_claim(index, binding.claim_.input(packet, now_ms, sender));
 
-    const ipv4_address ours = binding.config_.ip_address_;
+    const arp_decision decided = frame_classifier::decide_arp(binding.config_, packet);
 
-    //  With no address there is nothing to answer, and nobody to resolve.
-
-    if (ours.is_unspecified())
+    if (decided.learn_ && binding.neighbours_.update(packet.sender_address(), packet.sender_hardware(), now_ms, decided.for_us_))
     {
-        return;
+        release(index, packet.sender_address(), now_ms);
     }
 
-    const bool for_us = (packet->target_address() == ours);
-
-    //  A probe (sender 0.0.0.0) and a claim on our own address teach nothing.
-
-    if (is_unicast(packet->sender_address()) && (packet->sender_address() != ours) && !is_group_address(packet->sender_hardware()))
+    if (decided.reply_)
     {
-        if (binding.neighbours_.update(packet->sender_address(), packet->sender_hardware(), now_ms, for_us))
-        {
-            release(index, packet->sender_address(), now_ms);
-        }
-    }
-
-    if (for_us && (packet->operation() == arp_packet::REQUEST) && !is_group_address(packet->sender_hardware()))
-    {
-        send_arp(index, arp_packet::REPLY, packet->sender_hardware(), packet->sender_address());
+        send_reply(index, *decided.reply_, now_ms);
     }
 }
 
-void network_stack::input_ipv4(uint32_t index, const ethernet_frame &frame, bool link_broadcast, uint64_t now_ms)
+void network_stack::reassemble(uint32_t index, const ipv4_header &fragment, uint64_t now_ms)
 {
-    increment(counter::IP_RECEIVED);
-
-    const ipv4_header::parse_result header = ipv4_header::parse(frame);
-
-    if (!header || !is_valid_source(header->source()))
-    {
-        increment(counter::IP_MALFORMED);
-        return;
-    }
-
-    //  A link-layer broadcast must carry an IP broadcast (RFC 1122 3.3.6), not our unicast address.
-
-    if (!is_ours(bindings_[index], header->destination()) || (link_broadcast && (header->destination() == bindings_[index].config_.ip_address_)))
-    {
-        increment(counter::IP_NOT_FOR_US);
-        return;
-    }
-
-    if (!header->is_fragment())
-    {
-        input_datagram(index, *header, now_ms);
-        return;
-    }
-
     const uint32_t evictions = reassembler_.evictions();
-    const ipv4_reassembler::add_result whole = reassembler_.add(index, *header, now_ms);
+    const ipv4_reassembler::add_result whole = reassembler_.add(index, fragment, now_ms);
 
     if (reassembler_.evictions() != evictions)
     {
@@ -575,26 +587,92 @@ void network_stack::input_ipv4(uint32_t index, const ethernet_frame &frame, bool
     }
 
     increment(counter::IP_REASSEMBLED);
-    input_datagram(index, *reassembled, now_ms);
+
+    //  A whole datagram is never a fragment, so this recurses no further.
+
+    execute(index, frame_classifier::classify_datagram(context_for(index), *reassembled), now_ms);
 }
 
-void network_stack::input_datagram(uint32_t index, const ipv4_header &packet, uint64_t now_ms)
+template <typename TABLE, typename INPUT_FROM>
+void network_stack::deliver(TABLE &table, control_block_id owner, INPUT_FROM &&input_from, uint32_t index, const classification &decided,
+                            uint64_t now_ms)
 {
-    switch (packet.protocol())
+    //  Always found: a control block's keys are unbound before it is released.
+
+    if (const auto found = table.find(owner))
     {
-    case ipv4_header::PROTOCOL_ICMP:
-        input_icmp(index, packet, now_ms);
-        break;
+        if (decided.event() == dispatch_event::ERROR)
+        {
+            apply_step(owner, found->on_icmp_error(icmp_report_from(decided, now_ms)));
+        }
+        else
+        {
+            owner_sender sender(*this, owner, now_ms);
 
-    case ipv4_header::PROTOCOL_UDP:
-        input_udp(index, packet, now_ms);
-        break;
+            apply_step(owner, found->on_input(input_from(decided, now_ms), sender), index, decided, now_ms);
+        }
+    }
+}
 
-    default:
-        increment(counter::IP_UNKNOWN_PROTOCOLS);
-        send_icmp_error(index, packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA),
-                        {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PROTOCOL_UNREACHABLE}, now_ms);
-        break;
+void network_stack::dispatch(uint32_t index, const classification &decided, uint64_t now_ms)
+{
+    const frame_dispatcher::find_result owner = dispatcher_.find(decided.key());
+
+    if (owner && (owner->kind_ == control_block_kind::ECHO))
+    {
+        deliver(echoes_, *owner, echo_input_from, index, decided, now_ms);
+    }
+    else if (owner && (owner->kind_ == control_block_kind::LOOKUP))
+    {
+        deliver(lookups_, *owner, udp_input_from, index, decided, now_ms);
+    }
+    else if (decided.event() == dispatch_event::ERROR)
+    {
+        deliver_icmp_error_legacy(decided);
+    }
+    else if (decided.parsed().udp_)
+    {
+        deliver_udp_legacy(index, decided, now_ms);
+    }
+}
+
+void network_stack::apply_step(control_block_id owner, const step &taken)
+{
+    taken.counts_.for_each([this](stack_counters which)
+                           { increment(which); });
+
+    if (!taken.event_)
+    {
+        return;
+    }
+
+    if ((owner.kind_ == control_block_kind::LOOKUP) && (*taken.event_ == completion_event::SETTLED))
+    {
+        if (const auto lookup = lookups_.find(owner); lookup && lookup->result())
+        {
+            dns_cache_.insert(lookup->name(), lookup->result()->ip_address_, lookup->result()->ttl_seconds_, lookup->result()->received_ms_);
+        }
+    }
+
+    complete({.which_ = owner, .event_ = *taken.event_});
+}
+
+void network_stack::apply_step(control_block_id owner, const step &taken, uint32_t index, const classification &decided, uint64_t now_ms)
+{
+    apply_step(owner, taken);
+
+    if (taken.delivery_ == delivery::REFUSED)
+    {
+        unclaimed(index, decided, now_ms);
+    }
+}
+
+void network_stack::unclaimed(uint32_t index, const classification &decided, uint64_t now_ms)
+{
+    if (decided.reply_if_unclaimed())
+    {
+        increment(counter::UDP_NO_PORT);
+        send_reply(index, *decided.reply_if_unclaimed(), now_ms);
     }
 }
 
@@ -629,122 +707,16 @@ void network_stack::send_icmp_error(uint32_t index, byte_view quote, const icmp_
     next_icmp_error_ms_ = now_ms + ICMP_ERROR_INTERVAL_MS;
     increment(counter::ICMP_ERRORS_SENT);
     send_ipv4(*way, icmp_error_datagram_for({.source_ = destination, .destination_ = source}, next_identification_++, error, quote), now_ms,
-              echo_handle());
+              NO_OWNER);
 }
 
-void network_stack::input_icmp(uint32_t index, const ipv4_header &packet, uint64_t now_ms)
+void network_stack::deliver_icmp_error_legacy(const classification &decided)
 {
-    const ipv4_address source = packet.source();
+    const icmp_quote &quote = *decided.parsed().quote_;
 
-    increment(counter::ICMP_RECEIVED);
-
-    const icmp_message::parse_result message = icmp_message::parse(packet);
-
-    if (!message)
+    if (quote.protocol() == ipv4_header::PROTOCOL_UDP)
     {
-        increment(counter::ICMP_MALFORMED);
-        return;
-    }
-
-    switch (message->type())
-    {
-    case icmp_message::ECHO_REQUEST:
-    {
-        //  Not to a broadcast: a whole subnet answering one ping is an amplifier.
-
-        if ((packet.destination() != bindings_[index].config_.ip_address_) || (message->payload().length() > MAX_ECHO_PAYLOAD))
-        {
-            break;
-        }
-
-        //  A reply carries all of the request's data (RFC 1122 3.2.2.6), or isn't sent.
-
-        if (over_mtu(index, ipv4_header::SIZE + icmp_message::HEADER_SIZE + message->payload().length()))
-        {
-            increment(counter::IP_OVER_MTU);
-            break;
-        }
-
-        increment(counter::ICMP_ECHOES_ANSWERED);
-
-        const route_result way = route_from(index, source);
-
-        if (!way)
-        {
-            no_route(echo_handle());
-            break;
-        }
-
-        const ipv4_datagram reply =
-            icmp_echo_datagram_for({.source_ = packet.destination(), .destination_ = source}, next_identification_++,
-                                   {.type_ = icmp_message::ECHO_REPLY, .identifier_ = message->identifier(), .sequence_ = message->sequence()},
-                                   message->payload());
-
-        send_ipv4(*way, reply, now_ms, echo_handle());
-        break;
-    }
-
-    case icmp_message::ECHO_REPLY:
-    {
-        const uint32_t slot = message->identifier() % MAX_ECHOES;
-        echo_slot &echo = echoes_[slot];
-
-        if ((echo.status_.state_ == echo_state::WAITING) && (echo.identifier_ == message->identifier()) && (echo.sequence_ == message->sequence()) &&
-            (echo.status_.destination_ == source) && (echo.payload_length_ == message->payload().length()))
-        {
-            echo.status_.responder_ = source;
-            echo.status_.answered_ms_ = now_ms;
-            increment(counter::ICMP_ECHO_REPLIES);
-            complete_echo(echo_handle(slot, echo.generation_), echo_state::REPLIED);
-        }
-        break;
-    }
-
-    case icmp_message::REDIRECT:
-        input_redirect(index, packet, *message, now_ms);
-        break;
-
-    case icmp_message::DESTINATION_UNREACHABLE:
-    case icmp_message::TIME_EXCEEDED:
-    case icmp_message::PARAMETER_PROBLEM:
-    {
-        increment(counter::ICMP_ERRORS_RECEIVED);
-
-        const icmp_quote::parse_result quote = icmp_quote::parse(*message);
-
-        if (!quote || (quote->source() != bindings_[index].config_.ip_address_))
-        {
-            break;
-        }
-
-        if (quote->protocol() == ipv4_header::PROTOCOL_UDP)
-        {
-            input_udp_error(*quote, *message, source);
-            break;
-        }
-
-        if (!quote->echo_request())
-        {
-            break;
-        }
-
-        const uint32_t slot = quote->identifier() % MAX_ECHOES;
-        echo_slot &echo = echoes_[slot];
-
-        if ((echo.status_.state_ == echo_state::WAITING) && (echo.identifier_ == quote->identifier()) && (echo.sequence_ == quote->sequence()) &&
-            (echo.status_.destination_ == quote->destination()))
-        {
-            echo.status_.responder_ = source;
-            echo.status_.error_type_ = message->type();
-            echo.status_.error_code_ = message->code();
-            echo.status_.answered_ms_ = now_ms;
-            complete_echo(echo_handle(slot, echo.generation_), echo_state::UNREACHABLE);
-        }
-        break;
-    }
-
-    default:
-        break;
+        input_udp_error(quote, *decided.parsed().icmp_, decided.parsed().ip_->source());
     }
 }
 
@@ -752,7 +724,7 @@ void network_stack::input_icmp(uint32_t index, const ipv4_header &packet, uint64
 //      another gateway on the subnet it arrived through.  A network redirect moves only the host (3.3.1.2), as the
 //      destination's mask isn't known.
 
-void network_stack::input_redirect(uint32_t index, const ipv4_header &packet, const icmp_message &message, uint64_t now_ms)
+void network_stack::observe_redirect(uint32_t index, const ipv4_header &packet, const icmp_message &message, uint64_t now_ms)
 {
     const configuration &configuration = bindings_[index].config_;
     const ipv4_address gateway = message.redirect_gateway();
@@ -775,28 +747,10 @@ void network_stack::input_redirect(uint32_t index, const ipv4_header &packet, co
     increment(counter::ICMP_REDIRECTS_ACCEPTED);
 }
 
-//  Whoever sent the datagram, matched by its ports, which a forger off the path has to guess.  Only the server itself
-//      saying nobody serves the port ends a lookup: a router's error may pass, and the lookup's retries ride it out.
+//  The socket that sent the datagram, matched by its port.
 
 void network_stack::input_udp_error(const icmp_quote &quote, const icmp_message &message, ipv4_address reporter)
 {
-    for (uint32_t i = 0; i < MAX_LOOKUPS; i++)
-    {
-        const lookup_slot &lookup = lookups_[i];
-
-        if ((lookup.status_.state_ == lookup_state::WAITING) && (lookup.port_ == quote.source_port()) &&
-            (lookup.server_ == quote.destination()) && (quote.destination_port() == DNS_SERVER_PORT))
-        {
-            if ((reporter == lookup.server_) && (message.type() == icmp_message::DESTINATION_UNREACHABLE) &&
-                ((message.code() == icmp_message::CODE_PORT_UNREACHABLE) || (message.code() == icmp_message::CODE_PROTOCOL_UNREACHABLE)))
-            {
-                complete_lookup(i, lookup_state::SERVER_UNREACHABLE);
-            }
-
-            return;
-        }
-    }
-
     for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
     {
         udp_socket &socket = sockets_[i];
@@ -813,69 +767,38 @@ void network_stack::input_udp_error(const icmp_quote &quote, const icmp_message 
     }
 }
 
-//  DHCP replies go to the binding's client; DNS responses to the lookup whose port they reach, from its server; the
-//      rest to an open socket.
+//  DHCP replies go to the binding's client, and the rest to an open socket.
 
-void network_stack::input_udp(uint32_t index, const ipv4_header &packet, uint64_t now_ms)
+void network_stack::deliver_udp_legacy(uint32_t index, const classification &decided, uint64_t now_ms)
 {
-    const ipv4_address source = packet.source();
+    const ipv4_address source = decided.parsed().ip_->source();
+    const udp_datagram &datagram = *decided.parsed().udp_;
 
-    increment(counter::UDP_RECEIVED);
-
-    const udp_datagram::parse_result datagram = udp_datagram::parse(packet);
-
-    if (!datagram)
+    if (datagram.destination_port() == DHCP_CLIENT_PORT)
     {
-        increment(counter::UDP_MALFORMED);
-        return;
-    }
-
-    if (datagram->destination_port() == DHCP_CLIENT_PORT)
-    {
-        if ((datagram->source_port() == DHCP_SERVER_PORT) && (bindings_[index].dhcp_.state() != dhcp_client::client_state::STOPPED))
+        if (bindings_[index].dhcp_.state() == dhcp_client::client_state::STOPPED)
         {
-            input_dhcp(index, datagram->payload(), now_ms);
+            unclaimed(index, decided, now_ms);
+        }
+        else if (datagram.source_port() == DHCP_SERVER_PORT)
+        {
+            input_dhcp(index, datagram.payload(), now_ms);
         }
         else
         {
+            //  A running client is listening here, whatever this datagram's source, so it isn't refused.
+
             increment(counter::UDP_NO_PORT);
-
-            //  A running client is listening here, whatever this datagram's source.
-
-            if (bindings_[index].dhcp_.state() == dhcp_client::client_state::STOPPED)
-            {
-                send_icmp_error(index, packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA),
-                                {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, now_ms);
-            }
         }
 
         return;
-    }
-
-    for (uint32_t i = 0; i < MAX_LOOKUPS; i++)
-    {
-        const lookup_slot &lookup = lookups_[i];
-
-        if ((lookup.status_.state_ == lookup_state::WAITING) && (lookup.port_ == datagram->destination_port()))
-        {
-            if ((source == lookup.server_) && (datagram->source_port() == DNS_SERVER_PORT))
-            {
-                input_dns(i, datagram->payload(), now_ms);
-            }
-            else
-            {
-                increment(counter::DNS_RESPONSES_IGNORED);
-            }
-
-            return;
-        }
     }
 
     for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
     {
         udp_socket &socket = sockets_[i];
 
-        if (!socket.open_ || (socket.port_ != datagram->destination_port()))
+        if (!socket.open_ || (socket.port_ != datagram.destination_port()))
         {
             continue;
         }
@@ -889,9 +812,9 @@ void network_stack::input_udp(uint32_t index, const ipv4_header &packet, uint64_
             return;
         }
 
-        queued->source_ = {.ip_address_ = source, .port_ = datagram->source_port()};
+        queued->source_ = {.ip_address_ = source, .port_ = datagram.source_port()};
         queued->payload_.clear();
-        queued->payload_.append(datagram->payload());
+        queued->payload_.append(datagram.payload());
 
         //  Whoever reads the socket reads until it is empty, so only its first datagram is worth a wake.
 
@@ -903,9 +826,7 @@ void network_stack::input_udp(uint32_t index, const ipv4_header &packet, uint64_
         return;
     }
 
-    increment(counter::UDP_NO_PORT);
-    send_icmp_error(index, packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA),
-                    {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, now_ms);
+    unclaimed(index, decided, now_ms);
 }
 
 void network_stack::input_dhcp(uint32_t index, byte_view data, uint64_t now_ms)
@@ -1049,7 +970,7 @@ void network_stack::binding_sender::send_dhcp(byte_view message, const ipv4_endp
 
     if (endpoints.destination_.is_broadcast())
     {
-        stack_.send_ipv4({.binding_ = binding_, .next_hop_ = endpoints.destination_}, datagram, now_ms_, echo_handle());
+        stack_.send_ipv4({.binding_ = binding_, .next_hop_ = endpoints.destination_}, datagram, now_ms_, NO_OWNER);
         return;
     }
 
@@ -1057,11 +978,11 @@ void network_stack::binding_sender::send_dhcp(byte_view message, const ipv4_endp
 
     if (!way)
     {
-        stack_.no_route(echo_handle());
+        stack_.increment(counter::IP_NO_ROUTE);
         return;
     }
 
-    stack_.send_ipv4(*way, datagram, now_ms_, echo_handle());
+    stack_.send_ipv4(*way, datagram, now_ms_, NO_OWNER);
 }
 
 minstd::simple_result network_stack::binding_sender::send_arp_probe(ipv4_address address)
@@ -1082,80 +1003,102 @@ void network_stack::binding_sender::send_arp_announcement(ipv4_address address)
     stack_.send_arp_request(binding_, address, address);
 }
 
+control_block_sender::send_result network_stack::owner_sender::send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload)
+{
+    const route_result way = stack_.route(destination.ip_address_);
+
+    if (!way)
+    {
+        stack_.increment(counter::IP_NO_ROUTE);
+        return minstd::unexpected(send_result_code::NO_ROUTE);
+    }
+
+    //  Checked before it is built, which would cut a payload that is too long.
+
+    if (stack_.over_mtu(way->binding_, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
+    {
+        stack_.increment(counter::IP_OVER_MTU);
+        return minstd::unexpected(send_result_code::TOO_LONG);
+    }
+
+    const ipv4_datagram datagram = udp_datagram_for({.source_ = stack_.source_for(*way), .destination_ = destination.ip_address_},
+                                                    stack_.next_identification_++, {.source_ = source_port, .destination_ = destination.port_}, payload);
+
+    stack_.increment(counter::UDP_SENT);
+
+    return stack_.send_ipv4(*way, datagram, now_ms_, owner_);
+}
+
+control_block_sender::send_result network_stack::owner_sender::send_echo_request(ipv4_address destination, const icmp_echo_fields &fields,
+                                                                                 size_t payload_length)
+{
+    const route_result way = stack_.route(destination);
+
+    if (!way)
+    {
+        stack_.increment(counter::IP_NO_ROUTE);
+        return minstd::unexpected(send_result_code::NO_ROUTE);
+    }
+
+    const ipv4_datagram request = icmp_echo_datagram_for({.source_ = stack_.source_for(*way), .destination_ = destination},
+                                                         stack_.next_identification_++, fields, byte_view(ECHO_DATA.bytes_).first(payload_length));
+
+    return stack_.send_ipv4(*way, request, now_ms_, owner_);
+}
+
 ipv4_address network_stack::source_for(const route_entry &way) const
 {
     return bindings_[way.binding_].config_.ip_address_;
 }
 
-void network_stack::no_route(echo_handle echo)
+control_block_sender::send_result network_stack::send_ipv4(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms,
+                                                           control_block_id owner)
 {
-    increment(counter::IP_NO_ROUTE);
-    complete_echo(echo, echo_state::NO_ROUTE);
-}
+    using send_result_code = control_block_sender::send_result_code;
 
-void network_stack::send_ipv4(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, echo_handle echo)
-{
     binding_record &binding = bindings_[way.binding_];
     const mac_address our_mac = binding.nic().address();
+    minstd::simple_result sent;
 
     if (over_mtu(way.binding_, datagram.length()))
     {
         increment(counter::IP_OVER_MTU);
-        complete_echo(echo, echo_state::NOT_SENT);
-        return;
+        return minstd::unexpected(send_result_code::TOO_LONG);
     }
 
     if (is_broadcast_hop(way))
     {
-        send_frame(way.binding_, datagram.to_frame({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}), echo);
+        sent = send_frame(way.binding_, datagram.to_frame({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}));
     }
     else if (const arp_cache::lookup_result hardware = binding.neighbours_.lookup(way.next_hop_, now_ms))
     {
-        send_frame(way.binding_, datagram.to_frame({.source_ = our_mac, .destination_ = *hardware}), echo);
+        sent = send_frame(way.binding_, datagram.to_frame({.source_ = our_mac, .destination_ = *hardware}));
     }
     else
     {
-        hold(way, datagram, now_ms, echo);
+        sent = hold(way, datagram, now_ms, owner);
+
+        //  Even with no room to hold it: a later datagram may find the hop resolved.
 
         if (binding.neighbours_.resolve(way.next_hop_, now_ms))
         {
             send_arp(way.binding_, arp_packet::REQUEST, mac_address(), way.next_hop_);
         }
     }
-}
 
-network_stack::send_udp_result network_stack::send_udp_datagram(uint16_t source_port, const udp_endpoint &destination, byte_view payload,
-                                                                 uint64_t now_ms)
-{
-    const route_result way = route(destination.ip_address_);
-
-    if (!way)
+    if (!sent)
     {
-        no_route(echo_handle());
-        return minstd::unexpected(send_udp_result_code::NO_ROUTE);
+        return minstd::unexpected(send_result_code::NOT_SENT);
     }
-
-    if (over_mtu(way->binding_, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
-    {
-        increment(counter::IP_OVER_MTU);
-        return minstd::unexpected(send_udp_result_code::TOO_LONG);
-    }
-
-    const ipv4_datagram datagram = udp_datagram_for({.source_ = source_for(*way), .destination_ = destination.ip_address_}, next_identification_++,
-                                                    {.source_ = source_port, .destination_ = destination.port_}, payload);
-
-    increment(counter::UDP_SENT);
-    send_ipv4(*way, datagram, now_ms, echo_handle());
 
     return {};
 }
 
-minstd::simple_result network_stack::send_frame(uint32_t index, const ethernet_frame &frame, echo_handle echo)
+minstd::simple_result network_stack::send_frame(uint32_t index, const ethernet_frame &frame)
 {
     if (!bindings_[index].nic().transmit(frame))
     {
         increment(counter::TRANSMIT_FAILURES);
-        complete_echo(echo, echo_state::NOT_SENT);
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
@@ -1176,7 +1119,7 @@ void network_stack::send_arp(uint32_t index, uint16_t operation, const mac_addre
                                            .target_ip_address_ = target}};
 
     increment((operation == arp_packet::REQUEST) ? counter::ARP_REQUESTS_SENT : counter::ARP_REPLIES_SENT);
-    send_frame(index, packet.to_frame(), echo_handle());
+    send_frame(index, packet.to_frame());
 }
 
 minstd::simple_result network_stack::send_arp_request(uint32_t index, ipv4_address sender_address, ipv4_address target)
@@ -1186,10 +1129,10 @@ minstd::simple_result network_stack::send_arp_request(uint32_t index, ipv4_addre
                                                      .target_mac_address_ = mac_address(),
                                                      .target_ip_address_ = target}};
 
-    return send_frame(index, packet.to_frame(), echo_handle());
+    return send_frame(index, packet.to_frame());
 }
 
-void network_stack::hold(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, echo_handle echo)
+minstd::simple_result network_stack::hold(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
 {
     for (held_datagram &held : held_)
     {
@@ -1199,14 +1142,15 @@ void network_stack::hold(const route_entry &way, const ipv4_datagram &datagram, 
             held.binding_ = way.binding_;
             held.next_hop_ = way.next_hop_;
             held.expires_ms_ = now_ms + HOLD_MS;
-            held.echo_ = echo;
+            held.owner_ = owner;
             held.datagram_ = datagram;
-            return;
+            return {};
         }
     }
 
     increment(counter::HELD_FRAMES_DROPPED);
-    complete_echo(echo, echo_state::NOT_SENT);
+
+    return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
 }
 
 //  The hop has just resolved, so each goes straight out, unless the MTU shrank while it was held.
@@ -1217,13 +1161,21 @@ void network_stack::release(uint32_t index, ipv4_address next_hop, uint64_t now_
     {
         if (held.used_ && (held.binding_ == index) && (held.next_hop_ == next_hop))
         {
+            const control_block_id owner = held.owner_;
+
             held.used_ = false;
-            send_ipv4({.binding_ = index, .next_hop_ = next_hop}, held.datagram_, now_ms, held.echo_);
+
+            //  Its owner isn't the one sending it now, so it can be told at once.
+
+            if (!send_ipv4({.binding_ = index, .next_hop_ = next_hop}, held.datagram_, now_ms, owner))
+            {
+                notify_send_failed(owner, send_failure::NOT_SENT);
+            }
         }
     }
 }
 
-void network_stack::drop_held(uint32_t index, ipv4_address next_hop, echo_state echo_state)
+void network_stack::drop_held(uint32_t index, ipv4_address next_hop, send_failure failure)
 {
     for (held_datagram &held : held_)
     {
@@ -1231,7 +1183,7 @@ void network_stack::drop_held(uint32_t index, ipv4_address next_hop, echo_state 
         {
             held.used_ = false;
             increment(counter::HELD_FRAMES_DROPPED);
-            complete_echo(held.echo_, echo_state);
+            notify_send_failed(held.owner_, failure);
         }
     }
 }
@@ -1244,8 +1196,33 @@ void network_stack::drop_all_held(uint32_t index)
         {
             held.used_ = false;
             increment(counter::HELD_FRAMES_DROPPED);
-            complete_echo(held.echo_, echo_state::NOT_SENT);
+            notify_send_failed(held.owner_, send_failure::NOT_SENT);
         }
+    }
+}
+
+void network_stack::notify_send_failed(control_block_id owner, send_failure failure)
+{
+    switch (owner.kind_)
+    {
+    case control_block_kind::ECHO:
+        if (const auto echo = echoes_.find(owner))
+        {
+            apply_step(owner, echo->on_send_failed(failure));
+        }
+        break;
+
+    case control_block_kind::LOOKUP:
+        if (const auto lookup = lookups_.find(owner))
+        {
+            apply_step(owner, lookup->on_send_failed(failure));
+        }
+        break;
+
+    case control_block_kind::NONE:
+    case control_block_kind::UDP_SOCKET:
+    case control_block_kind::BINDING:
+        break;
     }
 }
 
@@ -1281,7 +1258,7 @@ void network_stack::poll(uint64_t now_ms)
             [&](ipv4_address address)
             {
                 increment(counter::ARP_FAILURES);
-                drop_held(index, address, echo_state::UNRESOLVED);
+                drop_held(index, address, send_failure::UNRESOLVED);
 
                 //  A redirected gateway that is gone: back to the configured one (RFC 1122 3.3.1.4).
 
@@ -1311,28 +1288,18 @@ void network_stack::poll(uint64_t now_ms)
     {
         if (held.used_ && (now_ms >= held.expires_ms_))
         {
-            drop_held(held.binding_, held.next_hop_, echo_state::UNRESOLVED);
+            drop_held(held.binding_, held.next_hop_, send_failure::UNRESOLVED);
         }
     }
 
-    for (uint32_t i = 0; i < MAX_LOOKUPS; i++)
-    {
-        lookup_slot &lookup = lookups_[i];
+    lookups_.for_each([&](control_block_id which, dns_lookup &lookup)
+                      {
+                          if (now_ms >= lookup.next_deadline())
+                          {
+                              owner_sender sender(*this, which, now_ms);
 
-        if ((lookup.status_.state_ != lookup_state::WAITING) || (now_ms < lookup.deadline_ms_))
-        {
-            continue;
-        }
-
-        if (lookup.status_.queries_ >= DNS_ATTEMPTS)
-        {
-            complete_lookup(i, lookup_state::TIMED_OUT);
-        }
-        else
-        {
-            send_query(i, now_ms);
-        }
-    }
+                              apply_step(which, lookup.on_deadline(now_ms, sender));
+                          } });
 }
 
 uint64_t network_stack::next_deadline() const
@@ -1364,13 +1331,8 @@ uint64_t network_stack::next_deadline() const
     next = (reassembler_.next_deadline() < next) ? reassembler_.next_deadline() : next;
     next = (routes_.next_deadline() < next) ? routes_.next_deadline() : next;
 
-    for (const lookup_slot &lookup : lookups_)
-    {
-        if ((lookup.status_.state_ == lookup_state::WAITING) && (lookup.deadline_ms_ < next))
-        {
-            next = lookup.deadline_ms_;
-        }
-    }
+    lookups_.for_each([&](control_block_id, const dns_lookup &lookup)
+                      { next = (lookup.next_deadline() < next) ? lookup.next_deadline() : next; });
 
     return next;
 }
@@ -1385,239 +1347,122 @@ network_stack::start_echo_result network_stack::start_echo( ipv4_address        
         return minstd::unexpected(start_echo_result_code::TOO_LONG);
     }
 
-    for (uint32_t slot = 0; slot < MAX_ECHOES; slot++)
+    const minstd::optional<control_block_id> next = echoes_.peek_free();
+
+    if (!next)
     {
-        echo_slot &echo = echoes_[slot];
-
-        if (echo.status_.state_ != echo_state::FREE)
-        {
-            continue;
-        }
-
-        echo.generation_ = next_generation(echo.generation_);
-        echo.identifier_ = static_cast<uint16_t>(echo.generation_ * MAX_ECHOES + slot);
-        echo.status_ = echo_status();
-        echo.status_.state_ = echo_state::WAITING;
-        echo.status_.destination_ = destination;
-        echo.status_.sent_ms_ = now_ms;
-        echo.sequence_ = sequence;
-        echo.payload_length_ = payload_length;
-
-        const echo_handle started(slot, echo.generation_);
-
-        dispatcher_.bind(dispatch_key::for_echo(echo.identifier_), started.id());
-
-        //  A reply to an echo comes from the host it was sent to, so a broadcast's could never match.
-
-        if (!is_sendable_destination(destination, false))
-        {
-            complete_echo(started, echo_state::BAD_DESTINATION);
-            return started;
-        }
-
-        const route_result way = route(destination);
-
-        if (!way)
-        {
-            no_route(started);
-            return started;
-        }
-
-        const ipv4_datagram request =
-            icmp_echo_datagram_for({.source_ = source_for(*way), .destination_ = destination}, next_identification_++,
-                                   {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = echo.identifier_, .sequence_ = sequence},
-                                   byte_view(ECHO_DATA.bytes_).first(payload_length));
-
-        send_ipv4(*way, request, now_ms, started);
-
-        return started;
+        return minstd::unexpected(start_echo_result_code::NO_FREE_SLOT);
     }
 
-    return minstd::unexpected(start_echo_result_code::NO_FREE_SLOT);
+    //  The slot in its low bits and the generation above, so a late reply to the slot's last echo doesn't match.
+
+    const uint16_t identifier = static_cast<uint16_t>(next->generation_ * MAX_ECHOES + next->slot_);
+    const icmp_echo_fields request = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = identifier, .sequence_ = sequence};
+    const control_block_id which = *echoes_.allocate(destination, request, payload_length, now_ms);
+    icmp_echo &echo = *echoes_.find(which);
+
+    dispatcher_.bind(dispatch_key::for_echo(identifier), which);
+
+    //  A reply to an echo comes from the host it was sent to, so a broadcast's could never match.
+
+    if (is_sendable_destination(destination, false))
+    {
+        owner_sender sender(*this, which, now_ms);
+
+        apply_step(which, echo.start(sender));
+    }
+    else
+    {
+        apply_step(which, echo.reject_destination());
+    }
+
+    return echo_handle(which);
 }
 
 network_stack::echo_status network_stack::echo(echo_handle which) const
 {
-    return names(which, echoes_) ? echoes_[which.slot_].status_ : echo_status();
+    const auto found = echoes_.find(which.id());
+
+    return found ? found->status() : echo_status();
 }
 
-//  A datagram still held for ARP keeps the finished handle, which no longer names the slot.
+//  A datagram still held for ARP keeps the finished echo's id, which no longer names anything.
 
 void network_stack::finish_echo(echo_handle which)
 {
-    if (!names(which, echoes_))
-    {
-        return;
-    }
-
     dispatcher_.unbind(which.id());
-
-    echo_slot &echo = echoes_[which.slot_];
-    const uint32_t generation = next_generation(echo.generation_);
-
-    echo = echo_slot();
-    echo.generation_ = generation;
-}
-
-void network_stack::complete_echo(echo_handle echo, echo_state state)
-{
-    if (!names(echo, echoes_) || (echoes_[echo.slot_].status_.state_ != echo_state::WAITING))
-    {
-        return;
-    }
-
-    echoes_[echo.slot_].status_.state_ = state;
-    complete({.which_ = echo.id(), .event_ = completion_event::SETTLED});
+    echoes_.release(which.id());
 }
 
 network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, uint64_t now_ms)
 {
-    uint32_t index = 0;
-
-    while ((index < MAX_LOOKUPS) && (lookups_[index].status_.state_ != lookup_state::FREE))
-    {
-        index++;
-    }
-
-    if (index >= MAX_LOOKUPS)
+    if (!lookups_.peek_free())
     {
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    lookup_slot &lookup = lookups_[index];
+    const auto settled = [&](lookup_state state, const minstd::optional<ipv4_address> &cached = minstd::nullopt)
+    {
+        const control_block_id which = *lookups_.allocate(state, cached);
 
-    lookup.generation_ = next_generation(lookup.generation_);
+        apply_step(which, step{.event_ = completion_event::SETTLED});
 
-    const lookup_handle started(index, lookup.generation_);
-
-    lookup.status_ = lookup_status();
-    lookup.status_.state_ = lookup_state::WAITING;
+        return lookup_handle(which);
+    };
 
     const dns_name::parse_result parsed = dns_name::parse(name);
 
     if (!parsed)
     {
-        complete_lookup(index, lookup_state::BAD_NAME);
-        return started;
+        return settled(lookup_state::BAD_NAME);
     }
 
-    lookup.name_ = *parsed;
-
-    if (const dns_cache::lookup_result cached = dns_cache_.lookup(lookup.name_, now_ms))
+    if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now_ms))
     {
-        lookup.status_.ip_address_ = *cached;
-        lookup.status_.cached_ = true;
         increment(counter::DNS_CACHE_HITS);
-        complete_lookup(index, lookup_state::RESOLVED);
-        return started;
+        return settled(lookup_state::RESOLVED, *cached);
     }
 
-    lookup.server_ = ipv4_address();
+    ipv4_address server;
 
     for (const binding_record &binding : bindings_)
     {
         if (binding.bound() && !binding.config_.ip_address_.is_unspecified() && !binding.config_.dns_server_ip_address_.is_unspecified())
         {
-            lookup.server_ = binding.config_.dns_server_ip_address_;
+            server = binding.config_.dns_server_ip_address_;
             break;
         }
     }
 
-    if (lookup.server_.is_unspecified())
+    if (server.is_unspecified())
     {
-        complete_lookup(index, lookup_state::NO_SERVER);
-        return started;
+        return settled(lookup_state::NO_SERVER);
     }
 
-    lookup.id_ = static_cast<uint16_t>(random() >> 48);
-    lookup.port_ = 0;                    //  so ephemeral_port() doesn't see this lookup's last port as in use
-    lookup.port_ = ephemeral_port();
-    dispatcher_.bind(dispatch_key::for_udp(lookup.port_), started.id());
+    const uint16_t id = static_cast<uint16_t>(random() >> 48);
+    const uint16_t port = ephemeral_port();
+    const control_block_id which = *lookups_.allocate(*parsed, server, id, port);
 
-    send_query(index, now_ms);
+    dispatcher_.bind(dispatch_key::for_udp(port), which);
 
-    return started;
-}
+    owner_sender sender(*this, which, now_ms);
 
-void network_stack::send_query(uint32_t index, uint64_t now_ms)
-{
-    lookup_slot &lookup = lookups_[index];
+    apply_step(which, lookups_.find(which)->start(now_ms, sender));
 
-    const dns_query::bytes_type query = dns_query{lookup.id_, lookup.name_}.to_bytes();
-
-    lookup.status_.queries_++;
-    lookup.deadline_ms_ = now_ms + DNS_RETRY_MS;
-    increment(counter::DNS_QUERIES_SENT);
-
-    send_udp_datagram(lookup.port_, {.ip_address_ = lookup.server_, .port_ = DNS_SERVER_PORT}, query.view(), now_ms);
-}
-
-void network_stack::input_dns(uint32_t index, byte_view data, uint64_t now_ms)
-{
-    lookup_slot &lookup = lookups_[index];
-    const dns_response::parse_result answer = dns_response::parse(data, lookup.id_, lookup.name_);
-
-    if (answer)
-    {
-        increment(counter::DNS_RESPONSES);
-        dns_cache_.insert(lookup.name_, answer->address(), answer->ttl_seconds(), now_ms);
-        lookup.status_.ip_address_ = answer->address();
-        complete_lookup(index, lookup_state::RESOLVED);
-        return;
-    }
-
-    switch (answer.result_code())
-    {
-    case dns_response::parse_result_code::SUCCESS: //  answered above
-        break;
-
-    case dns_response::parse_result_code::NO_ADDRESS:
-        increment(counter::DNS_RESPONSES);
-        complete_lookup(index, lookup_state::NOT_FOUND);
-        break;
-
-    case dns_response::parse_result_code::SERVER_FAILED:
-        increment(counter::DNS_RESPONSES);
-        complete_lookup(index, lookup_state::SERVER_FAILED);
-        break;
-
-    case dns_response::parse_result_code::TRUNCATED:
-        increment(counter::DNS_RESPONSES);
-        complete_lookup(index, lookup_state::TRUNCATED);
-        break;
-
-    //  Anyone can send a datagram to the port: only a matching response ends the lookup.
-
-    case dns_response::parse_result_code::NOT_OURS:
-    case dns_response::parse_result_code::MALFORMED:
-        increment(counter::DNS_RESPONSES_IGNORED);
-        break;
-    }
+    return lookup_handle(which);
 }
 
 network_stack::lookup_status network_stack::lookup(lookup_handle which) const
 {
-    return names(which, lookups_) ? lookups_[which.slot_].status_ : lookup_status();
+    const auto found = lookups_.find(which.id());
+
+    return found ? found->status() : lookup_status();
 }
 
 void network_stack::finish_lookup(lookup_handle which)
 {
-    if (names(which, lookups_))
-    {
-        lookup_slot &lookup = lookups_[which.slot_];
-
-        dispatcher_.unbind(which.id());
-
-        lookup.generation_ = next_generation(lookup.generation_);
-        lookup.status_ = lookup_status();
-        lookup.port_ = 0;
-    }
-}
-
-void network_stack::complete_lookup(uint32_t index, lookup_state state)
-{
-    lookups_[index].status_.state_ = state;
-    complete({.which_ = lookup_handle(index, lookups_[index].generation_).id(), .event_ = completion_event::SETTLED});
+    dispatcher_.unbind(which.id());
+    lookups_.release(which.id());
 }
 
 bool network_stack::port_in_use(uint16_t port) const
@@ -1712,7 +1557,24 @@ network_stack::send_udp_result network_stack::send_udp(udp_socket_handle socket,
         return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
     }
 
-    return send_udp_datagram(sockets_[socket.slot_].port_, destination, payload, now_ms);
+    owner_sender sender(*this, socket.id(), now_ms);
+
+    switch (sender.send_udp(sockets_[socket.slot_].port_, destination, payload).result_code())
+    {
+    case control_block_sender::send_result_code::NO_ROUTE:
+        return minstd::unexpected(send_udp_result_code::NO_ROUTE);
+
+    case control_block_sender::send_result_code::TOO_LONG:
+        return minstd::unexpected(send_udp_result_code::TOO_LONG);
+
+    //  Lost here is no different from lost on the wire: it is counted, and UDP promises no more.
+
+    case control_block_sender::send_result_code::NOT_SENT:
+    case control_block_sender::send_result_code::SUCCESS:
+        break;
+    }
+
+    return {};
 }
 
 network_stack::receive_udp_result network_stack::receive_udp(udp_socket_handle socket)

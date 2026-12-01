@@ -17,12 +17,16 @@
 #include "net/arp.h"
 #include "net/completion_queue.h"
 #include "net/control_block.h"
+#include "net/control_block_sender.h"
+#include "net/control_block_table.h"
 #include "net/dhcp.h"
 #include "net/dns.h"
+#include "net/dns_lookup.h"
 #include "net/ethernet.h"
 #include "net/frame_classifier.h"
 #include "net/frame_dispatcher.h"
 #include "net/icmp.h"
+#include "net/icmp_echo.h"
 #include "net/interface_configuration.h"
 #include "net/ipv4.h"
 #include "net/ipv4_address.h"
@@ -89,6 +93,11 @@ public:
 		{
 		}
 
+		constexpr explicit handle( control_block_id        which ) noexcept
+			: slot_(which.slot_), generation_(which.generation_)
+		{
+		}
+
 		uint32_t        slot_ = 0;
 		uint32_t        generation_ = 0;		//  never issued
 	};
@@ -114,50 +123,10 @@ public:
 
 	using configuration = interface_configuration;
 
-	enum class echo_state : uint32_t
-	{
-		FREE = 0,
-		WAITING,
-		REPLIED,
-		UNREACHABLE,			//  an ICMP error answered it
-		NO_ROUTE,
-		UNRESOLVED,				//  the next hop never answered ARP
-		NOT_SENT,				//  the interface refused it or its MTU is too small, or no datagram could be held for ARP
-		BAD_DESTINATION,		//  unspecified, multicast, loopback, a broadcast, or one of our addresses or networks
-	};
-
-	struct echo_status
-	{
-		echo_state          state_ = echo_state::FREE;
-		ipv4_address        destination_;
-		ipv4_address        responder_;						  //  of the reply or the error
-		uint8_t             error_type_ = 0;
-		uint8_t             error_code_ = 0;
-		uint64_t            sent_ms_ = 0;
-		uint64_t            answered_ms_ = 0;
-	};
-
-	enum class lookup_state : uint32_t
-	{
-		FREE = 0,
-		WAITING,
-		RESOLVED,
-		NOT_FOUND,				   //  no such name, or no address for it
-		SERVER_FAILED,
-		TRUNCATED,				   //  the answer needs TCP, which this resolver doesn't have
-		SERVER_UNREACHABLE,		   //  the server answered port or protocol unreachable
-		TIMED_OUT,				   //  no answer after DNS_ATTEMPTS queries
-		NO_SERVER,				   //  no configured interface names a DNS server
-		BAD_NAME,				   //  not a host name dns_name::parse() accepts
-	};
-
-	struct lookup_status
-	{
-		lookup_state        state_ = lookup_state::FREE;
-		ipv4_address        ip_address_;
-		bool                cached_ = false;
-		uint32_t            queries_ = 0;
-	};
+	using echo_state = ::echo_state;
+	using echo_status = ::echo_status;
+	using lookup_state = ::lookup_state;
+	using lookup_status = ::lookup_status;
 
 	enum class address_state : uint32_t
 	{
@@ -321,7 +290,7 @@ public:
 
 	//  Resolves a name through the cache, or the DNS server of the first configured interface that has one.  A
 	//      lookup the cache or a bad name settles is done at once.  Unlike an echo, one sent to a server ends by
-	//      itself, TIMED_OUT after DNS_ATTEMPTS queries.  Like an echo, it holds its slot until finish_lookup(), and
+	//      itself, TIMED_OUT after dns_lookup::ATTEMPTS queries.  Like an echo, it holds its slot until finish_lookup(), and
 	//      lookup() of a handle that names nothing is FREE.
 
 	start_lookup_result        start_lookup( minstd::string_view        name,
@@ -403,9 +372,9 @@ private:
 	static constexpr uint32_t        UDP_QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
 	static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
 	static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
-	static constexpr uint64_t        DNS_RETRY_MS = network_stack_limits::DNS_RETRY_MS;
-	static constexpr uint32_t        DNS_ATTEMPTS = network_stack_limits::DNS_ATTEMPTS;
 	static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
+
+	static constexpr control_block_id        NO_OWNER{};		//  of a datagram nobody waits on
 
 	static_assert((65536 % MAX_ECHOES) == 0, "an echo's slot must survive its identifier wrapping");
 
@@ -442,31 +411,8 @@ private:
 		uint32_t             binding_ = 0;
 		ipv4_address         next_hop_;
 		uint64_t             expires_ms_ = 0;
-		echo_handle          echo_;
+		control_block_id     owner_;
 		ipv4_datagram        datagram_;
-	};
-
-	//  Each slot's generation advances when it is taken and when it is freed, so it matches only the handle issued
-	//      for its current use.
-
-	struct echo_slot
-	{
-		uint32_t           generation_ = 0;
-		uint16_t           identifier_ = 0;			   //  of the request: the slot in its low bits, the generation above
-		echo_status        status_;
-		uint16_t           sequence_ = 0;
-		size_t             payload_length_ = 0;
-	};
-
-	struct lookup_slot
-	{
-		uint32_t             generation_ = 0;
-		lookup_status        status_;
-		dns_name             name_;
-		ipv4_address         server_;
-		uint16_t             id_ = 0;
-		uint16_t             port_ = 0;
-		uint64_t             deadline_ms_ = 0;
 	};
 
 	struct route_entry
@@ -477,6 +423,9 @@ private:
 
 	using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
 	using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
+
+	//  The generation advances when the socket is opened and when it is closed, so it matches only the handle issued
+	//      for its current use.
 
 	struct udp_socket
 	{
@@ -516,12 +465,42 @@ private:
 		uint64_t              now_ms_;
 	};
 
+	//  What a control block sends with.  It hears of a datagram that is held for ARP and then dropped.
+
+	class owner_sender : public control_block_sender
+	{
+	public:
+		owner_sender( network_stack&          stack,
+                      control_block_id        owner,
+                      uint64_t                now_ms )
+			: stack_(stack),
+			  owner_(owner),
+			  now_ms_(now_ms)
+		{
+		}
+
+		send_result send_udp( uint16_t                   source_port,
+                              const udp_endpoint&        destination,
+                              byte_view                  payload ) override;
+
+		send_result send_echo_request( ipv4_address                   destination,
+                                       const icmp_echo_fields&        fields,
+                                       size_t                         payload_length ) override;
+
+	private:
+		network_stack&          stack_;
+		control_block_id        owner_;
+		uint64_t                now_ms_;
+	};
+
 	//  Private data members
 
 	minstd::array<binding_record, MAX_BINDINGS>          bindings_;
 	minstd::array<held_datagram, MAX_HELD_FRAMES>        held_;
-	minstd::array<echo_slot, MAX_ECHOES>                 echoes_;
-	minstd::array<lookup_slot, MAX_LOOKUPS>              lookups_;
+
+	control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>            echoes_;
+	control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>        lookups_;
+
 	minstd::array<udp_socket, MAX_UDP_SOCKETS>           sockets_;
 	dns_cache                                            dns_cache_;
 	ipv4_reassembler                                     reassembler_;
@@ -580,9 +559,6 @@ private:
 
 	classify_context           context_for( uint32_t        binding ) const;
 
-	bool                       is_ours( const binding_record&        binding,
-                                        ipv4_address                 destination ) const;
-
 	bool                       is_valid_source( ipv4_address        source ) const;
 
 	bool                       is_sendable_destination( ipv4_address        destination,
@@ -612,68 +588,92 @@ private:
 
 	uint16_t                   ephemeral_port();
 
-	void                       input_arp( uint32_t                     binding,
-                                          const ethernet_frame&        frame,
-                                          uint64_t                     now_ms );
+	//  Counts what the classifier decided, and does it.
 
-	void                       input_ipv4( uint32_t                     binding,
-                                           const ethernet_frame&        frame,
-                                           bool                         link_broadcast,
+	void                       execute( uint32_t                     		binding,
+                                        const classification&        		decided,
+                                        uint64_t                     		now_ms );
+
+	void                       send_reply( uint32_t                     	binding,
+                                           const immediate_reply&       	reply,
+                                           uint64_t                     	now_ms );
+
+	void                       observe_arp( uint32_t                 		binding,
+                                            const arp_packet&        		packet,
+                                            uint64_t                 		now_ms );
+
+	void                       observe_redirect( uint32_t                   binding,
+                                                 const ipv4_header&         packet,
+                                                 const icmp_message&        message,
+                                                 uint64_t                   now_ms );
+
+	void                       reassemble( uint32_t                  		binding,
+                                           const ipv4_header&        		fragment,
+                                           uint64_t                  		now_ms );
+
+	void                       dispatch( uint32_t                    		binding,
+                                         const classification&       		decided,
+                                         uint64_t                    		now_ms );
+
+	//  Gives a control block what 'decided' found for it: an ICMP error, or what 'input_from' makes of the packet.
+
+	template <typename TABLE, typename INPUT_FROM>
+
+	void                       deliver( TABLE&                       table,
+                                        control_block_id             owner,
+                                        INPUT_FROM&&                 input_from,
+                                        uint32_t                     binding,
+                                        const classification&        decided,
+                                        uint64_t                     now_ms );
+
+	//  Counts and completes what a control block did.
+
+	void                       apply_step( control_block_id        owner,
+                                           const step&             taken );
+
+	//  As above, for the packet 'decided' is about: a REFUSED step answers it as unclaimed.
+
+	void                       apply_step( control_block_id             owner,
+                                           const step&                  taken,
+                                           uint32_t                     binding,
+                                           const classification&        decided,
                                            uint64_t                     now_ms );
 
-	void                       input_datagram( uint32_t                  binding,
-                                               const ipv4_header&        packet,
-                                               uint64_t                  now_ms );
+	//  Nobody took it: a datagram is refused, and anything else is dropped.
 
-	void                       input_icmp( uint32_t                  binding,
-                                           const ipv4_header&        packet,
-                                           uint64_t                  now_ms );
+	void                       unclaimed( uint32_t                     binding,
+                                          const classification&        decided,
+                                          uint64_t                     now_ms );
+
+	void                       deliver_udp_legacy( uint32_t                     binding,
+                                                   const classification&        decided,
+                                                   uint64_t                     now_ms );
+
+	void                       deliver_icmp_error_legacy( const classification&        decided );
 
 	void                       input_udp_error( const icmp_quote&          quote,
                                                 const icmp_message&        message,
                                                 ipv4_address               reporter );
 
-	void                       input_redirect( uint32_t                   binding,
-                                               const ipv4_header&         packet,
-                                               const icmp_message&        message,
-                                               uint64_t                   now_ms );
-
-	void                       input_udp( uint32_t                  binding,
-                                          const ipv4_header&        packet,
-                                          uint64_t                  now_ms );
-
 	void                       input_dhcp( uint32_t         binding,
                                            byte_view        data,
                                            uint64_t         now_ms );
-
-	void                       input_dns( uint32_t         lookup,
-                                          byte_view        data,
-                                          uint64_t         now_ms );
 
 	//  The source address of a datagram sent that way.
 
 	ipv4_address               source_for( const route_entry&        way ) const;
 
-	//  Counts a datagram with no route, and settles its echo.
-
-	void                       no_route( echo_handle        echo );
-
 	//  Out of the way's binding to its next hop: at once if its hardware address is known, else held while ARP
-	//      resolves it.
+	//      resolves it.  Only a held datagram's owner is told later that it was dropped: a failure at once is only
+	//      returned, as the owner may be what is sending it.
 
-	void                       send_ipv4( const route_entry&          way,
-                                          const ipv4_datagram&        datagram,
-                                          uint64_t                    now_ms,
-                                          echo_handle                 echo );
-
-	send_udp_result            send_udp_datagram( uint16_t                   source_port,
-                                                  const udp_endpoint&        destination,
-                                                  byte_view                  payload,
-                                                  uint64_t                   now_ms );
+	control_block_sender::send_result        send_ipv4( const route_entry&          way,
+                                                        const ipv4_datagram&        datagram,
+                                                        uint64_t                    now_ms,
+                                                        control_block_id            owner );
 
 	minstd::simple_result      send_frame( uint32_t                     binding,
-                                           const ethernet_frame&        frame,
-                                           echo_handle                  echo );
+                                           const ethernet_frame&        frame );
 
 	void                       send_arp( uint32_t                  binding,
                                          uint16_t                  operation,
@@ -684,10 +684,12 @@ private:
                                                  ipv4_address        sender_address,
                                                  ipv4_address        target );
 
-	void                       hold( const route_entry&          way,
+	//  Fails when there is no room.
+
+	minstd::simple_result      hold( const route_entry&          way,
                                      const ipv4_datagram&        datagram,
                                      uint64_t                    now_ms,
-                                     echo_handle                 echo );
+                                     control_block_id            owner );
 
 	void                       release( uint32_t            binding,
                                         ipv4_address        next_hop,
@@ -695,9 +697,14 @@ private:
 
 	void                       drop_held( uint32_t            binding,
                                           ipv4_address        next_hop,
-                                          echo_state          echo_state );
+                                          send_failure        failure );
 
 	void                       drop_all_held( uint32_t        binding );
+
+	//  Nothing for an owner that is gone, or NO_OWNER.  Never call it from a send: the owner may be what is sending.
+
+	void                       notify_send_failed( control_block_id        owner,
+                                                   send_failure            failure );
 
 	//  What was learned or held under the binding's address, which is changing.
 
@@ -721,13 +728,4 @@ private:
 
 	void                       recheck( uint32_t        binding,
                                         uint64_t        now_ms );
-
-	void                       send_query( uint32_t        lookup,
-                                           uint64_t        now_ms );
-
-	void                       complete_lookup( uint32_t            lookup,
-                                                lookup_state        state );
-
-	void                       complete_echo( echo_handle        echo,
-                                              echo_state         state );
 };

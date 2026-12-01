@@ -2136,6 +2136,36 @@ namespace
         CHECK_EQUAL(1, Count(Counter::ICMP_ERRORS_SUPPRESSED));
     }
 
+    TEST(NetworkStackTests, ADatagramLostBeforeTheWireIsCountedAndNotAFailedSend)
+    {
+        LearnPeer();
+
+        const network_stack::udp_socket_handle socket = Started(stack.open_udp(0));
+        const minstd::array<uint8_t, 1> payload = {1};
+
+        //  The interface refuses it.
+
+        nic.link_is_up = false;
+
+        counter_values before = counter_snapshot(stack);
+
+        CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = PEER, .port_ = 7}, byte_view(payload), now).has_value());
+        check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::TRANSMIT_FAILURES});
+
+        //  No room to hold it for ARP.
+
+        nic.link_is_up = true;
+
+        for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
+        {
+            CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = SILENT, .port_ = 7}, byte_view(payload), now).has_value());
+        }
+
+        before = counter_snapshot(stack);
+        CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = SILENT, .port_ = 7}, byte_view(payload), now).has_value());
+        check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED});
+    }
+
     TEST(NetworkStackTests, ASocketIsToldOfAnErrorAboutWhatItSentOnce)
     {
         const network_stack::udp_socket_handle socket = Started(stack.open_udp(5000));

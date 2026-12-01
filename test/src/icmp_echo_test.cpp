@@ -1,0 +1,178 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#include "cpputest_support.h"
+
+#include "control_block_test_support.h"
+#include "net/icmp_echo.h"
+
+#include <stdint.h>
+
+namespace
+{
+    using Counter = stack_counters;
+    using State = echo_state;
+    using SendCode = control_block_sender::send_result_code;
+
+    const ipv4_address DESTINATION(10, 0, 2, 2);
+    const ipv4_address ROUTER(10, 0, 2, 3);
+    constexpr uint16_t IDENTIFIER = 0x1234;
+    constexpr uint16_t SEQUENCE = 9;
+    constexpr size_t LENGTH = 56;
+    constexpr uint64_t START = 1000;
+    constexpr icmp_echo_fields REQUEST = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = IDENTIFIER, .sequence_ = SEQUENCE};
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(IcmpEchoTests)
+    {
+        recording_sender sender;
+        icmp_echo echo{DESTINATION, REQUEST, LENGTH, START};
+
+        step Reply(ipv4_address source = DESTINATION, uint16_t sequence = SEQUENCE, size_t length = LENGTH)
+        {
+            return echo.on_input({.source_ = source, .sequence_ = sequence, .payload_length_ = length, .now_ms_ = START + 5}, sender);
+        }
+
+        step Error(ipv4_address destination = DESTINATION, uint16_t sequence = SEQUENCE)
+        {
+            return echo.on_icmp_error({.destination_ = {.ip_address_ = destination, .port_ = 0},
+                                       .reporter_ = ROUTER,
+                                       .type_ = icmp_message::DESTINATION_UNREACHABLE,
+                                       .code_ = 1,
+                                       .sequence_ = sequence,
+                                       .now_ms_ = START + 5});
+        }
+
+        void CheckState(State expected)
+        {
+            CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(echo.status().state_));
+        }
+    };
+#pragma GCC diagnostic pop
+
+    TEST(IcmpEchoTests, StartSendsOneRequestAndWaits)
+    {
+        CheckState(State::WAITING);
+        CHECK_EQUAL(0, sender.echoes_sent_);
+        CHECK_EQUAL(IDENTIFIER, echo.identifier());
+
+        check_step(echo.start(sender), delivery::ACCEPTED, minstd::nullopt);
+
+        CheckState(State::WAITING);
+        CHECK_EQUAL(1, sender.echoes_sent_);
+        CHECK_TRUE(sender.echoes_[0].destination_ == DESTINATION);
+        CHECK_EQUAL(icmp_message::ECHO_REQUEST, sender.echoes_[0].fields_.type_);
+        CHECK_EQUAL(IDENTIFIER, sender.echoes_[0].fields_.identifier_);
+        CHECK_EQUAL(SEQUENCE, sender.echoes_[0].fields_.sequence_);
+        CHECK_EQUAL(LENGTH, sender.echoes_[0].payload_length_);
+        CHECK_TRUE(echo.status().destination_ == DESTINATION);
+        CHECK_EQUAL(START, echo.status().sent_ms_);
+    }
+
+    TEST(IcmpEchoTests, EachSendFailureAtOnceSettlesItsState)
+    {
+        const struct
+        {
+            SendCode code_;
+            State state_;
+        } failures[] = {{SendCode::NO_ROUTE, State::NO_ROUTE}, {SendCode::TOO_LONG, State::NOT_SENT}, {SendCode::NOT_SENT, State::NOT_SENT}};
+
+        for (const auto &failure : failures)
+        {
+            icmp_echo failing{DESTINATION, REQUEST, LENGTH, START};
+
+            sender.result_ = failure.code_;
+            check_step(failing.start(sender), delivery::ACCEPTED, completion_event::SETTLED);
+            CHECK_EQUAL(static_cast<int>(failure.state_), static_cast<int>(failing.status().state_));
+        }
+    }
+
+    TEST(IcmpEchoTests, EachLaterSendFailureSettlesItsState)
+    {
+        const struct
+        {
+            send_failure failure_;
+            State state_;
+        } failures[] = {{send_failure::NO_ROUTE, State::NO_ROUTE}, {send_failure::UNRESOLVED, State::UNRESOLVED}, {send_failure::NOT_SENT, State::NOT_SENT}};
+
+        for (const auto &failure : failures)
+        {
+            icmp_echo failing{DESTINATION, REQUEST, LENGTH, START};
+
+            failing.start(sender);
+            check_step(failing.on_send_failed(failure.failure_), delivery::ACCEPTED, completion_event::SETTLED);
+            CHECK_EQUAL(static_cast<int>(failure.state_), static_cast<int>(failing.status().state_));
+        }
+    }
+
+    TEST(IcmpEchoTests, ARejectedDestinationSendsNothing)
+    {
+        check_step(echo.reject_destination(), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(State::BAD_DESTINATION);
+        CHECK_EQUAL(0, sender.echoes_sent_);
+    }
+
+    TEST(IcmpEchoTests, AMatchingReplySettlesIt)
+    {
+        echo.start(sender);
+
+        check_step(Reply(), delivery::ACCEPTED, completion_event::SETTLED, Counter::ICMP_ECHO_REPLIES);
+        CheckState(State::REPLIED);
+        CHECK_TRUE(echo.status().responder_ == DESTINATION);
+        CHECK_EQUAL(START + 5, echo.status().answered_ms_);
+    }
+
+    TEST(IcmpEchoTests, AMismatchedReplyChangesNothing)
+    {
+        echo.start(sender);
+
+        check_step(Reply(ROUTER), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Reply(DESTINATION, SEQUENCE + 1), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Reply(DESTINATION, SEQUENCE, LENGTH + 1), delivery::ACCEPTED, minstd::nullopt);
+
+        CheckState(State::WAITING);
+        CHECK_EQUAL(0, echo.status().answered_ms_);
+    }
+
+    TEST(IcmpEchoTests, AnErrorAboutItSettlesIt)
+    {
+        echo.start(sender);
+
+        check_step(Error(ROUTER), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Error(DESTINATION, SEQUENCE + 1), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(State::WAITING);
+
+        check_step(Error(), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(State::UNREACHABLE);
+        CHECK_TRUE(echo.status().responder_ == ROUTER);
+        CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, echo.status().error_type_);
+        CHECK_EQUAL(1, echo.status().error_code_);
+        CHECK_EQUAL(START + 5, echo.status().answered_ms_);
+    }
+
+    TEST(IcmpEchoTests, OnceSettledNothingChangesIt)
+    {
+        echo.start(sender);
+        Reply();
+
+        check_step(Reply(), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Error(), delivery::ACCEPTED, minstd::nullopt);
+        check_step(echo.on_send_failed(send_failure::NOT_SENT), delivery::ACCEPTED, minstd::nullopt);
+        check_step(echo.reject_destination(), delivery::ACCEPTED, minstd::nullopt);
+
+        CheckState(State::REPLIED);
+        CHECK_TRUE(echo.status().responder_ == DESTINATION);
+    }
+
+    TEST(IcmpEchoTests, ItNeverTimesOut)
+    {
+        echo.start(sender);
+
+        CHECK_EQUAL(icmp_echo::NO_DEADLINE, echo.next_deadline());
+        check_step(echo.on_deadline(START + 1000000, sender), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(State::WAITING);
+        CHECK_EQUAL(1, sender.echoes_sent_);
+    }
+} // namespace

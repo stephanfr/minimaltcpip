@@ -165,12 +165,6 @@ private:
 
     minstd::array<slot, COUNT>        slots_;
 
-    //  Never 0, which no id is issued with.
-    static uint32_t next_generation( uint32_t generation ) noexcept
-    {
-        return (generation == UINT32_MAX) ? 1 : generation + 1;
-    }
-
     bool names( control_block_id which ) const noexcept
     {
         return (which.kind_ == KIND) && (which.slot_ < COUNT) && slots_[which.slot_].control_block_ &&

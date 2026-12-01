@@ -1412,11 +1412,6 @@ void network_stack::finish_lookup(lookup_handle which)
     lookups_.release(which.id());
 }
 
-bool network_stack::port_in_use(uint16_t port) const
-{
-    return dispatcher_.in_use(dispatch_key::for_udp(port));
-}
-
 //  At most MAX_UDP_SOCKETS + MAX_LOOKUPS of the 16,384 are taken, so a free one turns up at once.
 
 uint16_t network_stack::ephemeral_port()
@@ -1426,14 +1421,14 @@ uint16_t network_stack::ephemeral_port()
     do
     {
         port = static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + (random() >> 48) % EPHEMERAL_PORTS);
-    } while (port_in_use(port));
+    } while (dispatcher_.in_use(dispatch_key::for_udp(port)));
 
     return port;
 }
 
 network_stack::open_udp_result network_stack::open_udp(uint16_t port)
 {
-    if ((port != 0) && port_in_use(port))
+    if ((port != 0) && dispatcher_.in_use(dispatch_key::for_udp(port)))
     {
         return minstd::unexpected(open_udp_result_code::PORT_IN_USE);
     }

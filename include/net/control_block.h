@@ -33,6 +33,13 @@ struct control_block_id
     bool operator==( const control_block_id & ) const noexcept = default;
 };
 
+//  Never 0, which no id is issued with.
+
+constexpr uint32_t next_generation( uint32_t generation ) noexcept
+{
+    return (generation == UINT32_MAX) ? 1 : generation + 1;
+}
+
 enum class completion_event : uint32_t
 {
     SETTLED = 0,                //  an echo or lookup reached a final state

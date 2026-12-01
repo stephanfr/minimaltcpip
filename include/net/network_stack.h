@@ -40,7 +40,12 @@
 
 //  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, a DHCP client per interface
 //      and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time in milliseconds on
-//      a monotonic clock.  The kernel's network task drives it (net/network.h); host tests drive it directly.
+//      a monotonic clock.
+//
+//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
+//      echo, a lookup, a socket or an interface's DHCP client) reaches it through frame_dispatcher.  The control block
+//      returns what it did as a step, which the stack counts and, if something completed, queues for
+//      take_completion().
 //
 //      It holds its tables and queues inline, some 50 KB: give it static storage, never a task stack.
 
@@ -50,6 +55,121 @@ class network_stack_test_access;
 
 class network_stack
 {
+private:
+	//  Constants
+
+	static constexpr uint32_t        MAX_ECHOES = network_stack_limits::MAX_ECHOES;
+	static constexpr uint32_t        MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
+	static constexpr uint32_t        MAX_UDP_SOCKETS = network_stack_limits::MAX_UDP_SOCKETS;
+	static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
+	static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
+	static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
+
+	static constexpr control_block_id        NO_OWNER{};		//  of a datagram nobody waits on
+
+	static_assert((65536 % MAX_ECHOES) == 0, "an echo's slot must survive its identifier wrapping");
+
+	//  Private classes and structs
+
+	struct binding_record
+	{
+		minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
+
+		interface_configuration        config_;			   //  in use
+		interface_configuration        requested_;		   //  static, in use once claim_ has checked it
+		address_claim        claim_;
+		arp_cache            neighbours_;
+		dhcp_client          dhcp_;
+		uint32_t             link_ups_ = 0;		   //  the interface's count when last seen
+		uint32_t             generation_ = 0;		   //  advances each time an interface is bound or unbound
+
+		bool               bound() const noexcept
+		{
+			return interface_.has_value();
+		}
+
+		network_interface& nic() const noexcept
+		{
+			return interface_->get();
+		}
+	};
+
+	//  Waiting for ARP to resolve its next hop.
+
+	struct held_datagram
+	{
+		bool                 used_ = false;
+		uint32_t             binding_ = 0;
+		ipv4_address         next_hop_;
+		uint64_t             expires_ms_ = 0;
+		control_block_id     owner_;
+		ipv4_datagram        datagram_;
+	};
+
+	struct route_entry
+	{
+		uint32_t            binding_;
+		ipv4_address        next_hop_;
+	};
+
+	using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
+	using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
+
+	//  What a binding's DHCP client or address claim sends goes out on that binding.
+
+	class binding_sender : public dhcp_sender
+	{
+	public:
+		binding_sender( network_stack&        stack,
+                        uint32_t              binding,
+                        uint64_t              now_ms )
+			: stack_(stack),
+			  binding_(binding),
+			  now_ms_(now_ms)
+		{
+		}
+
+		void                  send_dhcp( byte_view                    message,
+                                         const ipv4_endpoints&        endpoints ) override;
+
+		minstd::simple_result send_arp_probe( ipv4_address        address ) override;
+
+		void                  send_arp_announcement( ipv4_address        address ) override;
+
+	private:
+		network_stack&        stack_;
+		uint32_t              binding_;
+		uint64_t              now_ms_;
+	};
+
+	//  What a control block sends with.  It hears of a datagram that is held for ARP and then dropped.
+
+	class owner_sender : public control_block_sender
+	{
+	public:
+		owner_sender( network_stack&          stack,
+                      control_block_id        owner,
+                      uint64_t                now_ms )
+			: stack_(stack),
+			  owner_(owner),
+			  now_ms_(now_ms)
+		{
+		}
+
+		send_result send_udp( uint16_t                   source_port,
+                              const udp_endpoint&        destination,
+                              byte_view                  payload ) override;
+
+		send_result send_echo_request( ipv4_address                   destination,
+                                       const icmp_echo_fields&        fields,
+                                       size_t                         payload_length ) override;
+
+	private:
+		network_stack&          stack_;
+		control_block_id        owner_;
+		uint64_t                now_ms_;
+	};
+
 public:
 	//	Public static constants
 
@@ -85,13 +205,6 @@ public:
 	private:
 	
 		friend class network_stack;
-
-		constexpr handle( uint32_t        slot,
-                          uint32_t        generation ) noexcept
-
-			: slot_(slot), generation_(generation)
-		{
-		}
 
 		constexpr explicit handle( control_block_id        which ) noexcept
 			: slot_(which.slot_), generation_(which.generation_)
@@ -282,7 +395,7 @@ public:
 
 	void                       finish_lookup( lookup_handle        which );
 
-	//  Kernel UDP endpoints.  open_udp(0) takes an ephemeral port.  A socket queues up to udp_socket::QUEUE_DEPTH
+	//  UDP endpoints.  open_udp(0) takes an ephemeral port.  A socket queues up to udp_socket::QUEUE_DEPTH
 	//      datagrams and drops the rest.  A closed socket's handle sends and receives nothing, and its port is 0.
 
 	open_udp_result            open_udp( uint16_t        port );
@@ -346,120 +459,6 @@ private:
 	friend class network_stack_test_access;
 #endif
 
-	//  Constants
-
-	static constexpr uint32_t        MAX_ECHOES = network_stack_limits::MAX_ECHOES;
-	static constexpr uint32_t        MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
-	static constexpr uint32_t        MAX_UDP_SOCKETS = network_stack_limits::MAX_UDP_SOCKETS;
-	static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
-	static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
-	static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
-
-	static constexpr control_block_id        NO_OWNER{};		//  of a datagram nobody waits on
-
-	static_assert((65536 % MAX_ECHOES) == 0, "an echo's slot must survive its identifier wrapping");
-
-	//  Private classes and structs
-
-	struct binding_record
-	{
-		minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
-
-		configuration        config_;			   //  in use
-		configuration        requested_;		   //  static, in use once claim_ has checked it
-		address_claim        claim_;
-		arp_cache            neighbours_;
-		dhcp_client          dhcp_;
-		uint32_t             link_ups_ = 0;		   //  the interface's count when last seen
-		uint32_t             generation_ = 0;		   //  advances each time an interface is bound or unbound
-
-		bool               bound() const noexcept
-		{
-			return interface_.has_value();
-		}
-
-		network_interface& nic() const noexcept
-		{
-			return interface_->get();
-		}
-	};
-
-	//  Waiting for ARP to resolve its next hop.
-
-	struct held_datagram
-	{
-		bool                 used_ = false;
-		uint32_t             binding_ = 0;
-		ipv4_address         next_hop_;
-		uint64_t             expires_ms_ = 0;
-		control_block_id     owner_;
-		ipv4_datagram        datagram_;
-	};
-
-	struct route_entry
-	{
-		uint32_t            binding_;
-		ipv4_address        next_hop_;
-	};
-
-	using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
-	using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
-
-	//  What a binding's DHCP client or address claim sends goes out on that binding.
-
-	class binding_sender : public dhcp_sender
-	{
-	public:
-		binding_sender( network_stack&        stack,
-                        uint32_t              binding,
-                        uint64_t              now_ms )
-			: stack_(stack),
-			  binding_(binding),
-			  now_ms_(now_ms)
-		{
-		}
-
-		void                  send_dhcp( byte_view                    message,
-                                         const ipv4_endpoints&        endpoints ) override;
-
-		minstd::simple_result send_arp_probe( ipv4_address        address ) override;
-
-		void                  send_arp_announcement( ipv4_address        address ) override;
-
-	private:
-		network_stack&        stack_;
-		uint32_t              binding_;
-		uint64_t              now_ms_;
-	};
-
-	//  What a control block sends with.  It hears of a datagram that is held for ARP and then dropped.
-
-	class owner_sender : public control_block_sender
-	{
-	public:
-		owner_sender( network_stack&          stack,
-                      control_block_id        owner,
-                      uint64_t                now_ms )
-			: stack_(stack),
-			  owner_(owner),
-			  now_ms_(now_ms)
-		{
-		}
-
-		send_result send_udp( uint16_t                   source_port,
-                              const udp_endpoint&        destination,
-                              byte_view                  payload ) override;
-
-		send_result send_echo_request( ipv4_address                   destination,
-                                       const icmp_echo_fields&        fields,
-                                       size_t                         payload_length ) override;
-
-	private:
-		network_stack&          stack_;
-		control_block_id        owner_;
-		uint64_t                now_ms_;
-	};
-
 	//  Private data members
 
 	minstd::array<binding_record, MAX_BINDINGS>          bindings_;
@@ -497,19 +496,6 @@ private:
 	}
 
 	uint64_t                   random();
-
-	static uint32_t            next_generation( uint32_t        generation ) noexcept
-	{
-		return (generation == UINT32_MAX) ? 1 : generation + 1;
-	}
-
-	template <typename KIND, typename SLOT, size_t COUNT>
-
-	static bool                names( handle<KIND>                             issued,
-                                      const minstd::array<SLOT, COUNT>&        slots ) noexcept
-	{
-		return (issued.generation_ != 0) && (issued.slot_ < COUNT) && (slots[issued.slot_].generation_ == issued.generation_);
-	}
 
 	control_block_id           binding_id( uint32_t        binding ) const noexcept
 	{
@@ -550,8 +536,6 @@ private:
 
 	bool                       hop_is_known( const route_entry&        way,
                                              uint64_t                  now_ms );
-
-	bool                       port_in_use( uint16_t        port ) const;
 
 	uint16_t                   ephemeral_port();
 

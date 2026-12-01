@@ -326,9 +326,12 @@ namespace minimaltcpip
         const bool from_one_host = !is_group_address(packet.sender_hardware());
         const bool for_us = (packet.target_address() == ours.ip_address_);
 
-        //  A probe (sender 0.0.0.0) and a claim on our own address teach nothing.
+        //  Only a host we could send to directly: on the subnet, or the gateway, which a /32 has off it.  A probe (sender
+        //      0.0.0.0) and a claim on our own address teach nothing.
 
-        const bool learn = packet.sender_address().is_assignable_host() && (packet.sender_address() != ours.ip_address_) && from_one_host;
+        const bool is_next_hop = packet.sender_address().is_another_host_from(ours.ip_address_, ours.prefix_length_) &&
+                                 (packet.sender_address().in_subnet(ours.ip_address_, ours.prefix_length_) || (packet.sender_address() == ours.gateway_ip_address_));
+        const bool learn = is_next_hop && from_one_host;
 
         if (for_us && (packet.operation() == arp_packet::REQUEST) && from_one_host)
         {

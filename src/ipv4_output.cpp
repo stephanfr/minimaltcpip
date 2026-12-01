@@ -13,13 +13,24 @@ namespace minimaltcpip
     {
     }
 
+    bool ipv4_output::is_broadcast_address(ipv4_address destination) const noexcept
+    {
+        for (const ipv4_link &link : links_)
+        {
+            if (link.has_address() && destination.is_subnet_broadcast_of(link.config_.ip_address_, link.config_.prefix_length_))
+            {
+                return true;
+            }
+        }
+
+        return destination.is_broadcast();
+    }
+
     bool ipv4_output::is_sendable(ipv4_address destination, destinations allowed) const noexcept
     {
-        const bool broadcasts = (allowed == destinations::HOSTS_AND_BROADCASTS);
-
-        if (destination.is_broadcast())
+        if (is_broadcast_address(destination))
         {
-            return broadcasts;
+            return allowed == destinations::HOSTS_AND_BROADCASTS;
         }
 
         if (!destination.is_assignable_host())
@@ -29,19 +40,7 @@ namespace minimaltcpip
 
         for (const ipv4_link &link : links_)
         {
-            const interface_configuration &configuration = link.config_;
-
-            if (!link.has_address())
-            {
-                continue;
-            }
-
-            if (destination.is_subnet_broadcast_of(configuration.ip_address_, configuration.prefix_length_))
-            {
-                return broadcasts;
-            }
-
-            if (!destination.is_another_host_from(configuration.ip_address_, configuration.prefix_length_))
+            if (link.has_address() && !destination.is_another_host_from(link.config_.ip_address_, link.config_.prefix_length_))
             {
                 return false;
             }
@@ -57,22 +56,44 @@ namespace minimaltcpip
             return minstd::unexpected(send_result_code::BAD_DESTINATION);
         }
 
+        minstd::optional<uint32_t> on_link;
+
         for (uint32_t i = 0; i < MAX_LINKS; i++)
         {
-            const ipv4_link &candidate = links_[i];
+            const interface_configuration &candidate = links_[i].config_;
 
-            if (candidate.has_address() &&
-                (destination.is_broadcast() || destination.in_subnet(candidate.config_.ip_address_, candidate.config_.prefix_length_)))
+            if (!links_[i].can_send())
+            {
+                continue;
+            }
+
+            if (destination.is_broadcast())
             {
                 return route_entry(i, destination);
             }
+
+            if (destination.in_subnet(candidate.ip_address_, candidate.prefix_length_) &&
+                (!on_link || (candidate.prefix_length_ > links_[*on_link].config_.prefix_length_)))
+            {
+                on_link = i;
+            }
+        }
+
+        if (on_link)
+        {
+            return route_entry(*on_link, destination);
+        }
+
+        //  The broadcast of a subnet whose link is down isn't for a gateway to pass on.
+
+        if (is_broadcast_address(destination))
+        {
+            return minstd::unexpected(send_result_code::NO_ROUTE);
         }
 
         for (uint32_t i = 0; i < MAX_LINKS; i++)
         {
-            const ipv4_link &candidate = links_[i];
-
-            if (candidate.has_address() && !candidate.config_.gateway_ip_address_.is_unspecified())
+            if (links_[i].can_send() && !links_[i].config_.gateway_ip_address_.is_unspecified())
             {
                 return route_entry(i, gateway_for(i, destination));
             }
@@ -127,20 +148,18 @@ namespace minimaltcpip
 
     bool ipv4_output::hop_is_known(const route_entry &way, uint64_t now_ms) noexcept
     {
-        return is_broadcast_hop(way) || neighbours_[way.link()].lookup(way.next_hop(), now_ms).has_value();
+        return is_broadcast_hop(way) || neighbours_[way.link()].lookup(way.next_hop(), now_ms, arp_cache::entry_use::OTHERS).has_value();
     }
 
     void ipv4_output::resolve_hop(const route_entry &way, uint64_t now_ms)
     {
-        if (neighbours_[way.link()].resolve(way.next_hop(), now_ms))
-        {
-            send_arp_request(way.link(), way.next_hop());
-        }
+        start_arp(way, now_ms, arp_cache::entry_use::OURS);
     }
 
     ipv4_output::send_result ipv4_output::send(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
     {
         const mac_address our_mac = links_[way.link()].nic().address();
+        const arp_cache::entry_use use = (owner == NO_OWNER) ? arp_cache::entry_use::OTHERS : arp_cache::entry_use::OURS;
         minstd::simple_result sent;
 
         if (over_mtu(way, datagram.length()))
@@ -153,14 +172,14 @@ namespace minimaltcpip
         {
             sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}));
         }
-        else if (const arp_cache::lookup_result hardware = neighbours_[way.link()].lookup(way.next_hop(), now_ms))
+        else if (const arp_cache::lookup_result hardware = neighbours_[way.link()].lookup(way.next_hop(), now_ms, use))
         {
             sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = *hardware}));
         }
         else
         {
             hold(way, datagram, now_ms, owner);
-            resolve_hop(way, now_ms);
+            start_arp(way, now_ms, use);
         }
 
         if (!sent)
@@ -340,6 +359,14 @@ namespace minimaltcpip
 
         statistics_.increment(stack_counters::ARP_REQUESTS_SENT);
         send_frame(link, packet.to_frame());
+    }
+
+    void ipv4_output::start_arp(const route_entry &way, uint64_t now_ms, arp_cache::entry_use use)
+    {
+        if (neighbours_[way.link()].resolve(way.next_hop(), now_ms, use))
+        {
+            send_arp_request(way.link(), way.next_hop());
+        }
     }
 
     bool ipv4_output::waits_for(const held_datagram &held, const route_entry &way) noexcept

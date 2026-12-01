@@ -259,6 +259,25 @@ namespace
         }
     }
 
+    TEST(FrameClassifierArpTests, OnlyAHostWeCouldSendToDirectlyIsLearned)
+    {
+        const auto decide = [this](const interface_configuration &ours, ipv4_address sender)
+        { return frame_classifier::decide_arp(ours, Packet(arp_packet_test_access::REQUEST, sender, HOST)); };
+
+        //  Others are still answered: that needs only the request.
+
+        CheckDecision(false, true, true, decide(context.ours(), ipv4_address(203, 0, 113, 1)));
+        CheckDecision(false, true, true, decide(context.ours(), HOST_SUBNET_BROADCAST));
+
+        //  A /32's gateway is off its subnet.
+
+        const interface_configuration alone = {
+            .ip_address_ = HOST, .prefix_length_ = 32, .gateway_ip_address_ = PEER, .dns_server_ip_address_ = ipv4_address()};
+
+        CheckDecision(true, true, true, decide(alone, PEER));
+        CheckDecision(false, true, true, decide(alone, STRANGER));
+    }
+
     TEST(FrameClassifierArpTests, WithoutAnAddressNothingIsLearnedOrAnswered)
     {
         const interface_configuration none;

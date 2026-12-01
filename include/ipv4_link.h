@@ -31,6 +31,11 @@ namespace minimaltcpip
             return bound() && !config_.ip_address_.is_unspecified();
         }
 
+        bool can_send() const noexcept
+        {
+            return has_address() && nic().link_up();
+        }
+
         //  Only for a bound link.
 
         network_interface &nic() const noexcept

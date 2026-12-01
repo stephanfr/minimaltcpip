@@ -30,6 +30,7 @@ namespace minimaltcpip::network_stack_limits
     //  ARP, per interface
 
     inline constexpr uint32_t ARP_CACHE_ENTRIES = 16;
+    inline constexpr uint32_t ARP_OTHERS_ENTRIES = 4;            //  of those, the most other hosts can take from ours
     inline constexpr uint64_t ARP_RETRY_MS = 1000;
     inline constexpr uint32_t ARP_MAX_REQUESTS = 3;
     inline constexpr uint64_t ARP_LIFETIME_MS = 300000;
@@ -68,5 +69,6 @@ namespace minimaltcpip::network_stack_limits
     static_assert(MAX_NETWORK_INTERFACE_BINDINGS >= 1);
     static_assert(FIRST_EPHEMERAL_PORT >= 1024, "below 1024 are the well-known ports");
     static_assert((IPV4_REASSEMBLY_TIMEOUT_MS >= 60000) && (IPV4_REASSEMBLY_TIMEOUT_MS <= 120000), "RFC 1122 3.3.2: 60 to 120 s");
+    static_assert((ARP_OTHERS_ENTRIES >= 1) && (ARP_OTHERS_ENTRIES < ARP_CACHE_ENTRIES));
     static_assert((ARP_MAX_REQUESTS >= 1) && (DNS_ATTEMPTS >= 1) && (DHCP_MAX_REQUESTS >= 1));
 } // namespace minimaltcpip::network_stack_limits

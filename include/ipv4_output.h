@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <optional>
 #include <result>
 
 #include "arp.h"
@@ -72,7 +73,7 @@ namespace minimaltcpip
         static constexpr uint64_t            NO_DEADLINE = arp_cache::NO_DEADLINE;
 
         //  Of a reply, which nobody here waits on.  Other hosts decide how many we send, so only the latest is held, in a
-        //      place of its own.
+        //      place of its own, and its next hop's ARP entry counts as theirs.
 
         static constexpr control_block_id    NO_OWNER{};
 
@@ -134,8 +135,9 @@ namespace minimaltcpip
 
         ipv4_output &operator=( const ipv4_output & ) = delete;
 
-        //  On-link first, then the first gateway.  The limited broadcast leaves by the first link with an address.  Fails
-        //      with BAD_DESTINATION or NO_ROUTE.
+        //  Only by a link that is up now: the one on the most specific subnet the destination is on, else the first with a
+        //      gateway.  The limited broadcast leaves by the first link with an address.  Fails with BAD_DESTINATION or
+        //      NO_ROUTE.
 
         route_result             route( ipv4_address destination, destinations allowed ) const noexcept;
 
@@ -153,7 +155,7 @@ namespace minimaltcpip
 
         bool                     hop_is_known( const route_entry &way, uint64_t now_ms ) noexcept;
 
-        //  Starts ARP for the next hop, unless it has already started.
+        //  Starts ARP for the next hop of something of our own, unless it has already started.
 
         void                     resolve_hop( const route_entry &way, uint64_t now_ms );
 
@@ -223,6 +225,10 @@ namespace minimaltcpip
 
         //  Methods
 
+        //  The limited broadcast, or the broadcast of any link's subnet.
+
+        bool                     is_broadcast_address( ipv4_address destination ) const noexcept;
+
         bool                     is_sendable( ipv4_address destination, destinations allowed ) const noexcept;
 
         //  The gateway for an off-link destination: the one a redirect named, else the configured one.
@@ -234,6 +240,8 @@ namespace minimaltcpip
         minstd::simple_result    send_frame( uint32_t link, const ethernet_frame &frame );
 
         void                     send_arp_request( uint32_t link, ipv4_address target );
+
+        void                     start_arp( const route_entry &way, uint64_t now_ms, arp_cache::entry_use use );
 
         using held_result = minstd::reference_result<minstd::simple_success_or_failure, held_datagram>;
 

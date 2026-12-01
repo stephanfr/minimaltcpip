@@ -442,17 +442,19 @@ namespace
         }
     }
 
+    using Use = arp_cache::entry_use;
+
     TEST(ArpCacheTests, ResolvesAndLooksUp)
     {
         arp_cache cache;
 
-        CHECK_FALSE(cache.lookup(PEER, 0).has_value());
-        CHECK_TRUE(cache.resolve(PEER, 0));
-        CHECK_FALSE(cache.resolve(PEER, 10));
-        CHECK_FALSE(cache.lookup(PEER, 10).has_value());
+        CHECK_FALSE(cache.lookup(PEER, 0, Use::OURS).has_value());
+        CHECK_TRUE(cache.resolve(PEER, 0, Use::OURS));
+        CHECK_FALSE(cache.resolve(PEER, 10, Use::OURS));
+        CHECK_FALSE(cache.lookup(PEER, 10, Use::OURS).has_value());
         CHECK_TRUE(cache.update(PEER, PEER_MAC, 20, false));
-        CHECK_TRUE(cache.lookup(PEER, 30).has_value());
-        CHECK_TRUE(cache.lookup(PEER, 30).value() == PEER_MAC);
+        CHECK_TRUE(cache.lookup(PEER, 30, Use::OURS).has_value());
+        CHECK_TRUE(cache.lookup(PEER, 30, Use::OURS).value() == PEER_MAC);
         CHECK_TRUE(cache.update(PEER, PEER_MAC, 40, false));
     }
 
@@ -461,9 +463,9 @@ namespace
         arp_cache cache;
 
         CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, false));
-        CHECK_FALSE(cache.lookup(PEER, 0).has_value());
+        CHECK_FALSE(cache.lookup(PEER, 0, Use::OURS).has_value());
         CHECK_TRUE(cache.update(PEER, PEER_MAC, 0, true));
-        CHECK_TRUE(cache.lookup(PEER, 0).has_value());
+        CHECK_TRUE(cache.lookup(PEER, 0, Use::OURS).has_value());
     }
 
     TEST(ArpCacheTests, EntriesExpire)
@@ -473,9 +475,14 @@ namespace
         cache.update(PEER, PEER_MAC, 1000, true);
 
         CHECK_EQUAL(1000 + arp_cache_test_access::LIFETIME_MS, cache.next_deadline());
-        CHECK_TRUE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS - 1).has_value());
-        CHECK_FALSE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS).has_value());
-        CHECK_TRUE(cache.resolve(PEER, 1000 + arp_cache_test_access::LIFETIME_MS));
+        CHECK_TRUE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS - 1, Use::OURS).has_value());
+        CHECK_FALSE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS, Use::OURS).has_value());
+
+        //  Being ours ends with it.
+
+        CHECK_EQUAL(static_cast<int>(Use::OURS), static_cast<int>(cache.at(0).use_));
+        CHECK_TRUE(cache.resolve(PEER, 1000 + arp_cache_test_access::LIFETIME_MS, Use::OTHERS));
+        CHECK_EQUAL(static_cast<int>(Use::OTHERS), static_cast<int>(cache.at(0).use_));
     }
 
     TEST(ArpCacheTests, RetriesThenFails)
@@ -485,7 +492,7 @@ namespace
         uint32_t failures = 0;
         uint64_t now = 0;
 
-        cache.resolve(PEER, now);
+        cache.resolve(PEER, now, Use::OURS);
 
         for (; now <= 10 * arp_cache_test_access::RETRY_MS; now += arp_cache_test_access::RETRY_MS / 4)
         {
@@ -509,13 +516,83 @@ namespace
             cache.update(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), PEER_MAC, i, true);
         }
 
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 50).has_value()); //  now the most recently used
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 50, Use::OURS).has_value()); //  now the most recently used
 
         cache.update(ipv4_address(10, 0, 2, 200), PEER_MAC, 60, true);
 
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 70).has_value());
-        CHECK_FALSE(cache.lookup(ipv4_address(10, 0, 2, 101), 70).has_value());
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 200), 70).has_value());
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 70, Use::OURS).has_value());
+        CHECK_FALSE(cache.lookup(ipv4_address(10, 0, 2, 101), 70, Use::OURS).has_value());
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 200), 70, Use::OURS).has_value());
+
+        //  Needing one that is still being resolved is a use too.
+
+        arp_cache resolving;
+
+        for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
+        {
+            CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), i, Use::OURS));
+        }
+
+        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), 50, Use::OURS));
+        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 200), 60, Use::OURS));
+        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), 70, Use::OURS));
+        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 101), 80, Use::OURS));
+    }
+
+    TEST(ArpCacheTests, OthersTakeOnlyTheirShareOfTheEntriesWeUse)
+    {
+        arp_cache cache;
+        uint64_t now = 0;
+
+        const auto host = [](uint32_t index)
+        { return ipv4_address(ipv4_address(10, 0, 2, 100).value() + index); };
+
+        const auto kept = [&](Use use)
+        {
+            uint32_t count = 0;
+
+            for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
+            {
+                count += ((cache.at(i).state_ != arp_cache::entry_state::FREE) && (cache.at(i).use_ == use)) ? 1 : 0;
+            }
+
+            return count;
+        };
+
+        //  Others can fill free places, and give them up to ours above their share.
+
+        for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
+        {
+            cache.update(host(i), PEER_MAC, now++, true);
+        }
+
+        CHECK_EQUAL(arp_cache::ENTRIES, kept(Use::OTHERS));
+
+        for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
+        {
+            cache.resolve(host(50 + i), now++, Use::OURS);
+        }
+
+        CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
+
+        //  However many come, whichever way, they only take each other's.  The ones used longest ago go first.
+
+        for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
+        {
+            cache.update(host(100 + i), PEER_MAC, now++, true);
+            cache.resolve(host(130 + i), now++, Use::OTHERS);
+        }
+
+        CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
+        CHECK_TRUE(cache.lookup(host(100 + arp_cache::ENTRIES - 1), now, Use::OTHERS).has_value());
+
+        //  One we send to becomes ours, and gives its place among theirs to another.
+
+        CHECK_TRUE(cache.lookup(host(100 + arp_cache::ENTRIES - 1), now, Use::OURS).has_value());
+        CHECK_EQUAL(arp_cache::OTHERS_ENTRIES - 1, kept(Use::OTHERS));
+        cache.update(PEER, PEER_MAC, now++, true);
+        CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
+        CHECK_TRUE(cache.lookup(host(100 + arp_cache::ENTRIES - 1), now, Use::OURS).has_value());
     }
 
     const link_addresses HOST_TO_PEER = {.source_ = HOST_MAC, .destination_ = PEER_MAC};

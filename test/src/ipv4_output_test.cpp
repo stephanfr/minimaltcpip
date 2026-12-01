@@ -224,13 +224,13 @@ namespace
             output.learn_neighbour(NEAR, address, PEER_MAC, now, true);
         }
 
-        //  Enough new resolutions, a little later, to push out every older one.
+        //  Enough new resolutions, a little later, to push out every older one.  FIRST_NEWER's is the oldest of them.
 
         void EvictOlderResolutions()
         {
             for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
             {
-                output.resolve_hop(Route(ipv4_address(FIRST_NEWER.value() + i)), NOW + 1);
+                output.resolve_hop(Route(ipv4_address(FIRST_NEWER.value() + i)), (i == 0) ? NOW + 1 : NOW + 2);
             }
         }
 
@@ -328,6 +328,38 @@ namespace
 
         links[FAR].config_.gateway_ip_address_ = ipv4_address();
         CHECK_FALSE(FindRoute(REMOTE).has_value());
+    }
+
+    TEST(Ipv4OutputRouteTests, TheMostSpecificSubnetWinsThenTheFirst)
+    {
+        const ipv4_address inner_peer(10, 0, 3, 20);
+
+        links[NEAR].config_.prefix_length_ = 8;
+        links[FAR].config_.ip_address_ = ipv4_address(10, 0, 3, 1);
+
+        CheckRoute(FindRoute(inner_peer), FAR, inner_peer);
+        CheckRoute(FindRoute(NEAR_PEER), NEAR, NEAR_PEER);
+
+        links[NEAR].config_.ip_address_ = ipv4_address(10, 0, 3, 2);
+        links[NEAR].config_.prefix_length_ = 24;
+        CheckRoute(FindRoute(inner_peer), NEAR, inner_peer);
+    }
+
+    TEST(Ipv4OutputRouteTests, ALinkThatIsDownIsNeverChosen)
+    {
+        near_nic.link_up_ = false;
+
+        CheckRoute(FindRoute(REMOTE), FAR, FAR_GATEWAY);
+        CheckRoute(FindRoute(NEAR_PEER), FAR, FAR_GATEWAY);
+        CheckRoute(FindRoute(ipv4_address::broadcast()), FAR, ipv4_address::broadcast());
+
+        //  No gateway passes on its subnet's broadcast.
+
+        CheckSent(SendCode::NO_ROUTE, FindRoute(NEAR_BROADCAST).result_code());
+
+        far_nic.link_up_ = false;
+        CheckSent(SendCode::NO_ROUTE, FindRoute(REMOTE).result_code());
+        CheckSent(SendCode::NO_ROUTE, FindRoute(ipv4_address::broadcast()).result_code());
     }
 
     TEST(Ipv4OutputRouteTests, ARouteFromALinkNeverLeavesByAnother)
@@ -480,7 +512,7 @@ namespace
     TEST(Ipv4OutputSendTests, AFailureAtOnceIsOnlyReturned)
     {
         Learn(NEAR_PEER);
-        near_nic.link_up_ = false;
+        near_nic.count_ = RecordingInterface::CAPACITY;
 
         CheckSent(SendCode::NOT_SENT, Send(NEAR_PEER));
         CHECK_EQUAL(1, Count(Counter::TRANSMIT_FAILURES));
@@ -724,7 +756,7 @@ namespace
         for (uint32_t i = 1; i <= arp_cache::MAX_REQUESTS; i++)
         {
             near_nic.count_ = 0;
-            output.poll_neighbours(NEAR, NOW + 1 + i * arp_cache::RETRY_MS);
+            output.poll_neighbours(NEAR, NOW + 2 + i * arp_cache::RETRY_MS);
         }
 
         CHECK_EQUAL(arp_cache_test_access::ENTRIES, Count(Counter::ARP_FAILURES));

@@ -118,12 +118,16 @@ namespace minimaltcpip
     };
 
     //  One interface's neighbours.  Times are milliseconds on any monotonic clock.
+    //
+    //      Other hosts can make us keep entries, by asking for our address or by needing replies.  Those can fill free
+    //      places, but take at most OTHERS_ENTRIES of the places that the hosts we send to need.
 
     class arp_cache
     {
     public:
 
         static constexpr uint32_t ENTRIES = network_stack_limits::ARP_CACHE_ENTRIES;
+        static constexpr uint32_t OTHERS_ENTRIES = network_stack_limits::ARP_OTHERS_ENTRIES;
         static constexpr uint64_t RETRY_MS = network_stack_limits::ARP_RETRY_MS;
         static constexpr uint32_t MAX_REQUESTS = network_stack_limits::ARP_MAX_REQUESTS;
         static constexpr uint64_t NO_DEADLINE = ~0ULL;
@@ -135,9 +139,16 @@ namespace minimaltcpip
             RESOLVED,
         };
 
+        enum class entry_use : uint32_t
+        {
+            OTHERS = 0,
+            OURS,                                           //  used for something of our own, until it expires
+        };
+
         struct entry
         {
             entry_state         state_ = entry_state::FREE;
+            entry_use           use_ = entry_use::OTHERS;
             ipv4_address        ip_address_;
             mac_address         mac_address_;
             uint64_t            deadline_ms_ = 0;           //  RESOLVED: when it expires; RESOLVING: when the next request is due
@@ -149,10 +160,11 @@ namespace minimaltcpip
 
         using lookup_result = minstd::value_result<minstd::simple_success_or_failure, mac_address>;
 
-        //  The ip_address's mac_address ip_address if it is resolved and current.
+        //  The ip_address's mac_address ip_address if it is resolved and current, for sending to it now.
 
         lookup_result lookup(ipv4_address       ip_address,
-                             uint64_t           now_ms ) noexcept;
+                             uint64_t           now_ms,
+                             entry_use          use ) noexcept;
 
         //  RFC 826's merge: an entry for 'ip_address' is refreshed; one is created only if 'create'.  True when it now has
         //      an entry, so the caller can send what it held for it, even if the entry it waited on was evicted meanwhile.
@@ -165,7 +177,8 @@ namespace minimaltcpip
         //  Begins resolving 'ip_address' if it isn't already; true when the caller should send the first request now.
 
         bool resolve( ipv4_address              ip_address,
-                      uint64_t                  now_ms ) noexcept;
+                      uint64_t                  now_ms,
+                      entry_use                 use ) noexcept;
 
         //  request(ip_address) for each request due again; failed(ip_address) for each that ran out of requests, which is
         //      then forgotten.  Expired entries are freed.
@@ -224,6 +237,12 @@ namespace minimaltcpip
         using find_result = minstd::reference_result<minstd::simple_success_or_failure, entry>;
 
         find_result     find( ipv4_address          ip_address ) noexcept;
-        entry           &allocate( uint64_t         now_ms ) noexcept;
+
+        entry           &allocate( uint64_t         now_ms,
+                                   entry_use        use ) noexcept;
+
+        static void     mark_used( entry            &slot,
+                                   uint64_t         now_ms,
+                                   entry_use        use ) noexcept;
     };
 } // namespace minimaltcpip

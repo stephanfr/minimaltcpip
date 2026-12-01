@@ -1076,7 +1076,7 @@ namespace minimaltcpip
 
         for (const ipv4_link &link : links_)
         {
-            if (link.has_address() && !link.config_.dns_server_ip_address_.is_unspecified())
+            if (link.can_send() && !link.config_.dns_server_ip_address_.is_unspecified())
             {
                 server = link.config_.dns_server_ip_address_;
                 break;

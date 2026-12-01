@@ -357,7 +357,7 @@ namespace minimaltcpip
 
 		void                       finish_echo( echo_handle        which );
 
-		//  Resolves a name through the cache, or the DNS server of the first configured interface that has one.  A
+		//  Resolves a name through the cache, or the DNS server of the first interface that is up and has one.  A
 		//      lookup the cache or a bad name settles is done at once.  Unlike an echo, one sent to a server ends by
 		//      itself, TIMED_OUT after dns_lookup::ATTEMPTS queries.  Like an echo, it holds its slot until finish_lookup(), and
 		//      lookup() of a handle that names nothing is FREE.

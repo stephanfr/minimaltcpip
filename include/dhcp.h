@@ -244,7 +244,8 @@ namespace minimaltcpip
 
         //  The link came up again: a lease held is SUSPENDED until it is confirmed and its address checked, a lease being
         //      confirmed or checked is confirmed afresh, an address being checked is checked afresh, and a moved renewal's
-        //      old address is given up.
+        //      old address is given up.  Without any of those, discovery starts again at once, unless a DECLINE's wait
+        //      isn't over.
 
         event link_up( uint64_t             now_ms,
                        dhcp_sender          &sender );

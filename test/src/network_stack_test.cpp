@@ -928,7 +928,7 @@ namespace
 
         //  Asked for us, so the asker was learned.
 
-        const arp_cache::lookup_result learned = arp_cache(*stack.neighbours(nic)).lookup(PEER, now);
+        const arp_cache::lookup_result learned = arp_cache(*stack.neighbours(nic)).lookup(PEER, now, arp_cache::entry_use::OTHERS);
 
         CHECK_TRUE(learned.has_value());
         CHECK_TRUE(*learned == PEER_MAC);
@@ -939,7 +939,34 @@ namespace
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, {.sender_mac_address_ = PEER_MAC, .sender_ip_address_ = PEER, .target_mac_address_ = mac_address(), .target_ip_address_ = ipv4_address(10, 0, 2, 77)}), now);
         stack.input(nic, ArpFrame(arp_packet_test_access::REPLY, {.sender_mac_address_ = PEER_MAC, .sender_ip_address_ = PEER, .target_mac_address_ = HOST_MAC, .target_ip_address_ = ipv4_address(10, 0, 2, 77)}), now);
 
-        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(PEER, now).has_value());
+        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(PEER, now, arp_cache::entry_use::OTHERS).has_value());
+    }
+
+    TEST(NetworkStackTests, MadeUpHostsDontPushOutTheNeighbourWeSendThrough)
+    {
+        LearnPeer();
+        Started(stack.start_echo(REMOTE, 1, 0, now));
+
+        //  More than the cache holds, all on the subnet.  Some ask for our address, then send to a closed port, which an
+        //      error answers.  The others' pings need replies.
+
+        const minstd::array<uint8_t, 1> payload = {1};
+
+        for (uint32_t i = 0; i < 2 * arp_cache_test_access::ENTRIES; i++)
+        {
+            const ipv4_address made_up(10, 0, 2, static_cast<uint8_t>(100 + i));
+
+            now += network_stack::ICMP_ERROR_INTERVAL_MS;
+            stack.input(nic, ArpFrame(arp_packet::REQUEST, {.sender_mac_address_ = INTRUDER_MAC, .sender_ip_address_ = made_up, .target_mac_address_ = mac_address(), .target_ip_address_ = HOST}), now);
+            stack.input(nic, udp_datagram_for({.source_ = made_up, .destination_ = HOST}, 1, {.source_ = 9000, .destination_ = 5000}, byte_view(payload)).to_frame({.source_ = INTRUDER_MAC, .destination_ = HOST_MAC}), now);
+            stack.input(nic, IcmpFrame(ipv4_address(made_up.value() + 2 * arp_cache_test_access::ENTRIES), HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now);
+            nic.count = nic.taken = 0;
+        }
+
+        CHECK_EQUAL(2 * arp_cache_test_access::ENTRIES, Count(Counter::ICMP_ERRORS_SENT));
+
+        Started(stack.start_echo(REMOTE, 2, 0, now));
+        CHECK_TRUE(SentIcmp(nic.Take(), PEER_MAC, REMOTE).has_value());
     }
 
     TEST(NetworkStackTests, ProbesAndClaimsOnOurAddressTeachNothing)
@@ -949,8 +976,8 @@ namespace
 
         stack.input(nic, ArpFrame(arp_packet_test_access::REPLY, {.sender_mac_address_ = PEER_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = HOST_MAC, .target_ip_address_ = HOST}), now);
 
-        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(HOST, now).has_value());
-        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(ipv4_address(), now).has_value());
+        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(HOST, now, arp_cache::entry_use::OTHERS).has_value());
+        CHECK_FALSE(arp_cache(*stack.neighbours(nic)).lookup(ipv4_address(), now, arp_cache::entry_use::OTHERS).has_value());
     }
 
     TEST(NetworkStackTests, AnswersEchoRequestsToItsAddress)
@@ -1284,16 +1311,16 @@ namespace
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(stack.echo(successor).state_));
     }
 
-    TEST(NetworkStackTests, LinkDownFailsTheEcho)
+    TEST(NetworkStackTests, WithItsOnlyLinkDownAnEchoHasNoRoute)
     {
         LearnPeer();
         nic.link_is_up = false;
 
         const network_stack::echo_handle slot = Started(stack.start_echo(PEER, 1, 0, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(slot).state_));
-        CHECK_EQUAL(1U, Count(Counter::TRANSMIT_FAILURES));
-        CHECK_EQUAL(0U, Count(Counter::IP_SENT));
+        CHECK_EQUAL(static_cast<int>(EchoState::NO_ROUTE), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(1U, Count(Counter::IP_NO_ROUTE));
+        CHECK_EQUAL(0U, Count(Counter::TRANSMIT_FAILURES));
     }
 
     TEST(NetworkStackTests, UnbindingDropsHeldFrames)
@@ -1919,6 +1946,31 @@ namespace
         CHECK_EQUAL(no_route + 1, stack.count(Counter::IP_NO_ROUTE));
     }
 
+    TEST(NetworkStackMultihomedTests, ALookupAsksAServerWhoseLinkIsUp)
+    {
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+        configuration.dns_server_ip_address_ = PEER;
+        now = BindChecked(stack, first, configuration, now);
+
+        configuration.ip_address_ = SECOND_ADDRESS;
+        configuration.dns_server_ip_address_ = SECOND_GATEWAY;
+        now = BindChecked(stack, second, configuration, now);
+        stack.input(second, ArpFrame(arp_packet::REQUEST, {.sender_mac_address_ = SECOND_GATEWAY_MAC, .sender_ip_address_ = SECOND_GATEWAY, .target_mac_address_ = mac_address(), .target_ip_address_ = SECOND_ADDRESS}), now);
+        second.taken = second.count;
+
+        first.link_is_up = false;
+        CHECK_TRUE(stack.start_lookup("peer.example", now).has_value());
+        CHECK_EQUAL(1, second.Pending());
+        CHECK_TRUE(ipv4_header::parse(*second.Take())->destination() == SECOND_GATEWAY);
+
+        second.link_is_up = false;
+        CHECK_EQUAL(static_cast<int>(network_stack::lookup_state::NO_SERVER),
+                    static_cast<int>(stack.lookup(Started(stack.start_lookup("peer.example", now))).state_));
+    }
+
     TEST(NetworkStackMultihomedTests, ALookupIsNeverBroadcastEvenToAnotherInterfacesSubnet)
     {
         network_stack::configuration configuration;
@@ -2229,7 +2281,7 @@ namespace
 
         //  The interface refuses it.
 
-        nic.link_is_up = false;
+        nic.count = FakeInterface::CAPACITY;
 
         counter_values before = counter_snapshot(stack);
 
@@ -2238,7 +2290,7 @@ namespace
 
         //  A newer one takes its place while it waits for ARP.
 
-        nic.link_is_up = true;
+        nic.count = nic.taken = 0;
 
         for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
@@ -2390,32 +2442,22 @@ namespace
 
     TEST(NetworkStackTests, AHeldDatagramWhoseResolutionWasEvictedIsADeadline)
     {
-        const network_stack::echo_handle held = Started(stack.start_echo(SILENT, 1, 0, now));
+        //  The reply to SILENT's ping waits for ARP.  Enough hosts then ask for us to push out SILENT's resolution.
 
-        //  Enough pings from unknown hosts to push out SILENT's resolution, the oldest.  Their replies don't take its
-        //      datagram's place.
+        stack.input(nic, IcmpFrame(SILENT, HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now);
 
         for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
         {
-            stack.input(nic, IcmpFrame(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now + 1);
+            stack.input(nic, ArpFrame(arp_packet::REQUEST, {.sender_mac_address_ = INTRUDER_MAC, .sender_ip_address_ = ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), .target_mac_address_ = mac_address(), .target_ip_address_ = HOST}), now + 1);
             nic.count = nic.taken = 0;
         }
 
-        //  They all fail first, and leave only the held datagram.
-
-        for (uint64_t at = now + 1; at <= now + 1 + arp_cache_test_access::MAX_REQUESTS * arp_cache_test_access::RETRY_MS; at += 100)
-        {
-            stack.poll(at);
-            nic.count = nic.taken = 0;
-        }
-
-        CHECK_EQUAL(arp_cache_test_access::ENTRIES, Count(Counter::ARP_FAILURES));
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(held).state_));
         CHECK_EQUAL(now + network_stack::HOLD_MS, stack.next_deadline());
 
         stack.poll(stack.next_deadline());
-        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(stack.echo(held).state_));
-        CHECK_EQUAL(network_stack::NO_DEADLINE, stack.next_deadline());
+        CHECK_EQUAL(1U, Count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0U, Count(Counter::ARP_FAILURES));
+        CHECK_EQUAL(now + 1 + arp_cache_test_access::LIFETIME_MS, stack.next_deadline());
     }
 
     TEST(NetworkStackTests, ARedirectMovesOnlyThatDestinationToTheNewGateway)

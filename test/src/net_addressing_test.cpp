@@ -1553,6 +1553,55 @@ namespace
         CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
     }
 
+    TEST(DhcpClientTests, ALinkUpWithoutALeaseDiscoversAfreshExceptDuringADeclinesWait)
+    {
+        //  A stopped client stays stopped: its interface's address is static.
+
+        client.link_up(0, sender);
+        CHECK_EQUAL(0, sender.count);
+        CHECK_EQUAL(dhcp_client_test_access::NO_DEADLINE, client.next_deadline());
+
+        const auto discovers_afresh = [&](uint64_t now)
+        {
+            const uint32_t abandoned = sender.Last().xid_;
+            const uint32_t sent_before = sender.count;
+
+            CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.link_up(now, sender)));
+            CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+            CHECK_EQUAL(sent_before + 1, sender.count);
+            CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DISCOVER), static_cast<int>(sender.Last().type_));
+            CHECK(sender.Last().xid_ != abandoned);
+            CHECK_EQUAL(0, sender.Last().seconds_);
+            CHECK_TRUE(client.next_deadline() <= now + dhcp_client_test_access::FIRST_RETRY_MS + dhcp_client_test_access::RETRY_JITTER_MS);
+        };
+
+        //  However far the retries have backed off.
+
+        client.start(HOST_MAC, 42, 0, sender);
+
+        while (client.next_deadline() < 100000)
+        {
+            client.poll(client.next_deadline(), sender);
+        }
+
+        discovers_afresh(100000);
+
+        client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 100001, sender);
+        CHECK_EQUAL(static_cast<int>(State::REQUESTING), static_cast<int>(client.state()));
+        discovers_afresh(100002);
+
+        client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 100003, sender);
+        client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_), 100003, sender);
+        client.input(ArpFrom(INTRUDER_MAC, HOST, HOST), 100004, sender);
+        CHECK_EQUAL(1, client.counts().declines_);
+
+        const uint32_t sent = sender.count;
+
+        client.link_up(100005, sender);
+        CHECK_EQUAL(sent, sender.count);
+        CHECK_EQUAL(100004 + dhcp_client_test_access::DECLINE_WAIT_MS, client.next_deadline());
+    }
+
     TEST(DhcpClientTests, ANakToTheRebootLosesTheLease)
     {
         const uint64_t bound = Lease(0);

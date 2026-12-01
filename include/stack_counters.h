@@ -90,7 +90,7 @@ struct minstd::statistics_traits<minimaltcpip::stack_counters>
         {stack_counters::IP_NOT_FOR_US,           "ip_not_for_us",           "IPv4 datagrams for an address that isn't ours"},
         {stack_counters::IP_UNKNOWN_PROTOCOLS,    "ip_unknown_protocols",    "IPv4 datagrams of neither ICMP nor UDP"},
         {stack_counters::IP_SENT,                 "ip_sent",                 "IPv4 datagrams the stack handed to an interface"},
-        {stack_counters::IP_NO_ROUTE,             "ip_no_route",             "Datagrams that couldn't be sent: a bad destination, or no interface or gateway for it"},
+        {stack_counters::IP_NO_ROUTE,             "ip_no_route",             "Datagrams that couldn't be sent: a bad destination, no link up, or no gateway for it"},
         {stack_counters::IP_OVER_MTU,             "ip_over_mtu",             "Datagrams larger than the interface carries, never fragmented"},
         {stack_counters::TRANSMIT_FAILURES,       "transmit_failures",       "Frames the interface refused: link down, ring full or driver failed"},
         {stack_counters::HELD_FRAMES_DROPPED,     "held_frames_dropped",     "Frames waiting for ARP: a newer one needed the room, the address never resolved, or the link changed"},

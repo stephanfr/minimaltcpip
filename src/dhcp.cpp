@@ -798,6 +798,14 @@ namespace minimaltcpip
 
         if (!has_lease())
         {
+            //  The retries may have backed off for a minute, and any offer may be another network's.  A DECLINE's wait
+            //      ends at began_ms_.
+
+            if ((state_ != client_state::STOPPED) && (now_ms >= began_ms_))
+            {
+                begin_selecting(now_ms, sender);
+            }
+
             return event::NONE;
         }
 

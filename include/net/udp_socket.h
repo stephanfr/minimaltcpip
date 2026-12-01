@@ -1,0 +1,101 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <optional>
+#include <result>
+
+#include "net/control_block.h"
+#include "net/control_block_sender.h"
+#include "net/ipv4_address.h"
+#include "net/net_bytes.h"
+#include "net/network_stack_limits.h"
+#include "net/ring_queue.h"
+#include "net/udp.h"
+
+struct received_datagram
+{
+    udp_endpoint                                source_;
+    byte_buffer<udp_datagram::MAX_PAYLOAD>      payload_;
+};
+
+//  An ICMP error about a datagram a socket sent (RFC 1122 4.1.3.3).
+
+struct udp_error
+{
+    udp_endpoint        destination_;                     //  of the datagram it is about
+    ipv4_address        reporter_;
+    uint8_t             type_ = 0;
+    uint8_t             code_ = 0;
+};
+
+enum class receive_udp_result_code : uint32_t
+{
+    SUCCESS = 0,
+    NO_SOCKET,
+    EMPTY,
+};
+
+//  An open port's queue of datagrams, and the latest error about what was sent from it.
+
+class udp_socket
+{
+public:
+
+    using input_type = udp_input;
+
+    static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
+    static constexpr uint64_t        NO_DEADLINE = ~0ULL;
+
+    using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
+    using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
+
+    explicit udp_socket( uint16_t port ) noexcept
+        : port_(port)
+    {
+    }
+
+    //  RECEIVED only when the queue was empty: whoever reads it reads until it is empty again.
+
+    step                             on_input( const udp_input              &input,
+                                               control_block_sender         &sender );
+
+    step                             on_icmp_error( const icmp_report       &report );
+    step                             on_deadline( uint64_t                  now_ms,
+                                                  control_block_sender      &sender );
+
+    //  Nothing: UDP promises no more.
+
+    step                             on_send_failed( send_failure failure );
+
+    uint64_t                         next_deadline() const noexcept
+    {
+        return NO_DEADLINE;
+    }
+
+    uint16_t                         port() const noexcept
+    {
+        return port_;
+    }
+
+    //  The oldest datagram, or EMPTY.
+
+    receive_result                   receive();
+
+    //  The latest error, once, or EMPTY.
+
+    error_result                     take_error();
+
+private:
+
+    uint16_t                                              port_;
+    minstd::optional<udp_error>                           error_;
+    ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
+};
+
+static_assert(control_block<udp_socket>);

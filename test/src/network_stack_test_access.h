@@ -12,7 +12,7 @@ public:
     static constexpr uint32_t MAX_ECHOES = network_stack::MAX_ECHOES;
     static constexpr uint32_t MAX_HELD_FRAMES = network_stack::MAX_HELD_FRAMES;
     static constexpr uint32_t MAX_UDP_SOCKETS = network_stack::MAX_UDP_SOCKETS;
-    static constexpr uint32_t UDP_QUEUE_DEPTH = network_stack::UDP_QUEUE_DEPTH;
+    static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket::QUEUE_DEPTH;
     static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
     static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
     static constexpr uint64_t DNS_RETRY_MS = dns_lookup::RETRY_MS;
@@ -48,15 +48,8 @@ public:
                                         expect(dispatch_key::for_udp(lookup.port()), which);
                                     } });
 
-        for (uint32_t i = 0; i < network_stack::MAX_UDP_SOCKETS; i++)
-        {
-            const network_stack::udp_socket &socket = stack.sockets_[i];
-
-            if (socket.open_)
-            {
-                expect(dispatch_key::for_udp(socket.port_), {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = i, .generation_ = socket.generation_});
-            }
-        }
+        stack.sockets_.for_each([&](control_block_id which, const udp_socket &socket)
+                                { expect(dispatch_key::for_udp(socket.port()), which); });
 
         for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
         {

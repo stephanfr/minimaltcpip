@@ -618,21 +618,27 @@ void network_stack::dispatch(uint32_t index, const classification &decided, uint
 {
     const frame_dispatcher::find_result owner = dispatcher_.find(decided.key());
 
-    if (owner && (owner->kind_ == control_block_kind::ECHO))
+    switch (owner ? owner->kind_ : control_block_kind::NONE)
     {
+    case control_block_kind::ECHO:
         deliver(echoes_, *owner, echo_input_from, index, decided, now_ms);
-    }
-    else if (owner && (owner->kind_ == control_block_kind::LOOKUP))
-    {
+        break;
+
+    case control_block_kind::LOOKUP:
         deliver(lookups_, *owner, udp_input_from, index, decided, now_ms);
-    }
-    else if (decided.event() == dispatch_event::ERROR)
-    {
-        deliver_icmp_error_legacy(decided);
-    }
-    else if (decided.parsed().udp_)
-    {
-        deliver_udp_legacy(index, decided, now_ms);
+        break;
+
+    case control_block_kind::UDP_SOCKET:
+        deliver(sockets_, *owner, udp_input_from, index, decided, now_ms);
+        break;
+
+    case control_block_kind::NONE:
+    case control_block_kind::BINDING:
+        if (decided.parsed().udp_)
+        {
+            deliver_udp_legacy(index, decided, now_ms);
+        }
+        break;
     }
 }
 
@@ -710,16 +716,6 @@ void network_stack::send_icmp_error(uint32_t index, byte_view quote, const icmp_
               NO_OWNER);
 }
 
-void network_stack::deliver_icmp_error_legacy(const classification &decided)
-{
-    const icmp_quote &quote = *decided.parsed().quote_;
-
-    if (quote.protocol() == ipv4_header::PROTOCOL_UDP)
-    {
-        input_udp_error(quote, *decided.parsed().icmp_, decided.parsed().ip_->source());
-    }
-}
-
 //  RFC 1122 3.2.2.2: taken only from the current first hop for the destination, about a datagram we sent, and naming
 //      another gateway on the subnet it arrived through.  A network redirect moves only the host (3.3.1.2), as the
 //      destination's mask isn't known.
@@ -747,31 +743,10 @@ void network_stack::observe_redirect(uint32_t index, const ipv4_header &packet, 
     increment(counter::ICMP_REDIRECTS_ACCEPTED);
 }
 
-//  The socket that sent the datagram, matched by its port.
-
-void network_stack::input_udp_error(const icmp_quote &quote, const icmp_message &message, ipv4_address reporter)
-{
-    for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
-    {
-        udp_socket &socket = sockets_[i];
-
-        if (socket.open_ && (socket.port_ == quote.source_port()))
-        {
-            socket.error_ = udp_error{.destination_ = {.ip_address_ = quote.destination(), .port_ = quote.destination_port()},
-                                      .reporter_ = reporter,
-                                      .type_ = message.type(),
-                                      .code_ = message.code()};
-            complete({.which_ = udp_socket_handle(i, socket.generation_).id(), .event_ = completion_event::ERROR_REPORTED});
-            return;
-        }
-    }
-}
-
-//  DHCP replies go to the binding's client, and the rest to an open socket.
+//  DHCP replies go to the binding's client.
 
 void network_stack::deliver_udp_legacy(uint32_t index, const classification &decided, uint64_t now_ms)
 {
-    const ipv4_address source = decided.parsed().ip_->source();
     const udp_datagram &datagram = *decided.parsed().udp_;
 
     if (datagram.destination_port() == DHCP_CLIENT_PORT)
@@ -789,38 +764,6 @@ void network_stack::deliver_udp_legacy(uint32_t index, const classification &dec
             //  A running client is listening here, whatever this datagram's source, so it isn't refused.
 
             increment(counter::UDP_NO_PORT);
-        }
-
-        return;
-    }
-
-    for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
-    {
-        udp_socket &socket = sockets_[i];
-
-        if (!socket.open_ || (socket.port_ != datagram.destination_port()))
-        {
-            continue;
-        }
-
-        const bool was_empty = socket.queue_.empty();
-        const ring_queue<received_datagram, UDP_QUEUE_DEPTH>::claim_result queued = socket.queue_.claim_back();
-
-        if (!queued)
-        {
-            increment(counter::UDP_QUEUE_DROPS);
-            return;
-        }
-
-        queued->source_ = {.ip_address_ = source, .port_ = datagram.source_port()};
-        queued->payload_.clear();
-        queued->payload_.append(datagram.payload());
-
-        //  Whoever reads the socket reads until it is empty, so only its first datagram is worth a wake.
-
-        if (was_empty)
-        {
-            complete({.which_ = udp_socket_handle(i, socket.generation_).id(), .event_ = completion_event::RECEIVED});
         }
 
         return;
@@ -1219,8 +1162,14 @@ void network_stack::notify_send_failed(control_block_id owner, send_failure fail
         }
         break;
 
-    case control_block_kind::NONE:
     case control_block_kind::UDP_SOCKET:
+        if (const auto socket = sockets_.find(owner))
+        {
+            apply_step(owner, socket->on_send_failed(failure));
+        }
+        break;
+
+    case control_block_kind::NONE:
     case control_block_kind::BINDING:
         break;
     }
@@ -1491,53 +1440,38 @@ network_stack::open_udp_result network_stack::open_udp(uint16_t port)
         return minstd::unexpected(open_udp_result_code::PORT_IN_USE);
     }
 
-    for (uint32_t i = 0; i < MAX_UDP_SOCKETS; i++)
+    if (!sockets_.peek_free())
     {
-        udp_socket &socket = sockets_[i];
-
-        if (!socket.open_)
-        {
-            socket.generation_ = next_generation(socket.generation_);
-            socket.port_ = (port != 0) ? port : ephemeral_port();
-            socket.open_ = true;
-            socket.queue_.clear();
-            socket.error_.reset();
-
-            const udp_socket_handle opened(i, socket.generation_);
-
-            dispatcher_.bind(dispatch_key::for_udp(socket.port_), opened.id());
-
-            return opened;
-        }
+        return minstd::unexpected(open_udp_result_code::NO_FREE_SOCKET);
     }
 
-    return minstd::unexpected(open_udp_result_code::NO_FREE_SOCKET);
+    const uint16_t opened_port = (port != 0) ? port : ephemeral_port();
+    const control_block_id which = *sockets_.allocate(opened_port);
+
+    dispatcher_.bind(dispatch_key::for_udp(opened_port), which);
+
+    return udp_socket_handle(which);
 }
 
 void network_stack::close_udp(udp_socket_handle which)
 {
-    if (names(which, sockets_))
-    {
-        udp_socket &socket = sockets_[which.slot_];
-
-        dispatcher_.unbind(which.id());
-
-        socket.generation_ = next_generation(socket.generation_);
-        socket.open_ = false;
-        socket.port_ = 0;
-        socket.queue_.clear();
-    }
+    dispatcher_.unbind(which.id());
+    sockets_.release(which.id());
 }
 
 uint16_t network_stack::udp_port(udp_socket_handle which) const
 {
-    return names(which, sockets_) ? sockets_[which.slot_].port_ : 0;
+    const auto socket = sockets_.find(which.id());
+
+    return socket ? socket->port() : 0;
 }
 
-network_stack::send_udp_result network_stack::send_udp(udp_socket_handle socket, const udp_endpoint &destination, byte_view payload,
+network_stack::send_udp_result network_stack::send_udp(udp_socket_handle which, const udp_endpoint &destination, byte_view payload,
                                                      uint64_t now_ms)
 {
-    if (!names(socket, sockets_))
+    const auto socket = sockets_.find(which.id());
+
+    if (!socket)
     {
         return minstd::unexpected(send_udp_result_code::NO_SOCKET);
     }
@@ -1557,9 +1491,9 @@ network_stack::send_udp_result network_stack::send_udp(udp_socket_handle socket,
         return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
     }
 
-    owner_sender sender(*this, socket.id(), now_ms);
+    owner_sender sender(*this, which.id(), now_ms);
 
-    switch (sender.send_udp(sockets_[socket.slot_].port_, destination, payload).result_code())
+    switch (sender.send_udp(socket->port(), destination, payload).result_code())
     {
     case control_block_sender::send_result_code::NO_ROUTE:
         return minstd::unexpected(send_udp_result_code::NO_ROUTE);
@@ -1577,48 +1511,28 @@ network_stack::send_udp_result network_stack::send_udp(udp_socket_handle socket,
     return {};
 }
 
-network_stack::receive_udp_result network_stack::receive_udp(udp_socket_handle socket)
+network_stack::receive_udp_result network_stack::receive_udp(udp_socket_handle which)
 {
-    if (!names(socket, sockets_))
+    const auto socket = sockets_.find(which.id());
+
+    if (!socket)
     {
         return minstd::unexpected(receive_udp_result_code::NO_SOCKET);
     }
 
-    udp_socket &open = sockets_[socket.slot_];
-
-    const ring_queue<received_datagram, UDP_QUEUE_DEPTH>::front_result oldest = open.queue_.front();
-
-    if (!oldest)
-    {
-        return minstd::unexpected(receive_udp_result_code::EMPTY);
-    }
-
-    const receive_udp_result received = *oldest;
-
-    open.queue_.pop_front();
-
-    return received;
+    return socket->receive();
 }
 
-network_stack::udp_error_result network_stack::take_udp_error(udp_socket_handle socket)
+network_stack::udp_error_result network_stack::take_udp_error(udp_socket_handle which)
 {
-    if (!names(socket, sockets_))
+    const auto socket = sockets_.find(which.id());
+
+    if (!socket)
     {
         return minstd::unexpected(receive_udp_result_code::NO_SOCKET);
     }
 
-    udp_socket &open = sockets_[socket.slot_];
-
-    if (!open.error_)
-    {
-        return minstd::unexpected(receive_udp_result_code::EMPTY);
-    }
-
-    const udp_error error = *open.error_;
-
-    open.error_.reset();
-
-    return error;
+    return socket->take_error();
 }
 
 network_stack::take_completion_result network_stack::take_completion()

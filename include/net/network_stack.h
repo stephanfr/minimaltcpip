@@ -33,10 +33,10 @@
 #include "net/ipv4_reassembly.h"
 #include "net/network_interface.h"
 #include "net/network_stack_limits.h"
-#include "net/ring_queue.h"
 #include "net/route_cache.h"
 #include "net/stack_counters.h"
 #include "net/udp.h"
+#include "net/udp_socket.h"
 
 //  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, a DHCP client per interface
 //      and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time in milliseconds on
@@ -143,21 +143,8 @@ public:
 		dhcp_client::statistics          statistics_;
 	};
 
-	struct received_datagram
-	{
-		udp_endpoint                        source_;
-		byte_buffer<MAX_UDP_PAYLOAD>        payload_;
-	};
-
-	//  An ICMP error about a datagram a socket sent (RFC 1122 4.1.3.3).
-
-	struct udp_error
-	{
-		udp_endpoint        destination_;		 //  of the datagram it is about
-		ipv4_address        reporter_;
-		uint8_t             type_ = 0;
-		uint8_t             code_ = 0;
-	};
+	using received_datagram = ::received_datagram;
+	using udp_error = ::udp_error;
 
 	enum class start_echo_result_code : uint32_t
 	{
@@ -183,12 +170,7 @@ public:
 		NO_ROUTE,
 	};
 
-	enum class receive_udp_result_code : uint32_t
-	{
-		SUCCESS = 0,
-		NO_SOCKET,
-		EMPTY,
-	};
+	using receive_udp_result_code = ::receive_udp_result_code;
 
 	//  Each fails only for an interface that isn't bound.
 
@@ -203,8 +185,8 @@ public:
 	using start_lookup_result = minstd::value_result<minstd::simple_success_or_failure, lookup_handle>;		   //  every slot in use
 	using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket_handle>;
 	using send_udp_result = minstd::status_result<send_udp_result_code>;
-	using receive_udp_result = minstd::value_result<receive_udp_result_code, received_datagram>;
-	using udp_error_result = minstd::value_result<receive_udp_result_code, udp_error>;
+	using receive_udp_result = udp_socket::receive_result;
+	using udp_error_result = udp_socket::error_result;
 
 	using take_completion_result_code = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result_code;
 	using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
@@ -300,8 +282,8 @@ public:
 
 	void                       finish_lookup( lookup_handle        which );
 
-	//  Kernel UDP endpoints.  open_udp(0) takes an ephemeral port.  A socket queues up to UDP_QUEUE_DEPTH datagrams
-	//      and drops the rest.  A closed socket's handle sends and receives nothing, and its port is 0.
+	//  Kernel UDP endpoints.  open_udp(0) takes an ephemeral port.  A socket queues up to udp_socket::QUEUE_DEPTH
+	//      datagrams and drops the rest.  A closed socket's handle sends and receives nothing, and its port is 0.
 
 	open_udp_result            open_udp( uint16_t        port );
 
@@ -369,7 +351,6 @@ private:
 	static constexpr uint32_t        MAX_ECHOES = network_stack_limits::MAX_ECHOES;
 	static constexpr uint32_t        MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
 	static constexpr uint32_t        MAX_UDP_SOCKETS = network_stack_limits::MAX_UDP_SOCKETS;
-	static constexpr uint32_t        UDP_QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
 	static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
 	static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
 	static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
@@ -423,20 +404,6 @@ private:
 
 	using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
 	using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
-
-	//  The generation advances when the socket is opened and when it is closed, so it matches only the handle issued
-	//      for its current use.
-
-	struct udp_socket
-	{
-		uint32_t        generation_ = 0;
-		bool            open_ = false;
-		uint16_t        port_ = 0;
-
-		minstd::optional<udp_error>        error_;
-
-		ring_queue<received_datagram, UDP_QUEUE_DEPTH>        queue_;
-	};
 
 	//  What a binding's DHCP client or address claim sends goes out on that binding.
 
@@ -500,8 +467,8 @@ private:
 
 	control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>            echoes_;
 	control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>        lookups_;
+	control_block_table<udp_socket, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
 
-	minstd::array<udp_socket, MAX_UDP_SOCKETS>           sockets_;
 	dns_cache                                            dns_cache_;
 	ipv4_reassembler                                     reassembler_;
 	route_cache                                          routes_;
@@ -648,12 +615,6 @@ private:
 	void                       deliver_udp_legacy( uint32_t                     binding,
                                                    const classification&        decided,
                                                    uint64_t                     now_ms );
-
-	void                       deliver_icmp_error_legacy( const classification&        decided );
-
-	void                       input_udp_error( const icmp_quote&          quote,
-                                                const icmp_message&        message,
-                                                ipv4_address               reporter );
 
 	void                       input_dhcp( uint32_t         binding,
                                            byte_view        data,

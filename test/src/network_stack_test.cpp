@@ -665,8 +665,8 @@ namespace
 
         configuration.prefix_length_ = 24;
 
-        const minstd::array<ipv4_address, 5> bad = {ipv4_address(), ipv4_address::broadcast(), ipv4_address(224, 0, 0, 1), ipv4_address(10, 0, 2, 255),
-                                                    ipv4_address(10, 0, 2, 0)};
+        const minstd::array<ipv4_address, 8> bad = {ipv4_address(), ipv4_address::broadcast(), ipv4_address(224, 0, 0, 1), ipv4_address(10, 0, 2, 255),
+                                                    ipv4_address(10, 0, 2, 0), ipv4_address(0, 1, 2, 3), ipv4_address(127, 0, 0, 1), ipv4_address(240, 0, 0, 1)};
 
         for (const ipv4_address &address : bad)
         {
@@ -689,6 +689,14 @@ namespace
         CHECK_FALSE(stack.bind(nic, configuration, 0));
 
         configuration.gateway_ip_address_ = PEER;
+
+        for (const ipv4_address &server : {ipv4_address(127, 0, 0, 1), ipv4_address(10, 0, 2, 255), HOST})
+        {
+            configuration.dns_server_ip_address_ = server;
+            CHECK_FALSE(stack.bind(nic, configuration, 0));
+        }
+
+        configuration.dns_server_ip_address_ = REMOTE;
         CHECK_TRUE(stack.bind(nic, configuration, 0));
     }
 
@@ -972,9 +980,11 @@ namespace
 
     TEST(NetworkStackTests, RefusesDestinationsNoHostCanAnswerFrom)
     {
-        const minstd::array<ipv4_address, 5> nowhere = {
+        const minstd::array<ipv4_address, 7> nowhere = {
             ipv4_address(),
+            ipv4_address(0, 1, 2, 3),
             ipv4_address(224, 0, 0, 1),
+            ipv4_address(240, 0, 0, 1),
             ipv4_address(127, 0, 0, 1),
             HOST,                        //  there is no loopback
             ipv4_address(10, 0, 2, 0),   //  the subnet itself
@@ -1021,11 +1031,13 @@ namespace
 
     TEST(NetworkStackTests, DropsDatagramsFromSourcesNoHostCanHave)
     {
-        const minstd::array<ipv4_address, 4> impossible = {
+        const minstd::array<ipv4_address, 6> impossible = {
             ipv4_address(10, 0, 2, 255), //  the subnet's broadcast: a reply would go to every host on it
             ipv4_address(10, 0, 2, 0),   //  the subnet itself
             HOST,
             ipv4_address(127, 0, 0, 1),
+            ipv4_address(0, 1, 2, 3),
+            ipv4_address(240, 0, 0, 1),
         };
 
         LearnPeer();
@@ -1167,7 +1179,7 @@ namespace
         CHECK_EQUAL(1U, Count(Counter::ICMP_ERRORS_RECEIVED));
     }
 
-    TEST(NetworkStackTests, HoldsOnlyAsManyFramesAsItHasRoomFor)
+    TEST(NetworkStackTests, WithMoreHostsToFindThanRoomTheOldestEchoIsNotSent)
     {
         minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_HELD_FRAMES + 1> slots;
         for (uint32_t i = 0; i <= network_stack_test_access::MAX_HELD_FRAMES; i++)
@@ -1175,17 +1187,44 @@ namespace
             const uint64_t dropped = (i < network_stack_test_access::MAX_HELD_FRAMES) ? 0 : 1;
             const counter_values before = counter_snapshot(stack);
 
+            take_completions(stack);
             slots[i] = Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), 1, 0, now));
             check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED, dropped});
         }
 
-        for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(slots[0]).state_));
+        check_only_completion(stack, slots[0].id(), completion_event::SETTLED);
+
+        for (uint32_t i = 1; i <= network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
             CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slots[i]).state_));
         }
+    }
 
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(slots[network_stack_test_access::MAX_HELD_FRAMES]).state_));
-        CHECK_EQUAL(1U, Count(Counter::HELD_FRAMES_DROPPED));
+    TEST(NetworkStackTests, PingsFromUnknownHostsTakeNoRoomFromWhatWeSend)
+    {
+        minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_HELD_FRAMES> slots;
+
+        for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
+        {
+            stack.input(nic, IcmpFrame(ipv4_address(10, 0, 2, static_cast<uint8_t>(200 + i)), HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now);
+            slots[i] = Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), 1, 0, now));
+        }
+
+        for (const network_stack::echo_handle &slot : slots)
+        {
+            CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
+        }
+
+        //  The latest is still answered, once its host is found.
+
+        nic.taken = nic.count;
+        stack.input(nic, ArpFrame(arp_packet::REPLY, {.sender_mac_address_ = INTRUDER_MAC, .sender_ip_address_ = ipv4_address(10, 0, 2, 203), .target_mac_address_ = HOST_MAC, .target_ip_address_ = HOST}), now);
+
+        const minstd::optional<icmp_message> reply = SentIcmp(nic.Take(), INTRUDER_MAC, ipv4_address(10, 0, 2, 203));
+
+        CHECK_TRUE(reply.has_value());
+        CHECK_EQUAL(icmp_message::ECHO_REPLY, reply->type());
     }
 
     TEST(NetworkStackTests, EchoSlotsRunOut)
@@ -1595,6 +1634,33 @@ namespace
         CHECK_TRUE(Configured());
     }
 
+    TEST(NetworkStackStaticAddressTests, WhateverIsCalledFirstAfterTheLinkComesUpDoesNotUseTheAddress)
+    {
+        const minstd::array<uint8_t, 1> payload = {1};
+        const network_stack::udp_socket_handle socket = Started(stack.open_udp(0));
+        uint64_t now = 0;
+
+        configuration.dns_server_ip_address_ = PEER;
+
+        const auto unused = [&](auto &&first_call)
+        {
+            now = BindChecked(stack, nic, configuration, now);
+            stack.input(nic, ArpFrame(arp_packet::REQUEST, PEER_ASKS_FOR_HOST), now);
+            nic.count = nic.taken = 0;
+            nic.ComeUp();
+
+            first_call();
+
+            CHECK_EQUAL(0, nic.count);
+            CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(StatusOf(stack, nic)));
+        };
+
+        unused([&] { stack.input(nic, ArpFrame(arp_packet::REQUEST, PEER_ASKS_FOR_HOST), now); });
+        unused([&] { stack.start_echo(PEER, 1, 0, now); });
+        unused([&] { stack.start_lookup("peer.example", now); });
+        unused([&] { stack.send_udp(socket, {.ip_address_ = PEER, .port_ = 7}, byte_view(payload), now); });
+    }
+
     TEST(NetworkStackStaticAddressTests, AnAddressTakenWhileTheLinkWasDownIsGivenUp)
     {
         const uint64_t claimed = BindChecked(stack, nic, configuration, 0);
@@ -1851,6 +1917,26 @@ namespace
         CHECK_EQUAL(0, first.Pending());
         CHECK_EQUAL(0, second.Pending());
         CHECK_EQUAL(no_route + 1, stack.count(Counter::IP_NO_ROUTE));
+    }
+
+    TEST(NetworkStackMultihomedTests, ALookupIsNeverBroadcastEvenToAnotherInterfacesSubnet)
+    {
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+        configuration.dns_server_ip_address_ = SECOND_ADDRESS.subnet_broadcast(24);
+        now = BindChecked(stack, first, configuration, now);
+
+        configuration.ip_address_ = SECOND_ADDRESS;
+        configuration.dns_server_ip_address_ = ipv4_address();
+        now = BindChecked(stack, second, configuration, now);
+        first.taken = first.count = 0;
+
+        CHECK_TRUE(stack.start_lookup("peer.example", now).has_value());
+
+        CHECK_EQUAL(0, first.count);
+        CHECK_EQUAL(0, second.count);
     }
 
     //  'datagram' cut into two fragments at 'split' bytes of what it carries, a multiple of 8.
@@ -2150,7 +2236,7 @@ namespace
         CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = PEER, .port_ = 7}, byte_view(payload), now).has_value());
         check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::TRANSMIT_FAILURES});
 
-        //  No room to hold it for ARP.
+        //  A newer one takes its place while it waits for ARP.
 
         nic.link_is_up = true;
 
@@ -2306,11 +2392,12 @@ namespace
     {
         const network_stack::echo_handle held = Started(stack.start_echo(SILENT, 1, 0, now));
 
-        //  Enough newer resolutions to push out SILENT's, the oldest.
+        //  Enough pings from unknown hosts to push out SILENT's resolution, the oldest.  Their replies don't take its
+        //      datagram's place.
 
         for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
         {
-            stack.finish_echo(Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), 1, 0, now + 1)));
+            stack.input(nic, IcmpFrame(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now + 1);
             nic.count = nic.taken = 0;
         }
 

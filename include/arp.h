@@ -154,8 +154,8 @@ namespace minimaltcpip
         lookup_result lookup(ipv4_address       ip_address,
                              uint64_t           now_ms ) noexcept;
 
-        //  RFC 826's merge: an entry for 'ip_address' is refreshed; one is created only if 'create'.  True when this
-        //      resolves an ip_address that was resolving, so the caller can send what it held for it.
+        //  RFC 826's merge: an entry for 'ip_address' is refreshed; one is created only if 'create'.  True when it now has
+        //      an entry, so the caller can send what it held for it, even if the entry it waited on was evicted meanwhile.
 
         bool update( ipv4_address               ip_address,
                      mac_address                mac_address,

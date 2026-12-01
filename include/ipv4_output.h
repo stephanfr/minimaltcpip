@@ -24,7 +24,8 @@
 
 namespace minimaltcpip
 {
-    //  Told that a datagram held for ARP was dropped.  It must not send anything.
+    //  Told that a datagram held for ARP was dropped.  It must not send anything: it can be called during a send, though
+    //      never for the owner that is sending.
 
     class send_failure_listener
     {
@@ -40,7 +41,7 @@ namespace minimaltcpip
     //      It reads the links but never changes them, and keeps references to all three things it is made with, so each
     //      must outlive it.  Call forget_link() before changing a link's interface, or the address it uses.
     //
-    //      if (const ipv4_output::route_result way = output.route(destination))
+    //      if (const ipv4_output::route_result way = output.route(destination, ipv4_output::destinations::HOSTS))
     //      {
     //          output.send(*way, datagram, now_ms, owner);
     //      }
@@ -49,12 +50,15 @@ namespace minimaltcpip
     {
     private:
         static constexpr uint32_t            MAX_LINKS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
+        static constexpr uint32_t            REPLY_PLACE = network_stack_limits::MAX_HELD_FRAMES;        //  after our own
+        static constexpr uint32_t            HELD_PLACES = REPLY_PLACE + 1;
 
         //  Waiting for ARP to resolve its next hop.
 
         struct held_datagram
         {
             bool                     used_ = false;
+            uint64_t                 sequence_ = 0;        //  lower has waited longer
             uint32_t                 link_ = 0;
             ipv4_address             next_hop_;
             uint64_t                 expires_ms_ = 0;
@@ -67,9 +71,22 @@ namespace minimaltcpip
         static constexpr uint64_t            HOLD_MS = arp_cache::RETRY_MS * (arp_cache::MAX_REQUESTS + 1);
         static constexpr uint64_t            NO_DEADLINE = arp_cache::NO_DEADLINE;
 
-        static constexpr control_block_id    NO_OWNER{};        //  of a datagram nobody waits on
+        //  Of a reply, which nobody here waits on.  Other hosts decide how many we send, so only the latest is held, in a
+        //      place of its own.
 
-        //  A way out, for use at once: a change to the links or the learned routes can make it wrong.
+        static constexpr control_block_id    NO_OWNER{};
+
+        //  Where a datagram may go: to one host, or also to a broadcast, limited or a subnet's.  Never to an address no
+        //      host can have, a subnet's own, or one of ours, as there is no loopback here.
+
+        enum class destinations : uint32_t
+        {
+            HOSTS = 0,
+            HOSTS_AND_BROADCASTS,
+        };
+
+        //  A way out, for use at once: a change to the links or the learned routes can make it wrong.  No datagram is sent
+        //      without one, and getting one checks the destination.
 
         class route_entry
         {
@@ -83,6 +100,8 @@ namespace minimaltcpip
             {
                 return next_hop_;
             }
+
+            bool operator==( const route_entry & ) const noexcept = default;
 
         private:
             friend class ipv4_output;
@@ -105,9 +124,9 @@ namespace minimaltcpip
             ipv4_address        gateway_;
         };
 
-        using route_result = minstd::value_result<minstd::simple_success_or_failure, route_entry>;
         using send_result = control_block_sender::send_result;
         using send_result_code = control_block_sender::send_result_code;
+        using route_result = minstd::value_result<send_result_code, route_entry>;
 
         ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
 
@@ -115,16 +134,12 @@ namespace minimaltcpip
 
         ipv4_output &operator=( const ipv4_output & ) = delete;
 
-        //  A host that can be sent to: not unspecified, multicast or loopback, nor one of ours, as there is no loopback
-        //      here.  A broadcast, limited or a subnet's, only if 'broadcasts'; a subnet's own address never.
+        //  On-link first, then the first gateway.  The limited broadcast leaves by the first link with an address.  Fails
+        //      with BAD_DESTINATION or NO_ROUTE.
 
-        bool                     is_sendable_destination( ipv4_address destination, bool broadcasts ) const noexcept;
+        route_result             route( ipv4_address destination, destinations allowed ) const noexcept;
 
-        //  On-link first, then the first gateway.  The limited broadcast leaves by the first link with an address.
-
-        route_result             route( ipv4_address destination ) const noexcept;
-
-        //  The way out of this link alone, for what belongs to it: a reply, or its DHCP client's unicasts.
+        //  The way to one host out of this link alone, for what belongs to it: a reply, or its DHCP client's unicasts.
 
         route_result             route_from( uint32_t link, ipv4_address destination ) const noexcept;
 
@@ -149,9 +164,9 @@ namespace minimaltcpip
             return next_identification_++;
         }
 
-        //  At once if the next hop's hardware address is known, else held while ARP resolves it.  Only a held datagram's
-        //      owner is told later that it was dropped: a failure at once is only returned, as the owner may be what is
-        //      sending it.
+        //  At once if the next hop's hardware address is known, else held while ARP resolves it, which can drop an older
+        //      one to make room.  Only a held datagram's owner is told that it was dropped, unless it is the one sending
+        //      now.  A failure at once is only returned.
 
         send_result              send( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
 
@@ -201,11 +216,14 @@ namespace minimaltcpip
         send_failure_listener                            &listener_;
 
         minstd::array<arp_cache, MAX_LINKS>              neighbours_;
-        minstd::array<held_datagram, MAX_HELD_FRAMES>    held_;
+        minstd::array<held_datagram, HELD_PLACES>        held_;
+        uint64_t                                         next_sequence_ = 0;
         route_cache                                      routes_;
         uint16_t                                         next_identification_ = 1;
 
         //  Methods
+
+        bool                     is_sendable( ipv4_address destination, destinations allowed ) const noexcept;
 
         //  The gateway for an off-link destination: the one a redirect named, else the configured one.
 
@@ -217,9 +235,17 @@ namespace minimaltcpip
 
         void                     send_arp_request( uint32_t link, ipv4_address target );
 
-        //  Fails when there is no room.
+        using held_result = minstd::reference_result<minstd::simple_success_or_failure, held_datagram>;
 
-        minstd::simple_result    hold( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
+        static bool              waits_for( const held_datagram &held, const route_entry &way ) noexcept;
+
+        held_result              oldest_for( const route_entry &way ) noexcept;
+
+        //  A free place for one of our own datagrams, or else the one to take over.
+
+        held_datagram            &place_for( const route_entry &way ) noexcept;
+
+        void                     hold( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
 
         void                     release( const route_entry &way, uint64_t now_ms );
 

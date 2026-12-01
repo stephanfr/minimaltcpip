@@ -19,7 +19,7 @@ namespace minimaltcpip
 {
     enum class control_block_kind : uint8_t
     {
-        NONE = 0,                   //  a reserved key, or a send nobody waits on
+        NONE = 0,                   //  a reserved key, or a reply, which nobody waits on
         ECHO,
         LOOKUP,
         UDP_SOCKET,
@@ -112,7 +112,8 @@ namespace minimaltcpip
     {
         NO_ROUTE = 0,
         UNRESOLVED,                 //  the next hop never answered ARP
-        NOT_SENT,                   //  refused by the interface, over its MTU, or its address or link went away
+        NOT_SENT,                   //  refused by the interface, over its MTU, dropped to make room for a newer one, or its
+                                    //      address or link went away
     };
 
     class control_block_sender;

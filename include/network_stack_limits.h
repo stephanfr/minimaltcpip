@@ -33,7 +33,7 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr uint64_t ARP_RETRY_MS = 1000;
     inline constexpr uint32_t ARP_MAX_REQUESTS = 3;
     inline constexpr uint64_t ARP_LIFETIME_MS = 300000;
-    inline constexpr uint32_t MAX_HELD_FRAMES = 4;               //  waiting for ARP, across every interface
+    inline constexpr uint32_t MAX_HELD_FRAMES = 4;               //  waiting for ARP, across every interface, besides one reply
 
     //  IPv4 and ICMP
 

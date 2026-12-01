@@ -291,6 +291,11 @@ namespace
             CheckDropped(decided);
             CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::IP_MALFORMED);
         }
+
+        //  Even with no addresses to compare it with.
+
+        CHECK_TRUE(frame_classifier::is_valid_source({}, PEER));
+        CHECK_FALSE(frame_classifier::is_valid_source({}, ipv4_address(127, 0, 0, 1)));
     }
 
     TEST(FrameClassifierIpv4Tests, OnlyOurAddressAndItsBroadcastsAreForUs)

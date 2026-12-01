@@ -25,11 +25,6 @@ namespace minimaltcpip
                                                                      dhcp_option::OPTION_RENEWAL_TIME,
                                                                      dhcp_option::OPTION_REBINDING_TIME};
 
-        bool is_usable( ipv4_address        ip_address )
-        {
-            return !ip_address.is_unspecified() && !ip_address.is_broadcast() && !ip_address.is_multicast();
-        }
-
         //  RFC 1122's default when a server sends no mask.
 
         uint32_t classful_prefix( ipv4_address      ip_address )
@@ -500,7 +495,7 @@ namespace minimaltcpip
     {
         const ipv4_address address = message.your_address_;
 
-        if (!is_usable(address) || (message.lease_seconds_ == 0))
+        if (!address.is_assignable_host() || (message.lease_seconds_ == 0))
         {
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
@@ -518,8 +513,8 @@ namespace minimaltcpip
 
         lease.ip_address_ = address;
         lease.prefix_length_ = prefix;
-        lease.gateway_ip_address_ = (is_usable(message.router_ip_address_) && message.router_ip_address_.is_gateway_for(address, prefix)) ? message.router_ip_address_ : ipv4_address();
-        lease.dns_server_ip_address_ = is_usable(message.dns_server_ip_address_) ? message.dns_server_ip_address_ : ipv4_address();
+        lease.gateway_ip_address_ = message.router_ip_address_.is_gateway_for(address, prefix) ? message.router_ip_address_ : ipv4_address();
+        lease.dns_server_ip_address_ = message.dns_server_ip_address_.is_another_host_from(address, prefix) ? message.dns_server_ip_address_ : ipv4_address();
         lease.server_ = !message.server_identifier_.is_unspecified() ? message.server_identifier_
                        : (state_ == client_state::REQUESTING)          ? offer_server_ip_address_
                        : (state_ == client_state::REBOOTING)           ? suspended_.server_
@@ -656,7 +651,7 @@ namespace minimaltcpip
         switch (state_)
         {
         case client_state::SELECTING:
-            if ((message.type_ == dhcp_message::message_type::OFFER) && is_usable(message.your_address_) && !message.server_identifier_.is_unspecified())
+            if ((message.type_ == dhcp_message::message_type::OFFER) && message.your_address_.is_assignable_host() && !message.server_identifier_.is_unspecified())
             {
                 statistics_.offers_++;
                 offered_ip_address_ = message.your_address_;

@@ -13,16 +13,18 @@ namespace minimaltcpip
     {
     }
 
-    bool ipv4_output::is_sendable_destination(ipv4_address destination, bool broadcasts) const noexcept
+    bool ipv4_output::is_sendable(ipv4_address destination, destinations allowed) const noexcept
     {
-        if (destination.is_unspecified() || destination.is_multicast() || ((destination.value() >> 24) == 127))
-        {
-            return false;
-        }
+        const bool broadcasts = (allowed == destinations::HOSTS_AND_BROADCASTS);
 
         if (destination.is_broadcast())
         {
             return broadcasts;
+        }
+
+        if (!destination.is_assignable_host())
+        {
+            return false;
         }
 
         for (const ipv4_link &link : links_)
@@ -39,7 +41,7 @@ namespace minimaltcpip
                 return broadcasts;
             }
 
-            if ((destination == configuration.ip_address_) || destination.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_))
+            if (!destination.is_another_host_from(configuration.ip_address_, configuration.prefix_length_))
             {
                 return false;
             }
@@ -48,8 +50,13 @@ namespace minimaltcpip
         return true;
     }
 
-    ipv4_output::route_result ipv4_output::route(ipv4_address destination) const noexcept
+    ipv4_output::route_result ipv4_output::route(ipv4_address destination, destinations allowed) const noexcept
     {
+        if (!is_sendable(destination, allowed))
+        {
+            return minstd::unexpected(send_result_code::BAD_DESTINATION);
+        }
+
         for (uint32_t i = 0; i < MAX_LINKS; i++)
         {
             const ipv4_link &candidate = links_[i];
@@ -71,26 +78,31 @@ namespace minimaltcpip
             }
         }
 
-        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        return minstd::unexpected(send_result_code::NO_ROUTE);
     }
 
     ipv4_output::route_result ipv4_output::route_from(uint32_t link, ipv4_address destination) const noexcept
     {
         const interface_configuration &configuration = links_[link].config_;
 
-        if (configuration.ip_address_.is_unspecified())
+        if (!is_sendable(destination, destinations::HOSTS))
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(send_result_code::BAD_DESTINATION);
         }
 
-        if (destination.is_broadcast() || destination.in_subnet(configuration.ip_address_, configuration.prefix_length_))
+        if (configuration.ip_address_.is_unspecified())
+        {
+            return minstd::unexpected(send_result_code::NO_ROUTE);
+        }
+
+        if (destination.in_subnet(configuration.ip_address_, configuration.prefix_length_))
         {
             return route_entry(link, destination);
         }
 
         if (configuration.gateway_ip_address_.is_unspecified())
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(send_result_code::NO_ROUTE);
         }
 
         return route_entry(link, gateway_for(link, destination));
@@ -147,10 +159,7 @@ namespace minimaltcpip
         }
         else
         {
-            sent = hold(way, datagram, now_ms, owner);
-
-            //  Even with no room to hold it: a later datagram may find the hop resolved.
-
+            hold(way, datagram, now_ms, owner);
             resolve_hop(way, now_ms);
         }
 
@@ -260,7 +269,7 @@ namespace minimaltcpip
         {
             if (held.used_ && (now_ms >= held.expires_ms_))
             {
-                drop_held(route_entry(held.link_, held.next_hop_), send_failure::UNRESOLVED);
+                drop(held, send_failure::UNRESOLVED);
             }
         }
     }
@@ -333,45 +342,104 @@ namespace minimaltcpip
         send_frame(link, packet.to_frame());
     }
 
-    minstd::simple_result ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
+    bool ipv4_output::waits_for(const held_datagram &held, const route_entry &way) noexcept
     {
+        return held.used_ && (route_entry(held.link_, held.next_hop_) == way);
+    }
+
+    ipv4_output::held_result ipv4_output::oldest_for(const route_entry &way) noexcept
+    {
+        held_result oldest = minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+
         for (held_datagram &held : held_)
         {
-            if (!held.used_)
+            if (waits_for(held, way) && (!oldest || (held.sequence_ < oldest->sequence_)))
             {
-                held.used_ = true;
-                held.link_ = way.link();
-                held.next_hop_ = way.next_hop();
-                held.expires_ms_ = now_ms + HOLD_MS;
-                held.owner_ = owner;
-                held.datagram_ = datagram;
-                return {};
+                oldest = held_result(held);
             }
         }
 
-        statistics_.increment(stack_counters::HELD_FRAMES_DROPPED);
-
-        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        return oldest;
     }
 
-    //  The hop has just resolved, so each goes straight out, unless the MTU shrank while it was held.
+    //  With none free, the oldest datagram of the hop with the most waiting goes, counting the new one.  So one hop
+    //      can't keep out the others, and each keeps its latest (RFC 1122 2.3.2.2) unless there are more hops than places.
+
+    ipv4_output::held_datagram &ipv4_output::place_for(const route_entry &way) noexcept
+    {
+        uint32_t chosen = 0;
+        uint32_t most = 0;
+
+        for (uint32_t i = 0; i < MAX_HELD_FRAMES; i++)
+        {
+            if (!held_[i].used_)
+            {
+                return held_[i];
+            }
+
+            const route_entry hop(held_[i].link_, held_[i].next_hop_);
+            uint32_t waiting = (hop == way) ? 1 : 0;
+
+            for (uint32_t j = 0; j < MAX_HELD_FRAMES; j++)
+            {
+                waiting += waits_for(held_[j], hop) ? 1 : 0;
+            }
+
+            if ((waiting > most) || ((waiting == most) && (held_[i].sequence_ < held_[chosen].sequence_)))
+            {
+                chosen = i;
+                most = waiting;
+            }
+        }
+
+        return held_[chosen];
+    }
+
+    void ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
+    {
+        held_datagram &place = (owner == NO_OWNER) ? held_[REPLY_PLACE] : place_for(way);
+
+        if (place.used_)
+        {
+            statistics_.increment(stack_counters::HELD_FRAMES_DROPPED);
+
+            if (place.owner_ != owner)
+            {
+                listener_.on_send_failed(place.owner_, send_failure::NOT_SENT);
+            }
+        }
+
+        place.used_ = true;
+        place.sequence_ = next_sequence_++;
+        place.link_ = way.link();
+        place.next_hop_ = way.next_hop();
+        place.expires_ms_ = now_ms + HOLD_MS;
+        place.owner_ = owner;
+        place.datagram_ = datagram;
+    }
+
+    //  The hop has just resolved, so each goes straight out, oldest first, unless the MTU shrank while it was held.
 
     void ipv4_output::release(const route_entry &way, uint64_t now_ms)
     {
-        for (held_datagram &held : held_)
+        for (size_t sent = 0; sent < held_.size(); sent++)
         {
-            if (held.used_ && (held.link_ == way.link()) && (held.next_hop_ == way.next_hop()))
+            const held_result oldest = oldest_for(way);
+
+            if (!oldest)
             {
-                const control_block_id owner = held.owner_;
+                return;
+            }
 
-                held.used_ = false;
+            const control_block_id owner = oldest->owner_;
 
-                //  Its owner isn't the one sending it now, so it can be told at once.
+            oldest->used_ = false;
 
-                if (!send(way, held.datagram_, now_ms, owner))
-                {
-                    listener_.on_send_failed(owner, send_failure::NOT_SENT);
-                }
+            //  Its owner isn't the one sending it now, so it can be told at once.
+
+            if (!send(way, oldest->datagram_, now_ms, owner))
+            {
+                listener_.on_send_failed(owner, send_failure::NOT_SENT);
             }
         }
     }
@@ -387,7 +455,7 @@ namespace minimaltcpip
     {
         for (held_datagram &held : held_)
         {
-            if (held.used_ && (held.link_ == way.link()) && (held.next_hop_ == way.next_hop()))
+            if (waits_for(held, way))
             {
                 drop(held, failure);
             }

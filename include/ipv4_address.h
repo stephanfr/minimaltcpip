@@ -79,6 +79,17 @@ namespace minimaltcpip
             return (value_ >> 28) == 0xE;
         }
 
+        //  One a single host can have (RFC 1122 3.2.1.3 and 3.2.2): not in 0.0.0.0/8, loopback or multicast, nor in class
+        //      E, which the limited broadcast is in.  Whether it is a subnet's own address or broadcast depends on the
+        //      prefix: is_network_or_broadcast_of() tells.
+
+        constexpr bool is_assignable_host() const noexcept
+        {
+            const uint32_t first = value_ >> 24;
+
+            return (first != 0) && (first != 127) && (first < 224);
+        }
+
         constexpr bool in_subnet(ipv4_address network, uint32_t prefix_length) const noexcept
         {
             return ((value_ ^ network.value_) & netmask(prefix_length).value_) == 0;
@@ -110,12 +121,19 @@ namespace minimaltcpip
             return is_subnet_broadcast_of(host, prefix_length) || ((prefix_length <= MAX_BROADCAST_PREFIX) && (*this == host.network(prefix_length)));
         }
 
+        //  A host other than 'host', on its subnet or off it.
+
+        constexpr bool is_another_host_from(ipv4_address host, uint32_t prefix_length) const noexcept
+        {
+            return is_assignable_host() && (*this != host) && !is_network_or_broadcast_of(host, prefix_length);
+        }
+
         //  A next hop 'host' can use: another host on its subnet, or for a /32, whose one address is the host's own, any
-        //      other address, reached as a neighbour though off the subnet.  Whether it is unicast is the caller's check.
+        //      other host, reached as a neighbour though off the subnet.
 
         constexpr bool is_gateway_for(ipv4_address host, uint32_t prefix_length) const noexcept
         {
-            return (*this != host) && !is_network_or_broadcast_of(host, prefix_length) && ((prefix_length == 32) || in_subnet(host, prefix_length));
+            return is_another_host_from(host, prefix_length) && ((prefix_length == 32) || in_subnet(host, prefix_length));
         }
 
         constexpr bool operator==(const ipv4_address &other) const noexcept
@@ -128,11 +146,6 @@ namespace minimaltcpip
     private:
         uint32_t value_;
     };
-
-    constexpr bool is_unicast(ipv4_address address) noexcept
-    {
-        return !address.is_unspecified() && !address.is_broadcast() && !address.is_multicast();
-    }
 
     struct ipv4_prefix
     {

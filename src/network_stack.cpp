@@ -145,11 +145,12 @@ namespace minimaltcpip
 
     bool network_stack::bind(network_interface &interface, const configuration &configuration, uint64_t now_ms)
     {
-        if (!is_unicast(configuration.ip_address_) || (configuration.prefix_length_ < MIN_PREFIX) || (configuration.prefix_length_ > MAX_PREFIX) ||
+        if (!configuration.ip_address_.is_assignable_host() || (configuration.prefix_length_ < MIN_PREFIX) || (configuration.prefix_length_ > MAX_PREFIX) ||
             configuration.ip_address_.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_) ||
             (!configuration.gateway_ip_address_.is_unspecified() &&
-             (!is_unicast(configuration.gateway_ip_address_) || !configuration.gateway_ip_address_.is_gateway_for(configuration.ip_address_, configuration.prefix_length_))) ||
-            (!configuration.dns_server_ip_address_.is_unspecified() && !is_unicast(configuration.dns_server_ip_address_)))
+             !configuration.gateway_ip_address_.is_gateway_for(configuration.ip_address_, configuration.prefix_length_)) ||
+            (!configuration.dns_server_ip_address_.is_unspecified() &&
+             !configuration.dns_server_ip_address_.is_another_host_from(configuration.ip_address_, configuration.prefix_length_)))
         {
             return false;
         }
@@ -188,6 +189,8 @@ namespace minimaltcpip
 
     bool network_stack::prepare_release(network_interface &interface, uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         const index_result found = find(interface);
 
         if (!found || !bindings_[*found].dhcp_.has_lease())
@@ -209,6 +212,8 @@ namespace minimaltcpip
 
     bool network_stack::unbind(network_interface &interface, uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         const index_result found = find(interface);
 
         if (!found)
@@ -346,6 +351,8 @@ namespace minimaltcpip
 
     void network_stack::input(network_interface &interface, const ethernet_frame &frame, uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         const index_result found = find(interface);
 
         if (found)
@@ -576,7 +583,7 @@ namespace minimaltcpip
         const ipv4_address destination(quote.be32(16));
         const size_t header_length = (quote[0] & 0x0FU) * 4U;
         const bool about_an_error = (quote[9] == ipv4_header::PROTOCOL_ICMP) && icmp_message::is_error(quote[header_length]);
-        const bool source_is_one_host = is_valid_source(source) && ((source.value() >> 28) != 0xF);
+        const bool source_is_one_host = is_valid_source(source);
 
         //  RFC 1122 3.2.2: never about an error, a broadcast or multicast, or a source that isn't a single host.
 
@@ -615,13 +622,13 @@ namespace minimaltcpip
         const icmp_quote::parse_result quote = icmp_quote::parse(message);
 
         const bool about_us = quote && (quote->source() == configuration.ip_address_) && (packet.destination() == configuration.ip_address_);
-        const route_result way = about_us ? output_.route_from(index, quote->destination()) : route_result(minstd::unexpected(minstd::simple_success_or_failure::FAILURE));
+        const route_result way = about_us ? output_.route_from(index, quote->destination()) : route_result(minstd::unexpected(send_result_code::NO_ROUTE));
 
         const bool from_first_hop = way && (way->next_hop() != quote->destination()) && (packet.source() == way->next_hop());
-        const bool usable_gateway = is_unicast(gateway) && gateway.in_subnet(configuration.ip_address_, configuration.prefix_length_) &&
+        const bool usable_gateway = gateway.in_subnet(configuration.ip_address_, configuration.prefix_length_) &&
                                     gateway.is_gateway_for(configuration.ip_address_, configuration.prefix_length_);
 
-        if (!from_first_hop || !usable_gateway || (message.code() > icmp_message::MAX_REDIRECT_CODE) || !output_.is_sendable_destination(quote->destination(), false))
+        if (!from_first_hop || !usable_gateway || (message.code() > icmp_message::MAX_REDIRECT_CODE))
         {
             increment(counter::ICMP_REDIRECTS_IGNORED);
             return;
@@ -765,6 +772,23 @@ namespace minimaltcpip
         binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, random(), now_ms);
     }
 
+    void network_stack::recheck_links(uint64_t now_ms)
+    {
+        for (uint32_t index = 0; index < MAX_BINDINGS; index++)
+        {
+            if (!links_[index].bound())
+            {
+                continue;
+            }
+
+            if (const uint32_t link_ups = links_[index].nic().link_ups(); link_ups != bindings_[index].link_ups_)
+            {
+                bindings_[index].link_ups_ = link_ups;
+                recheck(index, now_ms);
+            }
+        }
+    }
+
     void network_stack::binding_sender::send_dhcp(byte_view message, const ipv4_endpoints &endpoints)
     {
         const ipv4_datagram datagram = udp_datagram_for(endpoints, stack_.output_.next_identification(),
@@ -776,7 +800,7 @@ namespace minimaltcpip
 
         if (endpoints.destination_.is_broadcast())
         {
-            stack_.output_.send(stack_.output_.broadcast_from(binding_), datagram, now_ms_, ipv4_output::NO_OWNER);
+            stack_.output_.send(stack_.output_.broadcast_from(binding_), datagram, now_ms_, stack_.binding_id(binding_));
             return;
         }
 
@@ -788,7 +812,7 @@ namespace minimaltcpip
             return;
         }
 
-        stack_.output_.send(*way, datagram, now_ms_, ipv4_output::NO_OWNER);
+        stack_.output_.send(*way, datagram, now_ms_, stack_.binding_id(binding_));
     }
 
     minstd::simple_result network_stack::binding_sender::send_arp_probe(ipv4_address address)
@@ -803,12 +827,16 @@ namespace minimaltcpip
 
     control_block_sender::send_result network_stack::owner_sender::send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload)
     {
-        const route_result way = stack_.output_.route(destination.ip_address_);
+        //  Only a socket may broadcast: a lookup's server is one host.
+
+        const route_result way = stack_.output_.route(destination.ip_address_, (owner_.kind_ == control_block_kind::UDP_SOCKET)
+                                                                                   ? ipv4_output::destinations::HOSTS_AND_BROADCASTS
+                                                                                   : ipv4_output::destinations::HOSTS);
 
         if (!way)
         {
             stack_.increment(counter::IP_NO_ROUTE);
-            return minstd::unexpected(send_result_code::NO_ROUTE);
+            return minstd::unexpected(way.result_code());
         }
 
         //  Checked before it is built, which would cut a payload that is too long.
@@ -830,12 +858,14 @@ namespace minimaltcpip
     control_block_sender::send_result network_stack::owner_sender::send_echo_request(ipv4_address destination, const icmp_echo_fields &fields,
                                                                                      size_t payload_length)
     {
-        const route_result way = stack_.output_.route(destination);
+        //  A reply comes from the host the echo was sent to, so a broadcast's could never match.
+
+        const route_result way = stack_.output_.route(destination, ipv4_output::destinations::HOSTS);
 
         if (!way)
         {
             stack_.increment(counter::IP_NO_ROUTE);
-            return minstd::unexpected(send_result_code::NO_ROUTE);
+            return minstd::unexpected(way.result_code());
         }
 
         const ipv4_datagram request = icmp_echo_datagram_for({.source_ = stack_.output_.source_for(*way), .destination_ = destination},
@@ -898,6 +928,8 @@ namespace minimaltcpip
 
     void network_stack::poll(uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         for (uint32_t index = 0; index < MAX_BINDINGS; index++)
         {
             binding_record &binding = bindings_[index];
@@ -905,12 +937,6 @@ namespace minimaltcpip
             if (!links_[index].bound())
             {
                 continue;
-            }
-
-            if (const uint32_t link_ups = links_[index].nic().link_ups(); link_ups != binding.link_ups_)
-            {
-                binding.link_ups_ = link_ups;
-                recheck(index, now_ms);
             }
 
             output_.poll_neighbours(index, now_ms);
@@ -970,6 +996,8 @@ namespace minimaltcpip
                                                                 size_t               payload_length,
                                                                 uint64_t             now_ms )
     {
+        recheck_links(now_ms);
+
         if (payload_length > MAX_ECHO_PAYLOAD)
         {
             return minstd::unexpected(start_echo_result_code::TOO_LONG);
@@ -991,18 +1019,9 @@ namespace minimaltcpip
 
         dispatcher_.bind(dispatch_key::for_echo(identifier), which);
 
-        //  A reply to an echo comes from the host it was sent to, so a broadcast's could never match.
+        owner_sender sender(*this, which, now_ms);
 
-        if (output_.is_sendable_destination(destination, false))
-        {
-            owner_sender sender(*this, which, now_ms);
-
-            apply_step(which, echo.start(sender));
-        }
-        else
-        {
-            apply_step(which, echo.reject_destination());
-        }
+        apply_step(which, echo.start(sender));
 
         return echo_handle(which);
     }
@@ -1024,6 +1043,8 @@ namespace minimaltcpip
 
     network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         if (!lookups_.peek_free())
         {
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
@@ -1143,6 +1164,8 @@ namespace minimaltcpip
     network_stack::send_udp_result network_stack::send_udp(udp_socket_handle which, const udp_endpoint &destination, byte_view payload,
                                                          uint64_t now_ms)
     {
+        recheck_links(now_ms);
+
         const auto socket = sockets_.find(which.id());
 
         if (!socket)
@@ -1160,15 +1183,13 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::TOO_LONG);
         }
 
-        if (!output_.is_sendable_destination(destination.ip_address_, true))
-        {
-            return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
-        }
-
         owner_sender sender(*this, which.id(), now_ms);
 
         switch (sender.send_udp(socket->port(), destination, payload).result_code())
         {
+        case control_block_sender::send_result_code::BAD_DESTINATION:
+            return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
+
         case control_block_sender::send_result_code::NO_ROUTE:
             return minstd::unexpected(send_udp_result_code::NO_ROUTE);
 

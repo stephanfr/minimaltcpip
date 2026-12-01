@@ -328,7 +328,7 @@ namespace minimaltcpip
 
         //  A probe (sender 0.0.0.0) and a claim on our own address teach nothing.
 
-        const bool learn = is_unicast(packet.sender_address()) && (packet.sender_address() != ours.ip_address_) && from_one_host;
+        const bool learn = packet.sender_address().is_assignable_host() && (packet.sender_address() != ours.ip_address_) && from_one_host;
 
         if (for_us && (packet.operation() == arp_packet::REQUEST) && from_one_host)
         {
@@ -351,7 +351,7 @@ namespace minimaltcpip
 
     bool frame_classifier::is_valid_source(const interface_configurations &configurations, ipv4_address source) noexcept
     {
-        if (!is_unicast(source) || ((source.value() >> 24) == 127))
+        if (!source.is_assignable_host())
         {
             return false;
         }
@@ -363,7 +363,7 @@ namespace minimaltcpip
                 continue;
             }
 
-            if ((source == configuration.ip_address_) || source.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_))
+            if (!source.is_another_host_from(configuration.ip_address_, configuration.prefix_length_))
             {
                 return false;
             }

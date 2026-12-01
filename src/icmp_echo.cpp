@@ -22,6 +22,9 @@ namespace minimaltcpip
         case control_block_sender::send_result_code::SUCCESS:
             break;
 
+        case control_block_sender::send_result_code::BAD_DESTINATION:
+            return settle(echo_state::BAD_DESTINATION);
+
         case control_block_sender::send_result_code::NO_ROUTE:
             return settle(echo_state::NO_ROUTE);
 
@@ -31,11 +34,6 @@ namespace minimaltcpip
         }
 
         return {};
-    }
-
-    step icmp_echo::reject_destination()
-    {
-        return settle(echo_state::BAD_DESTINATION);
     }
 
     step icmp_echo::on_input(const echo_input &input, control_block_sender &)

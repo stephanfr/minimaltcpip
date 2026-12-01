@@ -20,6 +20,7 @@ namespace
 
     using Counter = stack_counters;
     using SendCode = ipv4_output::send_result_code;
+    using Destinations = ipv4_output::destinations;
 
     constexpr uint64_t NOW = 1000;
 
@@ -32,6 +33,7 @@ namespace
     const ipv4_address OTHER_GATEWAY(10, 0, 2, 3);
     const ipv4_address NEAR_PEER(10, 0, 2, 50);
     const ipv4_address SILENT(10, 0, 2, 99);
+    const ipv4_address FIRST_NEWER(10, 0, 2, 100);
     const ipv4_address NEAR_BROADCAST(10, 0, 2, 255);
 
     const ipv4_address FAR_ADDRESS(192, 168, 7, 1);
@@ -177,9 +179,14 @@ namespace
             return statistics.value(which);
         }
 
+        ipv4_output::route_result FindRoute(ipv4_address destination) const
+        {
+            return output.route(destination, Destinations::HOSTS_AND_BROADCASTS);
+        }
+
         ipv4_output::route_entry Route(ipv4_address destination) const
         {
-            const ipv4_output::route_result way = output.route(destination);
+            const ipv4_output::route_result way = FindRoute(destination);
 
             CHECK_TRUE(way.has_value());
             return *way;
@@ -215,6 +222,16 @@ namespace
         void Learn(ipv4_address address, uint64_t now = NOW)
         {
             output.learn_neighbour(NEAR, address, PEER_MAC, now, true);
+        }
+
+        //  Enough new resolutions, a little later, to push out every older one.
+
+        void EvictOlderResolutions()
+        {
+            for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
+            {
+                output.resolve_hop(Route(ipv4_address(FIRST_NEWER.value() + i)), NOW + 1);
+            }
         }
 
         void CheckReported(uint32_t index, control_block_id owner, send_failure failure)
@@ -280,44 +297,43 @@ namespace
         links[NEAR].config_ = interface_configuration();
         links[FAR] = ipv4_link();
 
-        CHECK_FALSE(output.route(NEAR_PEER).has_value());
-        CHECK_FALSE(output.route(REMOTE).has_value());
-        CHECK_FALSE(output.route(ipv4_address::broadcast()).has_value());
+        CHECK_FALSE(FindRoute(NEAR_PEER).has_value());
+        CHECK_FALSE(FindRoute(REMOTE).has_value());
+        CHECK_FALSE(FindRoute(ipv4_address::broadcast()).has_value());
         CHECK_FALSE(output.route_from(NEAR, NEAR_PEER).has_value());
 
         //  A configuration left on a free link isn't used.
 
         links[FAR].config_ = FAR_CONFIGURATION;
-        CHECK_FALSE(output.route(FAR_PEER).has_value());
-        CHECK_FALSE(output.route(REMOTE).has_value());
+        CHECK_FALSE(FindRoute(FAR_PEER).has_value());
+        CHECK_FALSE(FindRoute(REMOTE).has_value());
     }
 
     TEST(Ipv4OutputRouteTests, AnOnLinkDestinationIsItsOwnNextHop)
     {
-        CheckRoute(output.route(NEAR_PEER), NEAR, NEAR_PEER);
+        CheckRoute(FindRoute(NEAR_PEER), NEAR, NEAR_PEER);
 
         //  Even past a gateway on an earlier link.
 
-        CheckRoute(output.route(FAR_PEER), FAR, FAR_PEER);
+        CheckRoute(FindRoute(FAR_PEER), FAR, FAR_PEER);
         CHECK_TRUE(output.source_for(Route(FAR_PEER)) == FAR_ADDRESS);
     }
 
     TEST(Ipv4OutputRouteTests, AnOffLinkDestinationGoesToTheFirstGateway)
     {
-        CheckRoute(output.route(REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
 
         links[NEAR].config_.gateway_ip_address_ = ipv4_address();
-        CheckRoute(output.route(REMOTE), FAR, FAR_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), FAR, FAR_GATEWAY);
 
         links[FAR].config_.gateway_ip_address_ = ipv4_address();
-        CHECK_FALSE(output.route(REMOTE).has_value());
+        CHECK_FALSE(FindRoute(REMOTE).has_value());
     }
 
     TEST(Ipv4OutputRouteTests, ARouteFromALinkNeverLeavesByAnother)
     {
         CheckRoute(output.route_from(FAR, FAR_PEER), FAR, FAR_PEER);
         CheckRoute(output.route_from(FAR, NEAR_PEER), FAR, FAR_GATEWAY);
-        CheckRoute(output.route_from(FAR, ipv4_address::broadcast()), FAR, ipv4_address::broadcast());
 
         links[FAR].config_.gateway_ip_address_ = ipv4_address();
         CHECK_FALSE(output.route_from(FAR, NEAR_PEER).has_value());
@@ -325,10 +341,10 @@ namespace
 
     TEST(Ipv4OutputRouteTests, TheLimitedBroadcastNeedsAnAddressOnlyWhenRouted)
     {
-        CheckRoute(output.route(ipv4_address::broadcast()), NEAR, ipv4_address::broadcast());
+        CheckRoute(FindRoute(ipv4_address::broadcast()), NEAR, ipv4_address::broadcast());
 
         links[NEAR].config_ = interface_configuration();
-        CheckRoute(output.route(ipv4_address::broadcast()), FAR, ipv4_address::broadcast());
+        CheckRoute(FindRoute(ipv4_address::broadcast()), FAR, ipv4_address::broadcast());
 
         const ipv4_output::route_entry way = output.broadcast_from(NEAR);
 
@@ -340,16 +356,16 @@ namespace
     {
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
 
-        CheckRoute(output.route(REMOTE), NEAR, OTHER_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
         CheckRoute(output.route_from(NEAR, REMOTE), NEAR, OTHER_GATEWAY);
-        CheckRoute(output.route(OTHER_REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(OTHER_REMOTE), NEAR, NEAR_GATEWAY);
         CheckRoute(output.route_from(FAR, REMOTE), FAR, FAR_GATEWAY);
 
         output.forget_routes(FAR);
-        CheckRoute(output.route(REMOTE), NEAR, OTHER_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
 
         output.forget_routes(NEAR);
-        CheckRoute(output.route(REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
     }
 
     TEST(Ipv4OutputRouteTests, ALearnedRouteExpires)
@@ -357,35 +373,40 @@ namespace
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
 
         output.poll(NOW + route_cache::LIFETIME_MS - 1);
-        CheckRoute(output.route(REMOTE), NEAR, OTHER_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
 
         output.poll(NOW + route_cache::LIFETIME_MS);
-        CheckRoute(output.route(REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
     }
 
-    TEST(Ipv4OutputRouteTests, OnlyAHostThatCanBeReachedIsSendable)
+    TEST(Ipv4OutputRouteTests, ARouteGoesOnlyToAnotherHostOrWhereAllowedToABroadcast)
     {
-        for (const bool broadcasts : {false, true})
+        const auto check = [&](ipv4_address destination, SendCode to_hosts, SendCode with_broadcasts)
         {
-            CHECK_TRUE(output.is_sendable_destination(NEAR_PEER, broadcasts));
-            CHECK_TRUE(output.is_sendable_destination(REMOTE, broadcasts));
+            CheckSent(to_hosts, output.route(destination, Destinations::HOSTS).result_code());
+            CheckSent(to_hosts, output.route_from(NEAR, destination).result_code());
+            CheckSent(with_broadcasts, output.route(destination, Destinations::HOSTS_AND_BROADCASTS).result_code());
+        };
 
-            CHECK_FALSE(output.is_sendable_destination(ipv4_address(), broadcasts));
-            CHECK_FALSE(output.is_sendable_destination(ipv4_address(224, 0, 0, 1), broadcasts));
-            CHECK_FALSE(output.is_sendable_destination(ipv4_address(127, 0, 0, 1), broadcasts));
-            CHECK_FALSE(output.is_sendable_destination(NEAR_ADDRESS, broadcasts));
-            CHECK_FALSE(output.is_sendable_destination(FAR_ADDRESS, broadcasts));
-            CHECK_FALSE(output.is_sendable_destination(ipv4_address(10, 0, 2, 0), broadcasts));
+        check(NEAR_PEER, SendCode::SUCCESS, SendCode::SUCCESS);
+        check(REMOTE, SendCode::SUCCESS, SendCode::SUCCESS);
 
-            CHECK_EQUAL(broadcasts, output.is_sendable_destination(ipv4_address::broadcast(), broadcasts));
-            CHECK_EQUAL(broadcasts, output.is_sendable_destination(NEAR_BROADCAST, broadcasts));
+        for (const ipv4_address &destination : {ipv4_address(), ipv4_address(0, 1, 2, 3), ipv4_address(127, 0, 0, 1), ipv4_address(224, 0, 0, 1),
+                                                ipv4_address(240, 0, 0, 1), NEAR_ADDRESS, FAR_ADDRESS, ipv4_address(10, 0, 2, 0)})
+        {
+            check(destination, SendCode::BAD_DESTINATION, SendCode::BAD_DESTINATION);
+        }
+
+        for (const ipv4_address &destination : {ipv4_address::broadcast(), NEAR_BROADCAST, FAR_ADDRESS.subnet_broadcast(24)})
+        {
+            check(destination, SendCode::BAD_DESTINATION, SendCode::SUCCESS);
         }
 
         //  Once the link is free, its addresses are like any other host's.
 
         links[NEAR].interface_.reset();
-        CHECK_TRUE(output.is_sendable_destination(NEAR_ADDRESS, false));
-        CHECK_TRUE(output.is_sendable_destination(NEAR_BROADCAST, false));
+        CHECK_TRUE(output.route(NEAR_ADDRESS, Destinations::HOSTS).has_value());
+        CHECK_TRUE(output.route(NEAR_BROADCAST, Destinations::HOSTS).has_value());
     }
 
     //  Sending at once
@@ -497,25 +518,95 @@ namespace
         CHECK_EQUAL(4, near_nic.count_);
     }
 
-    TEST(Ipv4OutputHoldTests, WithNoRoomADatagramIsRefusedButItsHopIsStillResolved)
+    TEST(Ipv4OutputHoldTests, RoomIsMadeFromTheHopWithTheMostWaiting)
+    {
+        //  The first datagram is alone in waiting for its hop, so it is never the one to go.
+
+        CheckSent(SendCode::SUCCESS, Send(NEAR_PEER));
+
+        for (uint32_t i = 1; i < ipv4_output::MAX_HELD_FRAMES; i++)
+        {
+            CheckSent(SendCode::SUCCESS, Send(SILENT));
+        }
+
+        CheckSent(SendCode::SUCCESS, Send(FIRST_NEWER, OTHER_OWNER));
+
+        CHECK_EQUAL(1, Count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(1, listener.count_);
+        CheckReported(0, OWNER, send_failure::NOT_SENT);
+
+        //  SILENT's own newer one takes the place of its oldest.  The owner sending it isn't told.
+
+        CheckSent(SendCode::SUCCESS, Send(SILENT));
+
+        CHECK_EQUAL(2, Count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(1, listener.count_);
+
+        //  Each hop kept its latest, and they go out oldest first wherever they were held.
+
+        near_nic.count_ = 0;
+        Learn(NEAR_PEER);
+        Learn(FIRST_NEWER);
+        Learn(SILENT);
+
+        CHECK_EQUAL(ipv4_output::MAX_HELD_FRAMES, near_nic.count_);
+        CheckDatagram(near_nic.frames_[0], PEER_MAC, NEAR_PEER, 1);
+        CheckDatagram(near_nic.frames_[1], PEER_MAC, FIRST_NEWER, ipv4_output::MAX_HELD_FRAMES + 1);
+        CheckDatagram(near_nic.frames_[2], PEER_MAC, SILENT, ipv4_output::MAX_HELD_FRAMES);
+        CheckDatagram(near_nic.frames_[3], PEER_MAC, SILENT, ipv4_output::MAX_HELD_FRAMES + 2);
+    }
+
+    TEST(Ipv4OutputHoldTests, EachHopKeepsItsLatestUntilThereAreMoreHopsThanPlaces)
+    {
+        const auto hop = [](uint32_t index)
+        { return ipv4_address(FIRST_NEWER.value() + index); };
+
+        for (uint32_t i = 0; i < ipv4_output::MAX_HELD_FRAMES; i++)
+        {
+            CheckSent(SendCode::SUCCESS, Send(hop(i)));
+        }
+
+        //  A newer datagram takes the place of its own hop's, not of the oldest.
+
+        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES - 1)));
+        near_nic.count_ = 0;
+        Learn(hop(0));
+        CHECK_EQUAL(1, near_nic.count_);
+
+        //  The next one takes the place that left free.  One hop too many, and the oldest datagram goes.
+
+        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES)));
+        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES + 1)));
+        near_nic.count_ = 0;
+        Learn(hop(1));
+        CHECK_EQUAL(0, near_nic.count_);
+        Learn(hop(ipv4_output::MAX_HELD_FRAMES));
+        CHECK_EQUAL(1, near_nic.count_);
+    }
+
+    TEST(Ipv4OutputHoldTests, OnlyTheLatestReplyIsHeldAndApartFromOurOwn)
     {
         for (uint32_t i = 0; i < ipv4_output::MAX_HELD_FRAMES; i++)
         {
-            CheckSent(SendCode::SUCCESS, Send(NEAR_PEER));
+            CheckSent(SendCode::SUCCESS, Send(SILENT));
         }
 
-        CheckSent(SendCode::NOT_SENT, Send(SILENT));
+        CheckSent(SendCode::SUCCESS, Send(NEAR_PEER, ipv4_output::NO_OWNER));
+        CHECK_EQUAL(0, Count(Counter::HELD_FRAMES_DROPPED));
 
-        CHECK_EQUAL(2, near_nic.count_);
-        CheckArpRequest(near_nic.frames_[1], SILENT);
+        CheckSent(SendCode::SUCCESS, Send(FIRST_NEWER, ipv4_output::NO_OWNER));
         CHECK_EQUAL(1, Count(Counter::HELD_FRAMES_DROPPED));
-        CHECK_EQUAL(0, listener.count_);
 
-        //  Sending the held ones makes room again.
-
+        near_nic.count_ = 0;
         Learn(NEAR_PEER);
-        CheckSent(SendCode::SUCCESS, Send(SILENT));
-        CHECK_EQUAL(1, Count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0, near_nic.count_);
+
+        Learn(FIRST_NEWER);
+        CHECK_EQUAL(1, near_nic.count_);
+        CheckDatagram(near_nic.frames_[0], PEER_MAC, FIRST_NEWER, ipv4_output::MAX_HELD_FRAMES + 2);
+
+        Learn(SILENT);
+        CHECK_EQUAL(1 + ipv4_output::MAX_HELD_FRAMES, near_nic.count_);
     }
 
     TEST(Ipv4OutputHoldTests, EachOwnerIsToldWhenItsHopNeverAnswers)
@@ -550,11 +641,11 @@ namespace
 
         for (uint32_t i = 1; i <= arp_cache::MAX_REQUESTS; i++)
         {
-            CheckRoute(output.route(REMOTE), NEAR, OTHER_GATEWAY);
+            CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
             output.poll_neighbours(NEAR, NOW + i * arp_cache::RETRY_MS);
         }
 
-        CheckRoute(output.route(REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
         CheckReported(0, OWNER, send_failure::UNRESOLVED);
     }
 
@@ -609,16 +700,26 @@ namespace
         CheckReported(1, OTHER_OWNER, send_failure::NOT_SENT);
     }
 
+    TEST(Ipv4OutputHoldTests, ADatagramWhoseResolutionWasEvictedGoesOutWhenItsHopAnswers)
+    {
+        CheckSent(SendCode::SUCCESS, Send(SILENT));
+        EvictOlderResolutions();
+
+        //  The answer takes the place of a neighbour that isn't being resolved.
+
+        Learn(FIRST_NEWER);
+        near_nic.count_ = 0;
+        Learn(SILENT);
+
+        CHECK_EQUAL(1, near_nic.count_);
+        CheckDatagram(near_nic.frames_[0], PEER_MAC, SILENT, 1);
+        CHECK_EQUAL(0, listener.count_);
+    }
+
     TEST(Ipv4OutputHoldTests, ADatagramWhoseResolutionWasEvictedStillExpires)
     {
         CheckSent(SendCode::SUCCESS, Send(SILENT));
-
-        //  Enough newer resolutions to push out SILENT's, the oldest.
-
-        for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
-        {
-            output.resolve_hop(Route(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i))), NOW + 1);
-        }
+        EvictOlderResolutions();
 
         for (uint32_t i = 1; i <= arp_cache::MAX_REQUESTS; i++)
         {
@@ -632,10 +733,16 @@ namespace
         output.poll(NOW + ipv4_output::HOLD_MS - 1);
         CHECK_EQUAL(0, listener.count_);
 
+        //  Each expires by itself: a newer one to the same hop has its own time.
+
+        CheckSent(SendCode::SUCCESS, Send(SILENT, OTHER_OWNER, NOW + ipv4_output::HOLD_MS - 1));
         output.poll(NOW + ipv4_output::HOLD_MS);
         CHECK_EQUAL(1, listener.count_);
         CheckReported(0, OWNER, send_failure::UNRESOLVED);
-        CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+
+        output.poll(NOW + 2 * ipv4_output::HOLD_MS - 1);
+        CHECK_EQUAL(2, listener.count_);
+        CheckReported(1, OTHER_OWNER, send_failure::UNRESOLVED);
     }
 
     //  ARP

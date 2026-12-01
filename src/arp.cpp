@@ -171,15 +171,13 @@ namespace minimaltcpip
             slot.used_ms_ = now_ms;
         }
 
-        const bool was_resolving = (slot.state_ == entry_state::RESOLVING);
-
         slot.state_ = entry_state::RESOLVED;
         slot.ip_address_ = ip_address;
         slot.mac_address_ = mac_address;
         slot.deadline_ms_ = now_ms + LIFETIME_MS;
         slot.requests_ = 0;
 
-        return was_resolving;
+        return true;
     }
 
     bool arp_cache::resolve(ipv4_address address, uint64_t now_ms) noexcept

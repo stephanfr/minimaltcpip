@@ -79,7 +79,10 @@ namespace
         {
             SendCode code_;
             State state_;
-        } failures[] = {{SendCode::NO_ROUTE, State::NO_ROUTE}, {SendCode::TOO_LONG, State::NOT_SENT}, {SendCode::NOT_SENT, State::NOT_SENT}};
+        } failures[] = {{SendCode::BAD_DESTINATION, State::BAD_DESTINATION},
+                        {SendCode::NO_ROUTE, State::NO_ROUTE},
+                        {SendCode::TOO_LONG, State::NOT_SENT},
+                        {SendCode::NOT_SENT, State::NOT_SENT}};
 
         for (const auto &failure : failures)
         {
@@ -107,13 +110,6 @@ namespace
             check_step(failing.on_send_failed(failure.failure_), delivery::ACCEPTED, completion_event::SETTLED);
             CHECK_EQUAL(static_cast<int>(failure.state_), static_cast<int>(failing.status().state_));
         }
-    }
-
-    TEST(IcmpEchoTests, ARejectedDestinationSendsNothing)
-    {
-        check_step(echo.reject_destination(), delivery::ACCEPTED, completion_event::SETTLED);
-        CheckState(State::BAD_DESTINATION);
-        CHECK_EQUAL(0, sender.echoes_sent_);
     }
 
     TEST(IcmpEchoTests, AMatchingReplySettlesIt)
@@ -162,7 +158,6 @@ namespace
         check_step(Reply(), delivery::ACCEPTED, minstd::nullopt);
         check_step(Error(), delivery::ACCEPTED, minstd::nullopt);
         check_step(echo.on_send_failed(send_failure::NOT_SENT), delivery::ACCEPTED, minstd::nullopt);
-        check_step(echo.reject_destination(), delivery::ACCEPTED, minstd::nullopt);
 
         CheckState(State::REPLIED);
         CHECK_TRUE(echo.status().responder_ == DESTINATION);

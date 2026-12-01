@@ -50,6 +50,10 @@ namespace minimaltcpip
 	//      returns what it did as a step, which the stack counts and, if something completed, queues for
 	//      take_completion().  Everything the stack sends goes out through ipv4_output.
 	//
+	//      A link that has come up again may be on another network, so its address, static or leased, goes out of use
+	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
+	//      doesn't matter.
+	//
 	//      It holds its tables and queues inline, some 50 KB: give it static storage, never a task stack.
 
 #ifdef INCLUDE_TEST_HELPERS
@@ -83,6 +87,7 @@ namespace minimaltcpip
 		};
 
 		using route_result = ipv4_output::route_result;
+		using send_result_code = ipv4_output::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 
 		//  What a binding's DHCP client or address claim sends goes out on that binding.
@@ -249,7 +254,7 @@ namespace minimaltcpip
 			NO_SOCKET,
 			BAD_PORT,
 			TOO_LONG,				//  past MAX_UDP_PAYLOAD, or the MTU of the interface it would leave by
-			BAD_DESTINATION,		//  unspecified, multicast, loopback, or one of our addresses or networks
+			BAD_DESTINATION,		//  one no host can have, other than a broadcast, or one of our addresses or networks
 			NO_ROUTE,
 		};
 
@@ -286,10 +291,10 @@ namespace minimaltcpip
 
 		//  Configures an interface, or reconfigures it with an empty ARP cache, stopping any DHCP client on it.  The
 		//      address is used only once ARP finds no other host on it (RFC 5227), up to address_claim::MAX_CHECK_MS
-		//      later; address_status() tells when.  False for a full table, an address that is unspecified, broadcast or
-		//      multicast, the subnet's own address or broadcast, a prefix outside 1-32, a gateway that isn't a unicast
-		//      address on the subnet (any other one for a /32), or a DNS server that isn't unicast.  The stack keeps a
-		//      reference to the interface: it must outlive the binding, so unbind() it before destroying it.
+		//      later; address_status() tells when.  False for a full table, an address no host can have or the subnet's
+		//      own address or broadcast, a prefix outside 1-32, a gateway that isn't another host on the subnet (any
+		//      other host for a /32), or a DNS server that isn't another host.  The stack keeps a reference to the
+		//      interface: it must outlive the binding, so unbind() it before destroying it.
 
 		bool                       bind( network_interface&          interface,
                                          const configuration&        configuration,
@@ -331,8 +336,7 @@ namespace minimaltcpip
                                           const ethernet_frame&        frame,
                                           uint64_t                     now_ms );
 
-		//  Timers: ARP retries and expiry, held datagrams, DHCP and DNS retries and leases.  Also notices the link coming
-		//      up again: the address in use, static or leased, is then out of use until ARP has checked it again.
+		//  Timers: ARP retries and expiry, held datagrams, address checks, DHCP and DNS retries and leases.
 
 		void                       poll( uint64_t        now_ms );
 
@@ -580,5 +584,10 @@ namespace minimaltcpip
 
 		void                       recheck( uint32_t        binding,
                                             uint64_t        now_ms );
+
+		//  Rechecks the address of each link that has come up again.  Every public call that can send from an address in
+		//      use starts with this.
+
+		void                       recheck_links( uint64_t        now_ms );
 	};
 } // namespace minimaltcpip

@@ -150,7 +150,27 @@ namespace
         CHECK_FALSE(HOST.is_network_or_broadcast_of(HOST, 32));
     }
 
-    TEST(IPv4AddressTests, AGatewayIsAnotherHostOnTheSubnetOrAnyOtherAddressForASlash32)
+    TEST(IPv4AddressTests, OnlyAnAddressASingleHostCanHaveIsAssignable)
+    {
+        for (const ipv4_address &address : {ipv4_address(1, 0, 0, 0), ipv4_address(126, 255, 255, 255), ipv4_address(128, 0, 0, 0), ipv4_address(223, 255, 255, 255)})
+        {
+            CHECK_TRUE(address.is_assignable_host());
+        }
+
+        for (const ipv4_address &address : {ipv4_address(), ipv4_address(0, 255, 255, 255), ipv4_address(127, 0, 0, 0), ipv4_address(127, 255, 255, 255),
+                                            ipv4_address(224, 0, 0, 0), ipv4_address(240, 0, 0, 0), ipv4_address::broadcast()})
+        {
+            CHECK_FALSE(address.is_assignable_host());
+            CHECK_FALSE(address.is_another_host_from(HOST, 24));
+        }
+
+        CHECK_TRUE(PEER.is_another_host_from(HOST, 24));
+        CHECK_TRUE(ipv4_address(192, 0, 2, 1).is_another_host_from(HOST, 24));
+        CHECK_FALSE(HOST.is_another_host_from(HOST, 24));
+        CHECK_FALSE(ipv4_address(10, 0, 2, 255).is_another_host_from(HOST, 24));
+    }
+
+    TEST(IPv4AddressTests, AGatewayIsAnotherHostOnTheSubnetOrAnyOtherHostForASlash32)
     {
         CHECK_TRUE(PEER.is_gateway_for(HOST, 24));
         CHECK_FALSE(ipv4_address(10, 0, 3, 1).is_gateway_for(HOST, 24));
@@ -164,6 +184,7 @@ namespace
         CHECK_TRUE(PEER.is_gateway_for(HOST, 32));
         CHECK_TRUE(ipv4_address(192, 0, 2, 1).is_gateway_for(HOST, 32));
         CHECK_FALSE(HOST.is_gateway_for(HOST, 32));
+        CHECK_FALSE(ipv4_address(127, 0, 0, 1).is_gateway_for(HOST, 32));
     }
 
     TEST(InternetChecksumTests, MatchesRfc1071Example)
@@ -432,7 +453,7 @@ namespace
         CHECK_TRUE(cache.update(PEER, PEER_MAC, 20, false));
         CHECK_TRUE(cache.lookup(PEER, 30).has_value());
         CHECK_TRUE(cache.lookup(PEER, 30).value() == PEER_MAC);
-        CHECK_FALSE(cache.update(PEER, PEER_MAC, 40, false));
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, 40, false));
     }
 
     TEST(ArpCacheTests, CreatesOnlyWhenAsked)
@@ -441,7 +462,7 @@ namespace
 
         CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, false));
         CHECK_FALSE(cache.lookup(PEER, 0).has_value());
-        CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, true));
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, 0, true));
         CHECK_TRUE(cache.lookup(PEER, 0).has_value());
     }
 

@@ -1311,6 +1311,17 @@ namespace
         CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(client.state()));
     }
 
+    TEST(DhcpClientTests, OffersOfAnAddressNoHostCanHaveAreIgnored)
+    {
+        client.start(HOST_MAC, 42, 0, sender);
+
+        for (const ipv4_address &address : {ipv4_address(0, 1, 2, 3), ipv4_address(127, 0, 0, 1), ipv4_address(240, 0, 0, 1)})
+        {
+            client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_, address), 0, sender);
+            CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
+        }
+    }
+
     TEST(DhcpClientTests, UnusableAcksAreIgnoredAndBadOptionsDropped)
     {
         client.start(HOST_MAC, 42, 0, sender);
@@ -1325,12 +1336,12 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.input(Reply(dhcp_message::message_type::ACK, xid, OTHER), 0, sender)));
 
-        //  A router off the subnet and a broadcast DNS server are dropped; no mask means the classful one.
+        //  A router off the subnet and a DNS server on its broadcast are dropped; no mask means the classful one.
 
         dhcp_message ack = Reply(dhcp_message::message_type::ACK, xid);
 
         ack.router_ip_address_ = ipv4_address(192, 168, 1, 1);
-        ack.dns_server_ip_address_ = ipv4_address::broadcast();
+        ack.dns_server_ip_address_ = ipv4_address(10, 255, 255, 255);
         ack.subnet_mask_ = ipv4_address();
         CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.input(ack, 0, sender)));
         CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
@@ -2417,6 +2428,26 @@ namespace
         CHECK_EQUAL(2 * address_claim_test_access::PROBE_NUM, stack.count(Counter::ARP_PROBES_SENT));
     }
 
+    TEST(NetworkStackAddressingTests, ALeaseIsNotReleasedFromItsAddressOnceTheLinkHasComeUpAgain)
+    {
+        const uint64_t bound = Lease(0);
+
+        nic.link_up_count++;
+        CHECK_TRUE(stack.prepare_release(nic, bound + 60000));
+        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+
+        const uint64_t again = Lease(bound + 120000);
+
+        nic.link_up_count++;
+        CHECK_TRUE(stack.unbind(nic, again + 60000));
+
+        //  Only the REQUEST that asks to keep the lease, from no address.
+
+        CHECK_TRUE(NextDatagram());
+        CHECK_TRUE(sent.source_.is_unspecified());
+        CHECK_EQUAL(0, nic.Pending());
+    }
+
     TEST(NetworkStackAddressingTests, EachChangeToALeaseChangesTheAddress)
     {
         auto check_address_changed = [&]()
@@ -2591,6 +2622,12 @@ namespace
         stack.poll(renewal);
         CHECK_EQUAL(0, first_bound.Pending());
         CHECK_EQUAL(1, nic.Pending());
+
+        //  The reply to a ping waits too, and doesn't take its place.
+
+        Feed(icmp_echo_datagram_for({.source_ = OTHER, .destination_ = HOST}, 1, {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 1, .sequence_ = 1}, byte_view())
+                 .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC}),
+             renewal);
         nic.taken = nic.count;
 
         const ethernet_frame router_answers = arp_packet{arp_packet_test_access::REPLY, {.sender_mac_address_ = SERVER_MAC,

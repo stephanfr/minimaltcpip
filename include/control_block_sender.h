@@ -25,9 +25,10 @@ namespace minimaltcpip
         enum class send_result_code : uint32_t
         {
             SUCCESS = 0,            //  handed to the interface, or held while ARP resolves the next hop
+            BAD_DESTINATION,        //  not a host that can be sent to, nor a broadcast its sender may use
             NO_ROUTE,
             TOO_LONG,
-            NOT_SENT,               //  the interface refused it, or no room to hold it for ARP
+            NOT_SENT,               //  the interface refused it
         };
 
         using send_result = minstd::status_result<send_result_code>;
@@ -38,6 +39,8 @@ namespace minimaltcpip
             {
             case send_result_code::SUCCESS:
                 return "success";
+            case send_result_code::BAD_DESTINATION:
+                return "bad destination";
             case send_result_code::NO_ROUTE:
                 return "no route";
             case send_result_code::TOO_LONG:

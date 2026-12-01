@@ -71,15 +71,26 @@ namespace minimaltcpip
             return (index < length_) ? data_[index] : 0;
         }
 
-        //  Network byte order (big-endian), at any alignment.
+        //  Network byte order (big-endian), at any alignment.  Past the end is checked first, so adding to the offset
+        //      can't wrap.
 
         constexpr uint16_t be16(size_t offset) const noexcept
         {
+            if (offset >= length_)
+            {
+                return 0;
+            }
+
             return static_cast<uint16_t>((operator[](offset) << 8) | operator[](offset + 1));
         }
 
         constexpr uint32_t be32(size_t offset) const noexcept
         {
+            if (offset >= length_)
+            {
+                return 0;
+            }
+
             return (static_cast<uint32_t>(be16(offset)) << 16) | be16(offset + 2);
         }
 
@@ -220,7 +231,8 @@ namespace minimaltcpip
             }
         }
 
-        //  Rewrites bytes already written, from 'offset'.  What would run past length() is cut off.
+        //  Rewrites bytes already written, from 'offset'.  What would run past length() is cut off.  'bytes' can be this
+        //      buffer's own.
 
         void put(size_t offset, byte_view bytes) noexcept
         {
@@ -231,7 +243,7 @@ namespace minimaltcpip
 
                 if (count > 0)
                 {
-                    memcpy(bytes_.data() + offset, bytes.data(), count);
+                    memmove(bytes_.data() + offset, bytes.data(), count);
                 }
             }
         }

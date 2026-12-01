@@ -4,6 +4,8 @@
 
 #include "dhcp.h"
 
+#include <optional>
+
 #include "net_bytes.h"
 
 namespace minimaltcpip
@@ -58,34 +60,19 @@ namespace minimaltcpip
             bytes.append(4);
             bytes.append_be32(value);
         }
+
+        //  Each is empty for an option of the wrong length.
+
+        minstd::optional<uint32_t> number_in( byte_view      value )
+        {
+            return (value.length() == 4) ? minstd::optional<uint32_t>(value.be32(0)) : minstd::nullopt;
+        }
+
+        minstd::optional<uint32_t> first_number_in( byte_view      list )
+        {
+            return (list.length() % 4 == 0) ? number_in(list.first(4)) : minstd::nullopt;
+        }
     } // namespace
-
-    void take_single_ipv4_option(byte_view value, bool &seen, ipv4_address &address)
-    {
-        if (!seen && value.length() == 4)
-        {
-            address = ipv4_address(value.be32(0));
-            seen = true;
-        }
-    }
-
-    void take_ipv4_list_option(byte_view value, bool &seen, ipv4_address &address)
-    {
-        if (!seen && value.length() >= 4 && value.length() % 4 == 0)
-        {
-            address = ipv4_address(value.be32(0));
-            seen = true;
-        }
-    }
-
-    void take_seconds_option(byte_view value, bool &seen, uint32_t &seconds)
-    {
-        if (!seen && value.length() == 4)
-        {
-            seconds = value.be32(0);
-            seen = true;
-        }
-    }
 
     dhcp_message::parse_result dhcp_message::parse(byte_view data) noexcept
     {
@@ -116,16 +103,16 @@ namespace minimaltcpip
         message.your_address_ = ipv4_address(data.be32(16));
         message.client_hardware_ = mac_address(data.subview(CHADDR_OFFSET));
 
-        //  The first instance of each option counts.
+        //  The first instance of each option that is the right length counts.
 
-        bool seen_mask = false;
-        bool seen_router = false;
-        bool seen_dns = false;
-        bool seen_server = false;
-        bool seen_requested = false;
-        bool seen_lease = false;
-        bool seen_renewal = false;
-        bool seen_rebinding = false;
+        minstd::optional<uint32_t> mask;
+        minstd::optional<uint32_t> router;
+        minstd::optional<uint32_t> dns_server;
+        minstd::optional<uint32_t> server;
+        minstd::optional<uint32_t> requested;
+        minstd::optional<uint32_t> lease;
+        minstd::optional<uint32_t> renewal;
+        minstd::optional<uint32_t> rebinding;
 
         for (size_t offset = MIN_SIZE; offset < length;)
         {
@@ -160,35 +147,35 @@ namespace minimaltcpip
                     break;
 
                 case dhcp_option::OPTION_SUBNET_MASK:
-                    take_single_ipv4_option(value, seen_mask, message.subnet_mask_);
+                    mask = mask ? mask : number_in(value);
                     break;
 
                 case dhcp_option::OPTION_ROUTER:
-                    take_ipv4_list_option(value, seen_router, message.router_ip_address_);
+                    router = router ? router : first_number_in(value);
                     break;
 
                 case dhcp_option::OPTION_DNS_SERVER:
-                    take_ipv4_list_option(value, seen_dns, message.dns_server_ip_address_);
+                    dns_server = dns_server ? dns_server : first_number_in(value);
                     break;
 
                 case dhcp_option::OPTION_SERVER_IDENTIFIER:
-                    take_single_ipv4_option(value, seen_server, message.server_identifier_);
+                    server = server ? server : number_in(value);
                     break;
 
                 case dhcp_option::OPTION_REQUESTED_ADDRESS:
-                    take_single_ipv4_option(value, seen_requested, message.requested_ip_address_);
+                    requested = requested ? requested : number_in(value);
                     break;
 
                 case dhcp_option::OPTION_LEASE_TIME:
-                    take_seconds_option(value, seen_lease, message.lease_seconds_);
+                    lease = lease ? lease : number_in(value);
                     break;
 
                 case dhcp_option::OPTION_RENEWAL_TIME:
-                    take_seconds_option(value, seen_renewal, message.renewal_seconds_);
+                    renewal = renewal ? renewal : number_in(value);
                     break;
 
                 case dhcp_option::OPTION_REBINDING_TIME:
-                    take_seconds_option(value, seen_rebinding, message.rebinding_seconds_);
+                    rebinding = rebinding ? rebinding : number_in(value);
                     break;
 
                 default:
@@ -202,6 +189,15 @@ namespace minimaltcpip
         {
             return minstd::unexpected(parse_result_code::NO_MESSAGE_TYPE);
         }
+
+        message.subnet_mask_ = ipv4_address(mask.value_or(0U));
+        message.router_ip_address_ = ipv4_address(router.value_or(0U));
+        message.dns_server_ip_address_ = ipv4_address(dns_server.value_or(0U));
+        message.server_identifier_ = ipv4_address(server.value_or(0U));
+        message.requested_ip_address_ = ipv4_address(requested.value_or(0U));
+        message.lease_seconds_ = lease.value_or(0U);
+        message.renewal_seconds_ = renewal.value_or(0U);
+        message.rebinding_seconds_ = rebinding.value_or(0U);
 
         return message;
     }

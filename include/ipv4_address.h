@@ -46,16 +46,22 @@ namespace minimaltcpip
             return ipv4_address(0xFFFFFFFFU);
         }
 
+        static constexpr ipv4_address loopback() noexcept
+        {
+            return ipv4_address(127, 0, 0, 1);
+        }
+
         static constexpr ipv4_address netmask(uint32_t prefix_length) noexcept
         {
             return ipv4_address((prefix_length == 0) ? 0 : (prefix_length >= 32) ? 0xFFFFFFFFU : ~((1U << (32 - prefix_length)) - 1));
         }
 
-        //  Dotted decimal, exactly four parts of 0-255 with nothing after them.
+        //  Dotted decimal, exactly four parts of 0-255 with nothing after them, and no leading zeros, which some parsers
+        //      read as octal.
 
         static parse_result from_string(minstd::string_view text) noexcept;
 
-        //  "a.b.c.d/n" with n of 0-32.
+        //  "a.b.c.d/n" with n of 0-32, and no leading zeros.
 
         static prefix_parse_result from_prefix_string(minstd::string_view text) noexcept;
 

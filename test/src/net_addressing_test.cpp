@@ -650,6 +650,56 @@ namespace
         CHECK_TRUE(parsed->router_ip_address_ == SERVER);
     }
 
+    TEST(DhcpMessageTests, AnOptionOfTheWrongLengthIsPassedOverForTheNextInstance)
+    {
+        const dhcp_message::message_buffer reply = Reply(dhcp_message::message_type::ACK, 1).to_bytes();
+        byte_buffer<dhcp_message_test_access::MAX_SIZE> message(reply.view().first(dhcp_message_test_access::MIN_SIZE));
+
+        const auto append = [&](dhcp_option option, uint8_t length, uint32_t value)
+        {
+            message.append(static_cast<uint8_t>(option));
+            message.append(length);
+            message.append_be32(value);
+            message.append_zeros(length - 4);
+        };
+
+        message.append(static_cast<uint8_t>(dhcp_option::OPTION_MESSAGE_TYPE));
+        message.append(1);
+        message.append(static_cast<uint8_t>(dhcp_message::message_type::ACK));
+
+        //  Each too long by one, then right, then right again.  A list's first address counts.
+
+        for (const dhcp_option option : {dhcp_option::OPTION_SUBNET_MASK, dhcp_option::OPTION_ROUTER, dhcp_option::OPTION_DNS_SERVER,
+                                         dhcp_option::OPTION_SERVER_IDENTIFIER, dhcp_option::OPTION_REQUESTED_ADDRESS, dhcp_option::OPTION_LEASE_TIME,
+                                         dhcp_option::OPTION_RENEWAL_TIME, dhcp_option::OPTION_REBINDING_TIME})
+        {
+            const bool is_list = (option == dhcp_option::OPTION_ROUTER) || (option == dhcp_option::OPTION_DNS_SERVER);
+            const uint32_t code = static_cast<uint32_t>(option);
+
+            append(option, 5, 1000 + code);
+            append(option, is_list ? 8 : 4, 2000 + code);
+            append(option, 4, 3000 + code);
+        }
+
+        message.append(static_cast<uint8_t>(dhcp_option::OPTION_END));
+
+        const dhcp_message::parse_result parsed = dhcp_message::parse(message.view());
+
+        CHECK_TRUE(parsed.has_value());
+
+        const auto right = [](dhcp_option option)
+        { return 2000 + static_cast<uint32_t>(option); };
+
+        CHECK_EQUAL(right(dhcp_option::OPTION_SUBNET_MASK), parsed->subnet_mask_.value());
+        CHECK_EQUAL(right(dhcp_option::OPTION_ROUTER), parsed->router_ip_address_.value());
+        CHECK_EQUAL(right(dhcp_option::OPTION_DNS_SERVER), parsed->dns_server_ip_address_.value());
+        CHECK_EQUAL(right(dhcp_option::OPTION_SERVER_IDENTIFIER), parsed->server_identifier_.value());
+        CHECK_EQUAL(right(dhcp_option::OPTION_REQUESTED_ADDRESS), parsed->requested_ip_address_.value());
+        CHECK_EQUAL(right(dhcp_option::OPTION_LEASE_TIME), parsed->lease_seconds_);
+        CHECK_EQUAL(right(dhcp_option::OPTION_RENEWAL_TIME), parsed->renewal_seconds_);
+        CHECK_EQUAL(right(dhcp_option::OPTION_REBINDING_TIME), parsed->rebinding_seconds_);
+    }
+
     TEST(DhcpMessageTests, PrefixLengthComesOnlyFromContiguousMasks)
     {
         CHECK_EQUAL(8, prefix_length_of(ipv4_address(255, 0, 0, 0)));
@@ -2182,6 +2232,35 @@ namespace
         CHECK_EQUAL(30, answer->ttl_seconds());
     }
 
+    TEST(DnsMessageTests, AddressesNoHostCanHaveArePassedOver)
+    {
+        for (const ipv4_address &unusable : {ipv4_address(), ipv4_address(127, 0, 0, 1), ipv4_address(224, 0, 0, 1), ipv4_address::broadcast()})
+        {
+            dns_message data = DnsResponse(7, "peer.tnic", true, unusable, 5);
+
+            CHECK_PARSE_ERROR(dns_response::parse_result_code::NO_ADDRESS, dns_response::parse(data.bytes(), 7, Name("peer.tnic")));
+
+            //  A usable one after it, with a TTL of its own.
+
+            const size_t second = data.length();
+
+            data.set_be16(6, 2);
+            data.set_be16(second, 0xC00C);
+            data.set_be16(second + 2, 1);
+            data.set_be16(second + 4, 1);
+            data.set_be32(second + 6, 60);
+            data.set_be16(second + 10, 4);
+            data.set_be32(second + 12, OTHER.value());
+            data.set_length(second + 16);
+
+            const dns_response::parse_result answer = dns_response::parse(data.bytes(), 7, Name("peer.tnic"));
+
+            CHECK_TRUE(answer.has_value());
+            CHECK_TRUE(answer->address() == OTHER);
+            CHECK_EQUAL(60, answer->ttl_seconds());
+        }
+    }
+
     TEST(DnsMessageTests, ErrorsAndEmptyAnswersAreReported)
     {
         const dns_name nowhere = Name("nowhere.tnic");
@@ -2926,6 +3005,33 @@ namespace
         CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
     }
 
+    TEST(NetworkStackAddressingTests, ADhcpMessageWithNoRouteIsNotCountedAsSent)
+    {
+        CHECK_TRUE(stack.start_dhcp(nic, 0));
+        CHECK_TRUE(NextDatagram());
+        CHECK_EQUAL(1, stack.count(Counter::UDP_SENT));
+
+        //  A server off the subnet, and no router to reach it by.
+
+        const uint32_t xid = dhcp_message::parse(sent.udp_->payload())->xid_;
+
+        for (const dhcp_message::message_type type : {dhcp_message::message_type::OFFER, dhcp_message::message_type::ACK})
+        {
+            dhcp_message reply = Reply(type, xid);
+
+            reply.server_identifier_ = ipv4_address(203, 0, 113, 5);
+            reply.router_ip_address_ = ipv4_address();
+            Feed(DhcpFrame(reply, ipv4_address::broadcast()), 0);
+        }
+
+        stack.poll(Checked(0) + address_claim_test_access::ANNOUNCE_INTERVAL_MS);
+
+        const counter_values before = counter_snapshot(stack);
+
+        stack.poll(stack.dhcp(nic)->lease_.renew_ms_);
+        check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE});
+    }
+
     TEST(NetworkStackAddressingTests, AReleaseFindsTheServerWithArpBeforeGoingOut)
     {
         const uint64_t forgotten = Lease(0) + arp_cache_test_access::LIFETIME_MS + address_claim_test_access::ANNOUNCE_INTERVAL_MS + 1;
@@ -3567,6 +3673,42 @@ namespace
         }
 
         CHECK_FALSE(stack.start_lookup("x.tnic", 0).has_value());
+    }
+
+    TEST(NetworkStackAddressingTests, LocalhostIsLoopbackAndNeverAskedFor)
+    {
+        const auto check_local = [&]()
+        {
+            for (const minstd::string_view &name : {minstd::string_view("localhost"), minstd::string_view("App.LOCALHOST.")})
+            {
+                const network_stack::lookup_handle lookup = Started(stack.start_lookup(name, 0));
+
+                CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(stack.lookup(lookup).state_));
+                CHECK_TRUE(stack.lookup(lookup).ip_address_ == ipv4_address(127, 0, 0, 1));
+                CHECK_FALSE(stack.lookup(lookup).cached_);
+                CHECK_EQUAL(0, stack.lookup(lookup).queries_);
+                stack.finish_lookup(lookup);
+            }
+
+            CHECK_EQUAL(0, nic.Pending());
+        };
+
+        //  Even with no server to ask.
+
+        check_local();
+        Configure();
+        check_local();
+
+        //  Names that only look like it are asked for.
+
+        for (const minstd::string_view &name : {minstd::string_view("localhost.tnic"), minstd::string_view("notlocalhost")})
+        {
+            const network_stack::lookup_handle lookup = Started(stack.start_lookup(name, 0));
+
+            CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(stack.lookup(lookup).state_));
+            CHECK_TRUE(NextDatagram());
+            stack.finish_lookup(lookup);
+        }
     }
 
     TEST(NetworkStackAddressingTests, SocketsQueueTheirDatagramsAndDropTheRest)

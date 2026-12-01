@@ -29,7 +29,7 @@ namespace minimaltcpip
         }
     } // namespace
 
-    const mac_address mac_address::NULL_ADDRESS;
+    constinit const mac_address mac_address::NULL_ADDRESS;
 
     mac_address::parse_result mac_address::from_string(minstd::string_view text) noexcept
     {

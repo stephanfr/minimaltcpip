@@ -181,6 +181,21 @@ namespace minimaltcpip
         return name;
     }
 
+    bool dns_name::is_localhost() const noexcept
+    {
+        const minstd::string_view localhost("localhost");
+        const minstd::string_view name(text_);
+
+        if (name.length() < localhost.length())
+        {
+            return false;
+        }
+
+        const size_t start = name.length() - localhost.length();
+
+        return (name.substr(start) == localhost) && ((start == 0) || (name[start - 1] == '.'));
+    }
+
     minstd::string_view dns_name::to_string(parse_result_code code) noexcept
     {
         switch (code)
@@ -329,13 +344,21 @@ namespace minimaltcpip
                     continue;
                 }
 
+                const bool is_address = (type == TYPE_A) && (data_length == 4);
+                const ipv4_address address(message.be32(record_data));
+
+                if (is_address && !address.is_assignable_host())
+                {
+                    continue;
+                }
+
                 ttl = (record_ttl < ttl) ? record_ttl : ttl;
 
-                if ((type == TYPE_A) && (data_length == 4))
+                if (is_address)
                 {
                     dns_response response;
 
-                    response.ip_address_ = ipv4_address(message.be32(record_data));
+                    response.ip_address_ = address;
                     response.ttl_seconds_ = ttl;
                     return response;
                 }

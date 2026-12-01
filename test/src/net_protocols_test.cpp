@@ -61,7 +61,6 @@ namespace
         CHECK_EQUAL(0x0A00020FU, ipv4_address::from_string("10.0.2.15").value().value());
         CHECK_TRUE(ipv4_address::from_string("255.255.255.255").value().is_broadcast());
         CHECK_TRUE(ipv4_address::from_string("0.0.0.0").value().is_unspecified());
-        CHECK_EQUAL(0x01020304U, ipv4_address::from_string("001.002.003.004").value().value());
         CHECK_EQUAL(static_cast<int>(minstd::simple_success_or_failure::SUCCESS),
                     static_cast<int>(ipv4_address::from_string("10.0.2.15").result_code()));
     }
@@ -83,6 +82,12 @@ namespace
         CHECK_FALSE(ipv4_address::from_string("10.0.2.15 "));
         CHECK_FALSE(ipv4_address::from_string("-1.0.2.15"));
         CHECK_FALSE(ipv4_address::from_string("a.b.c.d"));
+
+        //  A leading zero: some parsers read what follows as octal.
+
+        CHECK_FALSE(ipv4_address::from_string("010.0.2.15"));
+        CHECK_FALSE(ipv4_address::from_string("10.0.2.015"));
+        CHECK_FALSE(ipv4_address::from_string("10.00.2.15"));
         CHECK_EQUAL(static_cast<int>(minstd::simple_success_or_failure::FAILURE),
                     static_cast<int>(ipv4_address::from_string("a.b.c.d").result_code()));
     }
@@ -101,6 +106,7 @@ namespace
         CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/"));
         CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/33"));
         CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/24x"));
+        CHECK_FALSE(ipv4_address::from_prefix_string("10.0.2.15/024"));
     }
 
     TEST(IPv4AddressTests, FormatsAsDottedDecimal)
@@ -258,6 +264,15 @@ namespace
         CHECK_EQUAL(0x12345678U, view.be32(0));
         CHECK_EQUAL(0x56780000U, view.be32(2));
         CHECK_EQUAL(0U, byte_view().be32(0));
+
+        //  Nor does an offset so large that it wraps reach the start again.
+
+        CHECK_EQUAL(0, view.be16(SIZE_MAX));
+
+        for (size_t back = 0; back < 4; back++)
+        {
+            CHECK_EQUAL(0U, view.be32(SIZE_MAX - back));
+        }
     }
 
     TEST(ByteViewTests, SubviewsNeverReachPastTheView)
@@ -316,6 +331,25 @@ namespace
 
         CHECK_EQUAL(4U, buffer.length());
         CHECK_TRUE(buffer.view() == byte_view(expected));
+    }
+
+    TEST(ByteBufferTests, PutCanMoveABuffersOwnBytes)
+    {
+        byte_buffer<32> buffer;
+
+        for (uint8_t i = 0; i < 32; i++)
+        {
+            buffer.append(i);
+        }
+
+        buffer.put(1, buffer.view());
+
+        CHECK_EQUAL(0, buffer.view()[0]);
+
+        for (uint8_t i = 1; i < 32; i++)
+        {
+            CHECK_EQUAL(i - 1, buffer.view()[i]);
+        }
     }
 
     TEST(ByteBufferTests, CopiesCarryTheBytesInUse)

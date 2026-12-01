@@ -39,10 +39,11 @@ namespace minimaltcpip
                 return position_ >= text_.length();
             }
 
-            //  A decimal of 0-'maximum', at most three digits.
+            //  A decimal of 0-'maximum', at most three digits, with no leading zero.
 
             minstd::value_result<minstd::simple_success_or_failure, uint32_t> decimal(uint32_t maximum) noexcept
             {
+                const bool starts_with_zero = (peek() == '0');
                 uint32_t value = 0;
                 uint32_t digits = 0;
 
@@ -57,7 +58,7 @@ namespace minimaltcpip
                     position_++;
                 }
 
-                if ((digits == 0) || (value > maximum))
+                if ((digits == 0) || (starts_with_zero && (digits > 1)) || (value > maximum))
                 {
                     return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
                 }

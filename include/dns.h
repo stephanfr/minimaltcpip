@@ -70,6 +70,10 @@ namespace minimaltcpip
             return text_.empty();
         }
 
+        //  "localhost", or any name under it.
+
+        bool is_localhost() const noexcept;
+
         bool operator==(const dns_name &other) const noexcept
         {
             return text_ == other.text_;
@@ -121,7 +125,7 @@ namespace minimaltcpip
         enum class parse_result_code : uint32_t
         {
             SUCCESS = 0,
-            NO_ADDRESS,    //  the name doesn't exist, or has no A record
+            NO_ADDRESS,    //  the name doesn't exist, or has no A record with an address a host can have
             SERVER_FAILED, //  any other error the server reported
             TRUNCATED,     //  cut to fit UDP, so not to be used (RFC 2181 9), and this resolver has no TCP
             NOT_OURS,      //  not a response to our query: id, question or flags differ

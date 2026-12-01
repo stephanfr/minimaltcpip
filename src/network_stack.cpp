@@ -791,20 +791,10 @@ namespace minimaltcpip
 
     void network_stack::binding_sender::send_dhcp(byte_view message, const ipv4_endpoints &endpoints)
     {
-        const ipv4_datagram datagram = udp_datagram_for(endpoints, stack_.output_.next_identification(),
-                                                        {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
+        //  A broadcast needs no route: it goes out of this binding.
 
-        stack_.increment(counter::UDP_SENT);
-
-        //  A broadcast has no route: it goes out of this binding.
-
-        if (endpoints.destination_.is_broadcast())
-        {
-            stack_.output_.send(stack_.output_.broadcast_from(binding_), datagram, now_ms_, stack_.binding_id(binding_));
-            return;
-        }
-
-        const route_result way = stack_.output_.route_from(binding_, endpoints.destination_);
+        const route_result way = endpoints.destination_.is_broadcast() ? route_result(stack_.output_.broadcast_from(binding_))
+                                                                       : stack_.output_.route_from(binding_, endpoints.destination_);
 
         if (!way)
         {
@@ -812,6 +802,10 @@ namespace minimaltcpip
             return;
         }
 
+        const ipv4_datagram datagram = udp_datagram_for(endpoints, stack_.output_.next_identification(),
+                                                        {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
+
+        stack_.increment(counter::UDP_SENT);
         stack_.output_.send(*way, datagram, now_ms_, stack_.binding_id(binding_));
     }
 
@@ -1068,9 +1062,9 @@ namespace minimaltcpip
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        const auto settled = [&](lookup_state state, const minstd::optional<ipv4_address> &cached = minstd::nullopt)
+        const auto settled = [&](const lookup_status &status)
         {
-            const control_block_id which = *lookups_.allocate(state, cached);
+            const control_block_id which = *lookups_.allocate(status);
 
             apply_step(which, step{.event_ = completion_event::SETTLED});
 
@@ -1081,14 +1075,21 @@ namespace minimaltcpip
 
         if (!parsed)
         {
-            return settled(lookup_state::BAD_NAME);
+            return settled({.state_ = lookup_state::BAD_NAME});
+        }
+
+        //  Never sent to a server (RFC 6761 6.3).
+
+        if (parsed->is_localhost())
+        {
+            return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = ipv4_address::loopback()});
         }
 
         const minstd::optional<dns_source> source = find_dns_source();
 
         if (!source)
         {
-            return settled(lookup_state::NO_SERVER);
+            return settled({.state_ = lookup_state::NO_SERVER});
         }
 
         dns_cache_.use_source(*source);
@@ -1096,7 +1097,7 @@ namespace minimaltcpip
         if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now_ms))
         {
             increment(counter::DNS_CACHE_HITS);
-            return settled(lookup_state::RESOLVED, *cached);
+            return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = *cached, .cached_ = true});
         }
 
         const uint16_t id = static_cast<uint16_t>(random() >> 48);

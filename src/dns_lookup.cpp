@@ -15,15 +15,9 @@ namespace minimaltcpip
         status_.state_ = lookup_state::WAITING;
     }
 
-    dns_lookup::dns_lookup(lookup_state settled, const minstd::optional<ipv4_address> &cached) noexcept
+    dns_lookup::dns_lookup(const lookup_status &settled) noexcept
+        : status_(settled)
     {
-        status_.state_ = settled;
-
-        if (cached)
-        {
-            status_.ip_address_ = *cached;
-            status_.cached_ = true;
-        }
     }
 
     step dns_lookup::start(uint64_t now_ms, control_block_sender &sender)

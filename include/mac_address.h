@@ -29,7 +29,7 @@ namespace minimaltcpip
 
         using string_type = minstd::fixed_string<STRING_LENGTH>;
 
-        mac_address() noexcept
+        constexpr mac_address() noexcept
             : ip_address_{0, 0, 0, 0, 0, 0}
         {
         }

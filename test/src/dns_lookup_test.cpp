@@ -240,8 +240,8 @@ namespace
 
     TEST(DnsLookupTests, OneSettledFromTheStartHasNoPortDeadlineOrResult)
     {
-        const dns_lookup cached(State::RESOLVED, ANSWER);
-        const dns_lookup bad_name(State::BAD_NAME);
+        const dns_lookup cached({.state_ = State::RESOLVED, .ip_address_ = ANSWER, .cached_ = true});
+        const dns_lookup bad_name({.state_ = State::BAD_NAME});
 
         CHECK_EQUAL(static_cast<int>(State::RESOLVED), static_cast<int>(cached.status().state_));
         CHECK_TRUE(cached.status().ip_address_ == ANSWER);

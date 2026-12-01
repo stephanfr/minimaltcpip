@@ -358,8 +358,9 @@ namespace minimaltcpip
 		void                       finish_echo( echo_handle        which );
 
 		//  Resolves a name with the DNS server of the first interface that is up and has one, or from what that server
-		//      answered before, unless the interface's address or network may have changed since.  A lookup the cache, a
-		//      bad name or having no server settles is done at once.  Unlike an echo, one sent to a server ends by
+		//      answered before, unless the interface's address or network may have changed since.  localhost, and any name
+		//      under it, is always 127.0.0.1, which nothing can be sent to.  A lookup that localhost, the cache, a bad name
+		//      or having no server settles is done at once.  Unlike an echo, one sent to a server ends by
 		//      itself, TIMED_OUT after dns_lookup::ATTEMPTS queries.  Like an echo, it holds its slot until finish_lookup(), and
 		//      lookup() of a handle that names nothing is FREE.
 

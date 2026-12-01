@@ -21,7 +21,7 @@ namespace minimaltcpip
         FREE = 0,
         WAITING,
         RESOLVED,
-        NOT_FOUND,                  //  no such name, or no address for it
+        NOT_FOUND,                  //  no such name, or no address for it that a host can have
         SERVER_FAILED,
         TRUNCATED,                  //  the answer needs TCP, which this resolver doesn't have
         SERVER_UNREACHABLE,         //  the server answered port or protocol unreachable
@@ -61,9 +61,9 @@ namespace minimaltcpip
 
         dns_lookup( const dns_name &name, const dns_source &source, uint16_t id, uint16_t port ) noexcept;
 
-        //  Settled from the start, with no port: a bad name, no server to ask, or the cached address.
+        //  Settled from the start, with no port: a bad name, no server to ask, or an address known without asking.
 
-        explicit dns_lookup( lookup_state settled, const minstd::optional<ipv4_address> &cached = minstd::nullopt ) noexcept;
+        explicit dns_lookup( const lookup_status &settled ) noexcept;
 
         step                                        start( uint64_t now_ms, control_block_sender &sender );
 

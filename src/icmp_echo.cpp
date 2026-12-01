@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/icmp_echo.h"
+#include "icmp_echo.h"
 
 icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, uint64_t now_ms) noexcept
     : request_(request),

@@ -11,8 +11,8 @@
 
 #include <array>
 
-#include "net/control_block.h"
-#include "net/network_stack.h"
+#include "control_block.h"
+#include "network_stack.h"
 
 using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;
 

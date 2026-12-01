@@ -7,9 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "net/control_block.h"
-#include "net/control_block_sender.h"
-#include "net/ipv4_address.h"
+#include "control_block.h"
+#include "control_block_sender.h"
+#include "ipv4_address.h"
 
 enum class echo_state : uint32_t
 {

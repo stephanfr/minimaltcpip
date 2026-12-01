@@ -11,9 +11,9 @@
 #include <result>
 #include <string_view>
 
-#include "net/arp.h"
-#include "net/ipv4_address.h"
-#include "net/mac_address.h"
+#include "arp.h"
+#include "ipv4_address.h"
+#include "mac_address.h"
 
 //  IPv4 address conflict detection (RFC 5227) for one address on one interface: the address is probed with ARP
 //      before it is used, announced once nobody answers, then defended.  A second claim on it within

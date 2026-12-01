@@ -8,11 +8,11 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "net/ethernet.h"
-#include "net/ipv4.h"
+#include "ethernet.h"
+#include "ipv4.h"
 #include <array>
 
-#include "net/net_bytes.h"
+#include "net_bytes.h"
 
 //  Up to CAPACITY bytes for a test to write at any offset, as a broken or hostile sender would.  Writes past CAPACITY
 //      are dropped; bytes never written read as zero.

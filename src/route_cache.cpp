@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/route_cache.h"
+#include "route_cache.h"
 
 route_cache::gateway_result route_cache::gateway_for(uint32_t link, ipv4_address destination) const noexcept
 {

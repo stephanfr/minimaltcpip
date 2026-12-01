@@ -9,13 +9,13 @@
 
 #include <result>
 
-#include "net/address_claim.h"
-#include "net/arp.h"
-#include "net/ipv4.h"
-#include "net/ipv4_address.h"
-#include "net/mac_address.h"
-#include "net/net_bytes.h"
-#include "net/network_stack_limits.h"
+#include "address_claim.h"
+#include "arp.h"
+#include "ipv4.h"
+#include "ipv4_address.h"
+#include "mac_address.h"
+#include "net_bytes.h"
+#include "network_stack_limits.h"
 
 //  DHCP for IPv4 (RFC 2131, options from RFC 2132): its messages, and a client's state machine.
 

@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/ipv4_output.h"
+#include "ipv4_output.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -12,7 +12,7 @@
 #include <array>
 
 #include "arp_test_access.h"
-#include "net/udp.h"
+#include "udp.h"
 
 namespace
 {

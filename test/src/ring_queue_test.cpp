@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/ring_queue.h"
+#include "ring_queue.h"
 
 #include <stddef.h>
 #include <stdint.h>

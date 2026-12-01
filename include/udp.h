@@ -9,9 +9,9 @@
 
 #include <result>
 
-#include "net/ipv4.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
+#include "ipv4.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
 
 //  UDP (RFC 768) over IPv4.
 

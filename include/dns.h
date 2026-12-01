@@ -12,9 +12,9 @@
 #include <result>
 #include <string_view>
 
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/network_stack_limits.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "network_stack_limits.h"
 
 //  DNS (RFC 1035) for a stub resolver: A queries over UDP, their responses, and a cache.
 

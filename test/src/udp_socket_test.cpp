@@ -5,7 +5,7 @@
 #include "cpputest_support.h"
 
 #include "control_block_test_support.h"
-#include "net/udp_socket.h"
+#include "udp_socket.h"
 
 #include <array>
 #include <stdint.h>

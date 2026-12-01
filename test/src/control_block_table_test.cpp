@@ -5,7 +5,7 @@
 #include "cpputest_support.h"
 
 #include "control_block_table_test_access.h"
-#include "net/control_block_table.h"
+#include "control_block_table.h"
 
 #include <stdint.h>
 

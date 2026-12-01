@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/mac_address.h"
+#include "mac_address.h"
 
 #include <array>
 

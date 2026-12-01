@@ -10,8 +10,8 @@
 #include <array>
 #include <result>
 
-#include "net/ipv4_address.h"
-#include "net/network_stack_limits.h"
+#include "ipv4_address.h"
+#include "network_stack_limits.h"
 
 //  First hops learned from ICMP Redirects, one gateway per destination host on each link (RFC 1122 3.3.1.2).  When full,
 //      a new destination takes the place of the entry that expires first.  Single-threaded, with the time in

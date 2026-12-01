@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/dns_lookup.h"
+#include "dns_lookup.h"
 
 dns_lookup::dns_lookup(const dns_name &name, ipv4_address server, uint16_t id, uint16_t port) noexcept
     : name_(name),

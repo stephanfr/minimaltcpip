@@ -6,7 +6,7 @@
 
 #include "arp_test_access.h"
 #include "frame_editor.h"
-#include "net/frame_classifier.h"
+#include "frame_classifier.h"
 
 #include <array>
 #include <stdint.h>

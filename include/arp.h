@@ -10,10 +10,10 @@
 #include <array>
 #include <result>
 
-#include "net/ethernet.h"
-#include "net/ipv4_address.h"
-#include "net/mac_address.h"
-#include "net/network_stack_limits.h"
+#include "ethernet.h"
+#include "ipv4_address.h"
+#include "mac_address.h"
+#include "network_stack_limits.h"
 
 struct arp_addresses
 {

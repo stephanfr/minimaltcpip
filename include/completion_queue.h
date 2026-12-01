@@ -10,8 +10,8 @@
 #include <result>
 #include <string_view>
 
-#include "net/control_block.h"
-#include "net/ring_queue.h"
+#include "control_block.h"
+#include "ring_queue.h"
 
 //  What changed in the stack, oldest first.  When it is full, new completions are dropped and the next take() says so.
 //      Not thread-safe: the caller serialises every call.

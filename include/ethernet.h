@@ -9,8 +9,8 @@
 
 #include <result>
 
-#include "net/net_bytes.h"
-#include "net/mac_address.h"
+#include "net_bytes.h"
+#include "mac_address.h"
 
 class ethernet_frame;
 

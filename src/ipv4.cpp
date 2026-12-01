@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/ipv4.h"
+#include "ipv4.h"
 
-#include "net/net_bytes.h"
+#include "net_bytes.h"
 
 namespace
 {

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/udp_socket.h"
+#include "udp_socket.h"
 
 step udp_socket::on_input(const udp_input &input, control_block_sender &)
 {

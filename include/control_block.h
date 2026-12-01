@@ -10,10 +10,10 @@
 #include <concepts>
 #include <optional>
 
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/stack_counters.h"
-#include "net/udp.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "stack_counters.h"
+#include "udp.h"
 
 enum class control_block_kind : uint8_t
 {

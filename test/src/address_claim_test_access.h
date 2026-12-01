@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net/address_claim.h"
+#include "address_claim.h"
 
 class address_claim_test_access
 {

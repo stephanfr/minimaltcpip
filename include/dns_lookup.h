@@ -8,11 +8,11 @@
 
 #include <optional>
 
-#include "net/control_block.h"
-#include "net/control_block_sender.h"
-#include "net/dns.h"
-#include "net/ipv4_address.h"
-#include "net/network_stack_limits.h"
+#include "control_block.h"
+#include "control_block_sender.h"
+#include "dns.h"
+#include "ipv4_address.h"
+#include "network_stack_limits.h"
 
 enum class lookup_state : uint32_t
 {

@@ -8,9 +8,9 @@
 #include <functional>
 #include <optional>
 
-#include "net/interface_configuration.h"
-#include "net/network_interface.h"
-#include "net/network_stack_limits.h"
+#include "interface_configuration.h"
+#include "network_interface.h"
+#include "network_stack_limits.h"
 
 //  An interface and the configuration it is using.  With no interface, it is free.
 

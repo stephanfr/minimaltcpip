@@ -5,7 +5,7 @@
 #include "cpputest_support.h"
 
 #include "control_block_test_support.h"
-#include "net/icmp_echo.h"
+#include "icmp_echo.h"
 
 #include <stdint.h>
 

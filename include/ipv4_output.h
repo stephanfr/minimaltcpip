@@ -10,17 +10,17 @@
 #include <array>
 #include <result>
 
-#include "net/arp.h"
-#include "net/control_block.h"
-#include "net/control_block_sender.h"
-#include "net/ethernet.h"
-#include "net/ipv4.h"
-#include "net/ipv4_address.h"
-#include "net/ipv4_link.h"
-#include "net/mac_address.h"
-#include "net/network_stack_limits.h"
-#include "net/route_cache.h"
-#include "net/stack_counters.h"
+#include "arp.h"
+#include "control_block.h"
+#include "control_block_sender.h"
+#include "ethernet.h"
+#include "ipv4.h"
+#include "ipv4_address.h"
+#include "ipv4_link.h"
+#include "mac_address.h"
+#include "network_stack_limits.h"
+#include "route_cache.h"
+#include "stack_counters.h"
 
 //  Told that a datagram held for ARP was dropped.  It must not send anything.
 

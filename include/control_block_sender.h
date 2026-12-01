@@ -10,10 +10,10 @@
 #include <result>
 #include <string_view>
 
-#include "net/icmp.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/udp.h"
+#include "icmp.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "udp.h"
 
 //  What a control block sends with.  A failure at once is only returned, never also reported to on_send_failed().
 

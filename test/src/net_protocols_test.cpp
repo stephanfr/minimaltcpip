@@ -6,13 +6,13 @@
 
 #include "frame_editor.h"
 #include "arp_test_access.h"
-#include "net/arp.h"
-#include "net/ethernet.h"
-#include "net/icmp.h"
-#include "net/ipv4.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/udp.h"
+#include "arp.h"
+#include "ethernet.h"
+#include "icmp.h"
+#include "ipv4.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "udp.h"
 
 #include <array>
 #include <string.h>

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/ipv4_output.h"
+#include "ipv4_output.h"
 
 ipv4_output::ipv4_output(const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener) noexcept
     : links_(links),

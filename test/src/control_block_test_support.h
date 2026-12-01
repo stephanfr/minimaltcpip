@@ -11,8 +11,8 @@
 
 #include <array>
 
-#include "net/control_block.h"
-#include "net/control_block_sender.h"
+#include "control_block.h"
+#include "control_block_sender.h"
 
 //  Records what a control block sends, and answers each send with result_.
 

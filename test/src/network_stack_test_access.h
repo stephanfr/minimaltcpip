@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net/network_stack.h"
+#include "network_stack.h"
 
 class network_stack_test_access
 {

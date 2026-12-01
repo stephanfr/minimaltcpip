@@ -9,10 +9,10 @@
 
 #include <result>
 
-#include "net/ethernet.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/network_stack_limits.h"
+#include "ethernet.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "network_stack_limits.h"
 
 //  A received IPv4 header (RFC 791).  Options are accepted and skipped.  It also says where its payload lies in the
 //      frame, and is valid while that frame is: the protocols above parse from it.

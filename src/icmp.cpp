@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/icmp.h"
+#include "icmp.h"
 
-#include "net/net_bytes.h"
+#include "net_bytes.h"
 
 icmp_message::parse_result icmp_message::parse(const ipv4_header &packet) noexcept
 {

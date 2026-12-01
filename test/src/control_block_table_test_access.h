@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net/control_block_table.h"
+#include "control_block_table.h"
 
 class control_block_table_test_access
 {

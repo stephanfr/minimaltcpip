@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#include "net/ipv4_address.h"
+#include "ipv4_address.h"
 
 //  One interface's IPv4 configuration.  With no address, only the limited broadcast reaches it.
 

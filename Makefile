@@ -14,6 +14,6 @@ endif
 test coverage asan:
 	@$(MAKE) -f Makefile.test.mk $@
 
-FORMAT_FILES ?= include/net/network_stack.h
+FORMAT_FILES ?= include/network_stack.h
 format:
 	@python3 tools/format_cpp.py $(FORMAT_FILES)

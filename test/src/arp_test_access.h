@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net/arp.h"
+#include "arp.h"
 
 class arp_packet_test_access
 {

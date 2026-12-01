@@ -6,7 +6,7 @@
 
 #include "control_block_test_support.h"
 #include "frame_editor.h"
-#include "net/dns_lookup.h"
+#include "dns_lookup.h"
 
 #include <stdint.h>
 

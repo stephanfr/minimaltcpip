@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/ipv4_reassembly.h"
+#include "ipv4_reassembly.h"
 
 #include <array>
 

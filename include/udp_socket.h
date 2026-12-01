@@ -10,13 +10,13 @@
 #include <optional>
 #include <result>
 
-#include "net/control_block.h"
-#include "net/control_block_sender.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/network_stack_limits.h"
-#include "net/ring_queue.h"
-#include "net/udp.h"
+#include "control_block.h"
+#include "control_block_sender.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "network_stack_limits.h"
+#include "ring_queue.h"
+#include "udp.h"
 
 struct received_datagram
 {

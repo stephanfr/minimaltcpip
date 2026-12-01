@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "net/address_claim.h"
+#include "address_claim.h"
 
 void address_claim::start( const mac_address            &mac_address,
                            ipv4_address                 ip_address,

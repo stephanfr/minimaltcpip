@@ -11,10 +11,10 @@
 #include <result>
 #include <string_view>
 
-#include "net/ipv4.h"
-#include "net/ipv4_address.h"
-#include "net/net_bytes.h"
-#include "net/network_stack_limits.h"
+#include "ipv4.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "network_stack_limits.h"
 
 //  Puts fragmented IPv4 datagrams back together (RFC 791 3.2, RFC 1122 3.3.2), up to MAX_DATAGRAM bytes each.  A
 //      fragment that overlaps another discards its whole datagram, unless it repeats the same bytes exactly.  When

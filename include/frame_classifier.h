@@ -10,15 +10,15 @@
 #include <array>
 #include <optional>
 
-#include "net/arp.h"
-#include "net/ethernet.h"
-#include "net/frame_dispatcher.h"
-#include "net/icmp.h"
-#include "net/interface_configuration.h"
-#include "net/ipv4.h"
-#include "net/network_stack_limits.h"
-#include "net/stack_counters.h"
-#include "net/udp.h"
+#include "arp.h"
+#include "ethernet.h"
+#include "frame_dispatcher.h"
+#include "icmp.h"
+#include "interface_configuration.h"
+#include "ipv4.h"
+#include "network_stack_limits.h"
+#include "stack_counters.h"
+#include "udp.h"
 
 //  By binding.  One with no interface has no address.
 

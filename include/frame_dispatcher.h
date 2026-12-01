@@ -12,10 +12,10 @@
 #include <result>
 #include <string_view>
 
-#include "net/control_block.h"
-#include "net/ethernet.h"
-#include "net/ipv4.h"
-#include "net/network_stack_limits.h"
+#include "control_block.h"
+#include "ethernet.h"
+#include "ipv4.h"
+#include "network_stack_limits.h"
 
 //  Identifies what a control block listens for, and what a received packet is looked up by.
 

@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/frame_dispatcher.h"
+#include "frame_dispatcher.h"
 
 #include <stdint.h>
 

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net/dhcp.h"
+#include "dhcp.h"
 
 class dhcp_message_test_access
 {

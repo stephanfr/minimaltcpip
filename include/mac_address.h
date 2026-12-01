@@ -13,7 +13,7 @@
 #include <result>
 #include <string_view>
 
-#include "net/net_bytes.h"
+#include "net_bytes.h"
 
 //
 //  A MAC (IEEE 802) address - six bytes held in wire order, byte zero first.

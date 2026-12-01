@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-#include "net/control_block.h"
+#include "control_block.h"
 
 #ifdef INCLUDE_TEST_HELPERS
 class control_block_table_test_access;

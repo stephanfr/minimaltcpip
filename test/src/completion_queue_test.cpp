@@ -4,7 +4,7 @@
 
 #include "cpputest_support.h"
 
-#include "net/completion_queue.h"
+#include "completion_queue.h"
 
 #include <stdint.h>
 

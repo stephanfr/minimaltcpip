@@ -275,7 +275,8 @@ namespace
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(NetworkStackConfigurationTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
 
         void teardown() override
@@ -286,7 +287,8 @@ namespace
 
     TEST_GROUP(NetworkStackTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         ethernet_frame frame;
         uint64_t now = 1000;
@@ -334,7 +336,8 @@ namespace
 
     TEST_GROUP(NetworkStackHostileInputTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         ethernet_frame frame;
 
@@ -357,7 +360,8 @@ namespace
 
     TEST_GROUP(NetworkStackStatisticsTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
 
         void teardown() override
@@ -370,7 +374,8 @@ namespace
 
     TEST_GROUP(NetworkStackCompletionTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         network_stack::configuration configuration;
         uint64_t now = 0;
@@ -410,7 +415,8 @@ namespace
 
     TEST_GROUP(NetworkStackStaticAddressTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         network_stack::configuration configuration;
 
@@ -657,6 +663,93 @@ namespace
         CHECK_FALSE(first == second);
         CHECK_FALSE(second == unbound);
         CHECK_FALSE(first == unbound);
+    }
+
+    //  Gives out memory while 'allowed_', and counts what it gave and took back.
+
+    class CountingResource : public minstd::pmr::memory_resource
+    {
+    public:
+        bool allowed_ = true;
+        uint32_t given_ = 0;
+        uint32_t returned_ = 0;
+        size_t size_ = 0;
+
+    private:
+        void *do_allocate(size_t bytes, size_t alignment) override
+        {
+            if (!allowed_)
+            {
+                return nullptr;
+            }
+
+            given_++;
+            size_ = bytes;
+
+            return memory_.allocate(bytes, alignment);
+        }
+
+        void do_deallocate(void *block, size_t bytes, size_t alignment) override
+        {
+            CHECK_EQUAL(size_, bytes);
+            returned_++;
+            memory_.deallocate(block, bytes, alignment);
+        }
+
+        bool do_is_equal(const minstd::pmr::memory_resource &other) const noexcept override
+        {
+            return this == &other;
+        }
+
+        minstd::pmr::malloc_free_wrapper_memory_resource memory_;
+    };
+
+    //  Only create() makes one, so it can't be on a task stack or without a key.
+
+    static_assert(!minstd::is_constructible_v<network_stack> && !minstd::is_constructible_v<network_stack, const stack_key &>);
+
+    TEST(NetworkStackConfigurationTests, AStackIsOneAllocationThatItsOwnerReturns)
+    {
+        CountingResource resource;
+
+        {
+            network_stack::create_result created = network_stack::create(resource, test_key());
+
+            CHECK_TRUE(created.has_value());
+            CHECK_TRUE(static_cast<bool>(*created));
+            CHECK_EQUAL(sizeof(network_stack), resource.size_);
+
+            //  Moving its owner leaves it where it is.
+
+            network_stack &created_stack = **created;
+            minstd::unique_ptr<network_stack> moved = minstd::move(*created);
+
+            POINTERS_EQUAL(&created_stack, moved.get());
+
+            network_stack::configuration configuration;
+
+            configuration.ip_address_ = HOST;
+            configuration.prefix_length_ = 24;
+            BindChecked(created_stack, nic, configuration, 0);
+            CHECK_TRUE(created_stack.open_udp(0).has_value());
+            CHECK_EQUAL(1U, resource.given_);
+            CHECK_EQUAL(0U, resource.returned_);
+        }
+
+        CHECK_EQUAL(1U, resource.given_);
+        CHECK_EQUAL(1U, resource.returned_);
+    }
+
+    TEST(NetworkStackConfigurationTests, WithNoMemoryThereIsNoStack)
+    {
+        CountingResource resource;
+
+        resource.allowed_ = false;
+
+        const network_stack::create_result created = network_stack::create(resource, test_key());
+
+        CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::OUT_OF_MEMORY), static_cast<int>(created.result_code()));
+        CHECK_EQUAL(0U, resource.returned_);
     }
 
     TEST(NetworkStackConfigurationTests, RejectsAddressesThatCannotBeAHost)
@@ -1873,7 +1966,8 @@ namespace
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(NetworkStackMultihomedTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface first{HOST_MAC};
         FakeInterface second{SECOND_MAC};
         uint64_t now = 1000;
@@ -2494,7 +2588,8 @@ namespace
 
         for (uint8_t code = 0; code <= icmp_message::MAX_REDIRECT_CODE; code++)
         {
-            network_stack fresh;
+            network_stack::create_result owner = create_test_stack();
+            network_stack &fresh = **owner;
             FakeInterface other{HOST_MAC};
             network_stack::configuration configuration;
 

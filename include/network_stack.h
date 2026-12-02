@@ -9,6 +9,8 @@
 
 #include <array>
 #include <functional>
+#include <memory>
+#include <memory_resource>
 #include <optional>
 #include <result>
 #include <string_view>
@@ -35,7 +37,9 @@
 #include "ipv4_reassembly.h"
 #include "network_interface.h"
 #include "network_stack_limits.h"
+#include "secure_random.h"
 #include "stack_counters.h"
+#include "stack_key.h"
 #include "udp.h"
 #include "udp_socket.h"
 
@@ -54,7 +58,8 @@ namespace minimaltcpip
 	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
 	//      doesn't matter.
 	//
-	//      It holds its tables and queues inline, some 50 KB: give it static storage, never a task stack.
+	//      It holds its tables and queues inline, some 50 KB.  create() allocates them all at once, and is the only way to
+	//      make one, so none can be on a task stack or without a key.
 
 #ifdef INCLUDE_TEST_HELPERS
 	class network_stack_test_access;
@@ -234,6 +239,12 @@ namespace minimaltcpip
 		using received_datagram = minimaltcpip::received_datagram;
 		using udp_error = minimaltcpip::udp_error;
 
+		enum class create_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			OUT_OF_MEMORY,
+		};
+
 		enum class start_echo_result_code : uint32_t
 		{
 			SUCCESS = 0,
@@ -269,6 +280,8 @@ namespace minimaltcpip
 		using interface_result = minstd::reference_result<minstd::simple_success_or_failure, network_interface>;
 		using neighbours_result = minstd::reference_result<minstd::simple_success_or_failure, const arp_cache>;
 
+		using create_result = minstd::pointer_result<create_result_code, network_stack>;
+
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo_handle>;
 		using start_lookup_result = minstd::value_result<minstd::simple_success_or_failure, lookup_handle>;		   //  every slot in use
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket_handle>;
@@ -279,15 +292,16 @@ namespace minimaltcpip
 		using take_completion_result_code = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result_code;
 		using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
 
-		network_stack();
+		//  A stack in memory from 'resource', its only allocation.  'resource' must outlive the stack, and the stack every
+		//      reference to it.  A success always holds one.  Destroying the stack sends nothing: unbind() an interface
+		//      first to release its DHCP lease.  Each stack needs a key of its own.
+
+		static create_result       create( minstd::pmr::memory_resource&        resource,
+                                               const stack_key&                     key );
 
 		network_stack( const network_stack& ) = delete;
 
 		network_stack&             operator=( const network_stack& ) = delete;
-
-		//  The DHCP transaction ids, the resolver's query ids and the ephemeral ports come from this.
-
-		void                       seed( uint64_t        seed );
 
 		//  Configures an interface, or reconfigures it with an empty ARP cache, stopping any DHCP client on it.  The
 		//      address is used only once ARP finds no other host on it (RFC 5227), up to address_claim::MAX_CHECK_MS
@@ -403,6 +417,8 @@ namespace minimaltcpip
 			return __atomic_load_n(&completions_, __ATOMIC_ACQUIRE);
 		}
 
+		static minstd::string_view to_string( create_result_code        code ) noexcept;
+
 		static minstd::string_view to_string( address_state        state ) noexcept;
 
 		static minstd::string_view to_string( echo_state        state ) noexcept;
@@ -455,7 +471,9 @@ namespace minimaltcpip
 
 		uint32_t                                             completions_ = 0;
 		uint64_t                                             next_icmp_error_ms_ = 0;
-		uint64_t                                             random_ = 0x9E3779B97F4A7C15ULL;
+
+		secure_random                                        dns_random_;				//  query ids, and ephemeral ports
+		secure_random                                        local_network_random_;
 
 		//  Private methods
 
@@ -470,7 +488,7 @@ namespace minimaltcpip
 			__atomic_store_n(&completions_, completions_ + 1, __ATOMIC_RELEASE);
 		}
 
-		uint64_t                   random();
+		explicit                   network_stack( const stack_key&        key );
 
 		control_block_id           binding_id( uint32_t        binding ) const noexcept
 		{

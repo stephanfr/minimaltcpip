@@ -16,6 +16,7 @@
 #include "network_stack.h"
 #include "network_stack_limits.h"
 #include "stack_counters.h"
+#include "stack_key.h"
 
 //  Addresses and bytes
 

@@ -5,6 +5,7 @@
 #include "network_stack.h"
 
 #include <array>
+#include <new>
 
 namespace minimaltcpip
 {
@@ -69,30 +70,26 @@ namespace minimaltcpip
     static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
     static_assert(dns_query::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
 
-    network_stack::network_stack()
-        : output_(links_, statistics_, *this)
+    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key)
+    {
+        void *const memory = resource.allocate(sizeof(network_stack), alignof(network_stack));
+
+        if (memory == nullptr)
+        {
+            return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
+        }
+
+        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key), resource);
+    }
+
+    network_stack::network_stack(const stack_key &key)
+        : output_(links_, statistics_, *this),
+          dns_random_(key, secure_random::purpose::DNS),
+          local_network_random_(key, secure_random::purpose::LOCAL_NETWORK)
     {
         //  No socket gets the DHCP client's port.  On an interface whose client runs, start_dhcp() binds it to the client.
 
         dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT), control_block_id());
-    }
-
-    void network_stack::seed(uint64_t seed)
-    {
-        random_ = (seed != 0) ? seed : 0x9E3779B97F4A7C15ULL;
-    }
-
-    //  xorshift64*: what must be hard to guess takes its high bits, as each low bit of the product shows a low bit of the
-    //      state.
-
-    uint64_t network_stack::random()
-    {
-
-        random_ ^= random_ >> 12;
-        random_ ^= random_ << 25;
-        random_ ^= random_ >> 27;
-
-        return random_ * 2685821657736338717ULL;
     }
 
     network_stack::index_result network_stack::find(const network_interface &interface) const
@@ -165,7 +162,7 @@ namespace minimaltcpip
         binding_record &binding = bindings_[*index];
 
         binding.requested_ = configuration;
-        binding.claim_.start(interface.address(), configuration.ip_address_, random(), now_ms);
+        binding.claim_.start(interface.address(), configuration.ip_address_, local_network_random_(), now_ms);
 
         return true;
     }
@@ -181,7 +178,7 @@ namespace minimaltcpip
 
         binding_sender sender(*this, *index, now_ms);
 
-        bindings_[*index].dhcp_.start(interface.address(), random(), now_ms, sender);
+        bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now_ms, sender);
         dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));
 
         return true;
@@ -769,7 +766,7 @@ namespace minimaltcpip
             suspend_address(index);
         }
 
-        binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, random(), now_ms);
+        binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, local_network_random_(), now_ms);
     }
 
     void network_stack::recheck_links(uint64_t now_ms)
@@ -1100,7 +1097,7 @@ namespace minimaltcpip
             return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = *cached, .cached_ = true});
         }
 
-        const uint16_t id = static_cast<uint16_t>(random() >> 48);
+        const uint16_t id = static_cast<uint16_t>(dns_random_());
         const uint16_t port = ephemeral_port();
         const control_block_id which = *lookups_.allocate(*parsed, *source, id, port);
 
@@ -1134,7 +1131,7 @@ namespace minimaltcpip
 
         do
         {
-            port = static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + (random() >> 48) % EPHEMERAL_PORTS);
+            port = static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + dns_random_() % EPHEMERAL_PORTS);
         } while (dispatcher_.in_use(dispatch_key::for_udp(port)));
 
         return port;
@@ -1245,6 +1242,19 @@ namespace minimaltcpip
     network_stack::take_completion_result network_stack::take_completion()
     {
         return completion_queue_.take();
+    }
+
+    minstd::string_view network_stack::to_string(create_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case create_result_code::SUCCESS:
+            return "created";
+        case create_result_code::OUT_OF_MEMORY:
+            return "out of memory";
+        }
+
+        return "unknown";
     }
 
     minstd::string_view network_stack::to_string(start_echo_result_code code) noexcept

@@ -800,6 +800,7 @@ namespace
 
     TEST_GROUP(DhcpClientTests)
     {
+        const secure_random random{test_key(), secure_random::purpose::LOCAL_NETWORK};
         dhcp_client client;
         RecordingSender sender;
 
@@ -827,7 +828,7 @@ namespace
 
         void Acknowledged(uint64_t now, uint32_t seconds = 3600)
         {
-            client.start(HOST_MAC, 42, now, sender);
+            client.start(HOST_MAC, random, now, sender);
             client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), now, sender);
             CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, seconds), now, sender)));
             CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
@@ -867,7 +868,7 @@ namespace
 
     TEST(DhcpClientTests, DiscoverOfferRequestAckLeasesTheAddress)
     {
-        client.start(HOST_MAC, 42, 1000, sender);
+        client.start(HOST_MAC, random, 1000, sender);
 
         CHECK_EQUAL(1, sender.count);
         CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DISCOVER), static_cast<int>(sender.messages[0].type_));
@@ -913,7 +914,7 @@ namespace
 
     TEST(DhcpClientTests, DiscoverRetriesBackOffToSixtyFourSecondsWithJitter)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         uint64_t now = 0;
         const minstd::array<uint64_t, 7> base = {4000, 8000, 16000, 32000, 64000, 64000, 64000};
@@ -941,7 +942,7 @@ namespace
 
     TEST(DhcpClientTests, RepliesToAnotherClientOrTransactionAreIgnored)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         const uint32_t xid = sender.Last().xid_;
         dhcp_message wrong_xid = Reply(dhcp_message::message_type::OFFER, xid + 1);
@@ -973,7 +974,7 @@ namespace
 
     TEST(DhcpClientTests, RequestingStartsOverOnNakOrAfterFourRequests)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
         CHECK_EQUAL(static_cast<int>(Event::NONE), static_cast<int>(client.input(Reply(dhcp_message::message_type::NAK, sender.Last().xid_), 5, sender)));
@@ -1000,17 +1001,6 @@ namespace
         CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DISCOVER), static_cast<int>(sender.Last().type_));
     }
 
-    //  xorshift64*, as the library runs it.
-
-    uint64_t GeneratorOutput(uint64_t &state)
-    {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-
-        return state * 2685821657736338717ULL;
-    }
-
     TEST(DhcpMessageTests, TheSecsFieldIsWrittenAndParsedBack)
     {
         const dhcp_message message = {.op_ = dhcp_message_test_access::BOOTREQUEST, .xid_ = 1, .seconds_ = 0x1234, .client_hardware_ = HOST_MAC,
@@ -1023,7 +1013,7 @@ namespace
 
     TEST(DhcpClientTests, SecsCountsFromTheStartOfEachProcessAndARequestRepeatsItsDiscovers)
     {
-        client.start(HOST_MAC, 42, 1000, sender);
+        client.start(HOST_MAC, random, 1000, sender);
         CHECK_EQUAL(0, sender.Last().seconds_);
 
         const uint64_t retried = client.next_deadline();
@@ -1102,7 +1092,7 @@ namespace
 
     TEST(DhcpClientTests, ALeaseCountsFromTheFirstRequestOfItsTransaction)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 1000, sender);
 
         const uint64_t resent = client.next_deadline();
@@ -1129,15 +1119,6 @@ namespace
                     static_cast<int>(client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_), first.renew_ms_ + 700000, sender)));
         CHECK_EQUAL(first.renew_ms_ + 1800000, client.current_lease().renew_ms_);
         CHECK_EQUAL(first.renew_ms_ + 3600000, client.current_lease().expires_ms_);
-    }
-
-    TEST(DhcpClientTests, TransactionIdsComeFromTheGeneratorsHighBits)
-    {
-        uint64_t state = 42;
-        const uint64_t expected = GeneratorOutput(state);
-
-        client.start(HOST_MAC, 42, 0, sender);
-        CHECK_EQUAL(static_cast<uint32_t>(expected >> 32), sender.Last().xid_);
     }
 
     TEST(DhcpClientTests, RenewsWithTheServerAtT1AndRebindsByBroadcastAtT2)
@@ -1290,7 +1271,7 @@ namespace
 
     TEST(DhcpClientTests, ServerTimesAreUsedOnlyWhenConsistent)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
         dhcp_message ack = Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, 1000);
@@ -1302,7 +1283,7 @@ namespace
         CHECK_EQUAL(100000, client.current_lease().renew_ms_);
         CHECK_EQUAL(200000, client.current_lease().rebind_ms_);
 
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
         ack = Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, 1000);
@@ -1325,7 +1306,7 @@ namespace
 
         for (const auto &leased : leases)
         {
-            client.start(HOST_MAC, 42, 0, sender);
+            client.start(HOST_MAC, random, 0, sender);
             client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
             dhcp_message ack = Reply(dhcp_message::message_type::ACK, sender.Last().xid_);
@@ -1341,7 +1322,7 @@ namespace
 
         //  A /31's gateway is the other end, nothing else.
 
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
         dhcp_message ack = Reply(dhcp_message::message_type::ACK, sender.Last().xid_);
@@ -1363,7 +1344,7 @@ namespace
 
     TEST(DhcpClientTests, OffersOfAnAddressNoHostCanHaveAreIgnored)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         for (const ipv4_address &address : {ipv4_address(0, 1, 2, 3), ipv4_address(127, 0, 0, 1), ipv4_address(240, 0, 0, 1)})
         {
@@ -1374,7 +1355,7 @@ namespace
 
     TEST(DhcpClientTests, UnusableAcksAreIgnoredAndBadOptionsDropped)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
 
         const uint32_t xid = sender.Last().xid_;
@@ -1505,7 +1486,7 @@ namespace
 
     TEST(DhcpClientTests, RepeatedConflictsSlowToOneAttemptAMinute)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         uint64_t now = 0;
 
@@ -1621,7 +1602,7 @@ namespace
 
         //  However far the retries have backed off.
 
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         while (client.next_deadline() < 100000)
         {
@@ -1788,7 +1769,7 @@ namespace
     {
         //  Its time counts from the REQUEST, so a late ACK leaves too little to check it.
 
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_), 0, sender);
         client.input(Reply(dhcp_message::message_type::ACK, sender.Last().xid_, HOST, 8), 5000, sender);
         CHECK_EQUAL(static_cast<int>(State::CHECKING), static_cast<int>(client.state()));
@@ -1864,7 +1845,7 @@ namespace
     {
         constexpr uint32_t TOO_SHORT = address_claim::MAX_CHECK_MS / 1000;
 
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
 
         client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_, HOST, TOO_SHORT), 0, sender);
         CHECK_EQUAL(static_cast<int>(State::SELECTING), static_cast<int>(client.state()));
@@ -1873,7 +1854,7 @@ namespace
 
         for (const uint32_t long_enough : {0U, TOO_SHORT + 1})
         {
-            client.start(HOST_MAC, 42, 0, sender);
+            client.start(HOST_MAC, random, 0, sender);
             client.input(Reply(dhcp_message::message_type::OFFER, sender.Last().xid_, HOST, long_enough), 0, sender);
             CHECK_EQUAL(static_cast<int>(State::REQUESTING), static_cast<int>(client.state()));
         }
@@ -1953,7 +1934,7 @@ namespace
 
     TEST(DhcpClientTests, ReleaseGoesToTheServerOnlyWithALease)
     {
-        client.start(HOST_MAC, 42, 0, sender);
+        client.start(HOST_MAC, random, 0, sender);
         client.release(sender);
         CHECK_EQUAL(1, sender.count);
         CHECK_EQUAL(static_cast<int>(State::STOPPED), static_cast<int>(client.state()));
@@ -2472,7 +2453,8 @@ namespace
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(NetworkStackAddressingTests)
     {
-        network_stack stack;
+        network_stack::create_result owner = create_test_stack();
+        network_stack &stack = **owner;
         FakeInterface nic;
         ethernet_frame frame;
         SentDatagram sent;
@@ -3276,21 +3258,108 @@ namespace
         CHECK_EQUAL(network_stack_test_access::DNS_ATTEMPTS, stack.count(Counter::DNS_QUERIES_SENT));
     }
 
-    TEST(NetworkStackAddressingTests, QueryIdsAndPortsComeFromTheGeneratorsHighBits)
+    //  In the first DISCOVER a stack with 'key' sends.
+
+    uint32_t FirstTransactionId(const stack_key &key)
     {
-        uint64_t state = 7;
+        network_stack::create_result owner = create_test_stack(key);
+        FakeInterface nic;
 
-        stack.seed(7);
-        Configure();
-        GeneratorOutput(state);     //  the address check's seed
+        CHECK_TRUE((*owner)->start_dhcp(nic, 0));
 
-        const uint64_t id = GeneratorOutput(state);
-        const uint64_t port = GeneratorOutput(state);
+        return dhcp_message::parse(ParseSentUdp(*nic.Take())->udp_->payload())->xid_;
+    }
 
-        Started(stack.start_lookup("peer.tnic", 0));
+    //  The query a stack with 'key' sends first, after 'restarts' of DHCP on another interface.
+
+    struct FirstQuery
+    {
+        uint16_t id_ = 0;
+        uint16_t port_ = 0;
+
+        bool operator==(const FirstQuery &) const = default;
+    };
+
+    FirstQuery QueryAfter(const stack_key &key, uint32_t restarts)
+    {
+        network_stack::create_result owner = create_test_stack(key);
+        network_stack &stack = **owner;
+        FakeInterface nic;
+        FakeInterface other;
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+        configuration.dns_server_ip_address_ = SERVER;
+        CHECK_TRUE(stack.bind(nic, configuration, 0));
+
+        uint64_t now = 0;
+
+        while (stack.configured(nic)->ip_address_.is_unspecified())
+        {
+            now = stack.next_deadline();
+            stack.poll(now);
+        }
+
+        for (uint32_t i = 0; i < restarts; i++)
+        {
+            CHECK_TRUE(stack.start_dhcp(other, now));
+        }
+
+        stack.input(nic, ArpRequestFrame(SERVER), now);
+        nic.taken = nic.count;
+        Started(stack.start_lookup("peer.tnic", now));
+
+        const minstd::optional<SentDatagram> query = ParseSentUdp(*nic.Take());
+
+        CHECK_TRUE(query.has_value());
+
+        return {.id_ = query->udp_->payload().be16(0), .port_ = query->udp_->source_port()};
+    }
+
+    TEST(NetworkStackAddressingTests, TheKeyDecidesTransactionIdsQueryIdsAndPorts)
+    {
+        CHECK_EQUAL(FirstTransactionId(test_key()), FirstTransactionId(test_key()));
+        CHECK_TRUE(FirstTransactionId(test_key()) != FirstTransactionId(test_key(2)));
+
+        const FirstQuery query = QueryAfter(test_key(), 0);
+        const FirstQuery with_another_key = QueryAfter(test_key(2), 0);
+
+        CHECK_TRUE(query == QueryAfter(test_key(), 0));
+        CHECK_TRUE((query.id_ != with_another_key.id_) && (query.port_ != with_another_key.port_));
+    }
+
+    //  A DISCOVER's id is the first number of a fork of its own.
+
+    TEST(NetworkStackAddressingTests, EachNumberComesFromTheGeneratorForItsPurpose)
+    {
+        secure_random local_network(test_key(), secure_random::purpose::LOCAL_NETWORK);
+        secure_random dns(test_key(), secure_random::purpose::DNS);
+        const mac_address hardware = FakeInterface().address();
+
+        CHECK_EQUAL(static_cast<uint32_t>(local_network.fork(hardware)()), FirstTransactionId(test_key()));
+
+        const FirstQuery query = QueryAfter(test_key(), 0);
+
+        CHECK_EQUAL(static_cast<uint16_t>(dns()), query.id_);
+        CHECK_EQUAL(network_stack_test_access::FIRST_EPHEMERAL_PORT + dns() % (65536 - network_stack_test_access::FIRST_EPHEMERAL_PORT), query.port_);
+    }
+
+    TEST(NetworkStackAddressingTests, DhcpDrawsNothingThatDnsUses)
+    {
+        CHECK_TRUE(QueryAfter(test_key(), 0) == QueryAfter(test_key(), 5));
+    }
+
+    TEST(NetworkStackAddressingTests, EachStartOfDhcpHasNewTransactionIds)
+    {
+        CHECK_TRUE(stack.start_dhcp(nic, 0));
         CHECK_TRUE(NextDatagram());
-        CHECK_EQUAL(static_cast<uint16_t>(id >> 48), sent.udp_->payload().be16(0));
-        CHECK_EQUAL(network_stack_test_access::FIRST_EPHEMERAL_PORT + (port >> 48) % (65536 - network_stack_test_access::FIRST_EPHEMERAL_PORT), sent.udp_->source_port());
+
+        const uint32_t first = dhcp_message::parse(sent.udp_->payload())->xid_;
+
+        CHECK_TRUE(stack.start_dhcp(nic, 0));
+        CHECK_TRUE(NextDatagram());
+        CHECK_TRUE(dhcp_message::parse(sent.udp_->payload())->xid_ != first);
     }
 
     TEST(NetworkStackAddressingTests, ATruncatedAnswerEndsTheLookupAndIsNotCached)

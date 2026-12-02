@@ -1,7 +1,7 @@
 # minimaltcpip
 
-A minimal TCP/IP stack for bare-metal C++.  It depends on no operating system: its caller gives it network
-interfaces, frames, the time and a random seed, and serialises every call.
+A minimal TCP/IP stack for bare-metal C++.  It depends on no operating system: its caller gives it memory, a random
+key, network interfaces, frames and the time, and serialises every call.
 
 ## Using the library
 
@@ -11,8 +11,17 @@ Put `include` on the include path, and include only `minimaltcpip.h`.  Everythin
 ```cpp
 #include <minimaltcpip.h>
 
-minimaltcpip::network_stack stack;      //  some 50 KB: give it static storage, never a task stack
+//  'random' is 32 bytes from a secure source, new at every start: the stack is only as unpredictable as they are.
+
+const minimaltcpip::stack_key::parse_result key = minimaltcpip::stack_key::from_bytes(random);
+
+minimaltcpip::network_stack::create_result created = minimaltcpip::network_stack::create(resource, *key);
+
+minimaltcpip::network_stack &stack = **created;     //  check 'key' and 'created' first
 ```
+
+`create()` is the only way to make a stack.  It allocates the stack's 50 KB or so from `resource` once, and nothing
+after that.  The result owns the stack: `resource` must outlive it, and it must outlive every reference to the stack.
 
 The headers `minimaltcpip.h` doesn't include are internal.  `network_stack.h` needs some of them for its data members,
 so their names are visible too, but only the library may use them.

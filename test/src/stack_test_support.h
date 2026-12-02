@@ -11,11 +11,44 @@
 
 #include <array>
 
+#include "__memory_resource/malloc_free_wrapper_memory_resource.h"
+
 #include "control_block.h"
 #include "network_stack.h"
 
 namespace minimaltcpip
 {
+    //  The bytes 'first', 'first' + 1, ...
+
+    inline stack_key test_key( uint8_t first = 1 )
+    {
+        stack_key::bytes_type bytes{};
+
+        for (size_t i = 0; i < bytes.size(); i++)
+        {
+            bytes[i] = static_cast<uint8_t>(first + i);
+        }
+
+        const stack_key::parse_result key = stack_key::from_bytes(byte_view(bytes));
+
+        CHECK_TRUE(key.has_value());
+
+        return *key;
+    }
+
+    //  Its owner, which a test keeps beside a reference to the stack.
+
+    inline network_stack::create_result create_test_stack( const stack_key &key = test_key() )
+    {
+        static minstd::pmr::malloc_free_wrapper_memory_resource resource;
+
+        network_stack::create_result created = network_stack::create(resource, key);
+
+        CHECK_TRUE(created.has_value());
+
+        return created;
+    }
+
     using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;
 
     struct counter_change

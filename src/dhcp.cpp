@@ -4,8 +4,6 @@
 
 #include "dhcp.h"
 
-#include <optional>
-
 #include "net_bytes.h"
 
 namespace minimaltcpip
@@ -333,22 +331,16 @@ namespace minimaltcpip
         return ((prefix >= 1) && (netmask == ipv4_address::netmask(prefix))) ? prefix : 0;
     }
 
+    //  Only a client that has been started draws any.
+
     uint64_t dhcp_client::random()
     {
-        //  xorshift64*
-
-        random_ ^= random_ >> 12;
-        random_ ^= random_ << 25;
-        random_ ^= random_ >> 27;
-
-        return random_ * 2685821657736338717ULL;
+        return (*random_)();
     }
-
-    //  xorshift64*'s high bits are its strong ones: each low bit of the product shows a low bit of the state.
 
     uint32_t dhcp_client::new_xid()
     {
-        return static_cast<uint32_t>(random() >> 32);
+        return static_cast<uint32_t>(random());
     }
 
     uint16_t dhcp_client::seconds_since_began(uint64_t now_ms) const noexcept
@@ -383,10 +375,10 @@ namespace minimaltcpip
         sender.send_dhcp(message.to_bytes().view(), endpoints);
     }
 
-    void dhcp_client::start(const mac_address &hardware, uint64_t seed, uint64_t now_ms, dhcp_sender &sender)
+    void dhcp_client::start(const mac_address &hardware, const secure_random &random, uint64_t now_ms, dhcp_sender &sender)
     {
         mac_address_ = hardware;
-        random_ = (seed != 0) ? seed : 0x9E3779B97F4A7C15ULL;
+        random_ = random;
         lease_ = lease();
         candidate_ = lease();
         claim_.stop();

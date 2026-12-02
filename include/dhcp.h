@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <optional>
 #include <result>
 
 #include "address_claim.h"
@@ -16,6 +17,7 @@
 #include "mac_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
+#include "secure_random.h"
 
 namespace minimaltcpip
 {
@@ -121,7 +123,7 @@ namespace minimaltcpip
     //      RFC 2131 3.7), then checks the address again (RFC 5227 2.1).  With no answer it checks and keeps the lease it
     //      had, unless that has expired.
     //
-    //      client.start(mac, seed, now, sender);
+    //      client.start(mac, random, now, sender);
     //      ...  client.input(message or arp_packet, now, sender)  and  client.poll(now, sender)  report LEASED, RENEWED
     //      or LOST.
 
@@ -212,10 +214,11 @@ namespace minimaltcpip
             uint32_t defenses_ = 0;          //  announcements answering another host's claim on our address
         };
 
-        //  Begins with a DISCOVER at once, and counts afresh.  'seed' drives the transaction ids and the retry jitter.
+        //  Begins with a DISCOVER at once, and counts afresh.  The transaction ids, the retry jitter and the address
+        //      checks' seeds come from 'random'.
 
         void start( const mac_address               &hardware,
-                    uint64_t                        seed,
+                    const secure_random             &random,
                     uint64_t                        now_ms,
                     dhcp_sender                     &sender );
 
@@ -313,7 +316,7 @@ namespace minimaltcpip
         client_state            state_ = client_state::STOPPED;
 
         mac_address             mac_address_;
-        uint64_t                random_ = 1;
+        minstd::optional<secure_random>     random_;            //  empty until it is started
         uint32_t                xid_ = 0;
         uint64_t                began_ms_ = 0;                  //  of this acquisition, renewal or confirmation, for 'secs'
         uint16_t                discover_seconds_ = 0;          //  a REQUEST repeats its DISCOVER's 'secs', for relays (RFC 2131 3.1)

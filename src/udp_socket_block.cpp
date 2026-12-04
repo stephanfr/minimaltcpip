@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "udp_socket.h"
+#include "udp_socket_block.h"
 
 namespace minimaltcpip
 {
-    step udp_socket::on_input(const udp_input &input, control_block_sender &)
+    step udp_socket_block::on_input(const udp_input &input, control_block_sender &)
     {
         const bool was_empty = queue_.empty();
         const ring_queue<received_datagram, QUEUE_DEPTH>::claim_result queued = queue_.claim_back();
@@ -28,24 +28,24 @@ namespace minimaltcpip
         return {.event_ = completion_event::RECEIVED};
     }
 
-    step udp_socket::on_icmp_error(const icmp_report &report)
+    step udp_socket_block::on_icmp_error(const icmp_report &report)
     {
         error_ = udp_error{.destination_ = report.destination_, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_};
 
         return {.event_ = completion_event::ERROR_REPORTED};
     }
 
-    step udp_socket::on_deadline(stack_time, control_block_sender &)
+    step udp_socket_block::on_deadline(stack_time, control_block_sender &)
     {
         return {};
     }
 
-    step udp_socket::on_send_failed(send_failure)
+    step udp_socket_block::on_send_failed(send_failure)
     {
         return {};
     }
 
-    udp_socket::receive_result udp_socket::receive()
+    udp_socket_block::receive_result udp_socket_block::receive()
     {
         const ring_queue<received_datagram, QUEUE_DEPTH>::front_result oldest = queue_.front();
 
@@ -61,7 +61,7 @@ namespace minimaltcpip
         return received;
     }
 
-    udp_socket::error_result udp_socket::take_error()
+    udp_socket_block::error_result udp_socket_block::take_error()
     {
         if (!error_)
         {

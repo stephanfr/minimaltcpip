@@ -34,7 +34,8 @@
 #include "dns.h"
 #include "dns_lookup.h"
 #include "icmp_echo.h"
-#include "udp_socket.h"
+#include "stack_owners.h"
+#include "udp_socket_block.h"
 
 //  The packets in an interface's frames
 

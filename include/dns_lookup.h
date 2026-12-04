@@ -19,7 +19,7 @@ namespace minimaltcpip
 {
     enum class lookup_state : uint32_t
     {
-        FREE = 0,
+        CLOSED = 0,                 //  its owner was closed, or moved from
         WAITING,
         RESOLVED,
         NOT_FOUND,                  //  no such name, or no address for it that a host can have
@@ -33,10 +33,10 @@ namespace minimaltcpip
 
     struct lookup_status
     {
-        lookup_state        state_ = lookup_state::FREE;
-        ipv4_address        ip_address_;
-        bool                cached_ = false;
-        uint32_t            queries_ = 0;
+        lookup_state                        state_ = lookup_state::CLOSED;
+        minstd::optional<ipv4_address>      address_;                 //  only once RESOLVED
+        bool                                cached_ = false;
+        uint32_t                            queries_ = 0;
     };
 
     //  One name being resolved: its queries, their retries, and the answer.

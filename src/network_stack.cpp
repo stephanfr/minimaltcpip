@@ -65,6 +65,29 @@ namespace minimaltcpip
                     .sequence_ = quote.sequence(),
                     .now_ = now};
         }
+
+        //  Why an echo whose request didn't go out failed to start.
+
+        network_stack::start_echo_result_code start_failure(control_block_sender::send_result_code code)
+        {
+            switch (code)
+            {
+            case control_block_sender::send_result_code::BAD_DESTINATION:
+                return network_stack::start_echo_result_code::BAD_DESTINATION;
+
+            case control_block_sender::send_result_code::NO_ROUTE:
+                return network_stack::start_echo_result_code::NO_ROUTE;
+
+            case control_block_sender::send_result_code::TOO_LONG:
+                return network_stack::start_echo_result_code::TOO_LONG;
+
+            case control_block_sender::send_result_code::SUCCESS:
+            case control_block_sender::send_result_code::NOT_SENT:
+                break;
+            }
+
+            return network_stack::start_echo_result_code::NOT_SENT;
+        }
     } // namespace
 
     static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
@@ -90,6 +113,14 @@ namespace minimaltcpip
         //  No socket gets the DHCP client's port.  On an interface whose client runs, start_dhcp() binds it to the client.
 
         (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT), control_block_id());      //  can't fail: empty
+    }
+
+    network_stack::~network_stack()
+    {
+        if (owners_ != 0)
+        {
+            minstd::contract_violation("network_stack destroyed with a socket, lookup or echo still open", __FILE__, __LINE__);
+        }
     }
 
     network_stack::index_result network_stack::find(const network_interface &interface) const
@@ -984,6 +1015,7 @@ namespace minimaltcpip
 
     network_stack::start_echo_result network_stack::start_echo( ipv4_address                destination,
                                                                 const echo_request          &wanted,
+                                                                milliseconds                timeout,
                                                                 stack_time                  now )
     {
         recheck_links(now);
@@ -991,6 +1023,11 @@ namespace minimaltcpip
         if (wanted.payload_length_ > MAX_ECHO_PAYLOAD)
         {
             return minstd::unexpected(start_echo_result_code::TOO_LONG);
+        }
+
+        if ((timeout <= milliseconds(0)) || (timeout > MAX_ECHO_TIMEOUT))
+        {
+            return minstd::unexpected(start_echo_result_code::BAD_TIMEOUT);
         }
 
         const minstd::optional<control_block_id> next = echoes_.peek_free();
@@ -1004,31 +1041,27 @@ namespace minimaltcpip
 
         const uint16_t identifier = static_cast<uint16_t>(next->generation_ * MAX_ECHOES + next->slot_);
         const icmp_echo_fields request = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = identifier, .sequence_ = wanted.sequence_};
-        const control_block_id which = *echoes_.allocate(destination, request, wanted.payload_length_, now);
-        icmp_echo &echo = *echoes_.find(which);
+        const control_block_id which = *echoes_.allocate(destination, request, wanted.payload_length_, timeout, now);
+        owner_sender sender(*this, which, now);
+        const control_block_sender::send_result sent = echoes_.find(which)->start(sender);
+
+        if (!sent)
+        {
+            echoes_.release(which);
+
+            return minstd::unexpected(start_failure(sent.result_code()));
+        }
 
         (void)dispatcher_.bind(dispatch_key::for_echo(identifier), which);     //  can't fail: the slot's own identifier
 
-        owner_sender sender(*this, which, now);
-
-        apply_step(which, echo.start(sender));
-
-        return echo_handle(which);
+        return echo(*this, which);
     }
 
-    network_stack::echo_status network_stack::echo(echo_handle which) const
+    network_stack::echo_status network_stack::echo_status_for(control_block_id which) const
     {
-        const auto found = echoes_.find(which.id());
+        const auto found = echoes_.find(which);
 
         return found ? found->status() : echo_status();
-    }
-
-    //  A datagram still held for ARP keeps the finished echo's id, which no longer names anything.
-
-    void network_stack::finish_echo(echo_handle which)
-    {
-        dispatcher_.unbind(which.id());
-        echoes_.release(which.id());
     }
 
     minstd::optional<dns_source> network_stack::find_dns_source() const
@@ -1055,7 +1088,7 @@ namespace minimaltcpip
 
         if (!lookups_.peek_free())
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(start_lookup_result_code::NO_FREE_SLOT);
         }
 
         const auto settled = [&](const lookup_status &status)
@@ -1064,7 +1097,7 @@ namespace minimaltcpip
 
             apply_step(which, step{.event_ = completion_event::SETTLED});
 
-            return lookup_handle(which);
+            return lookup(*this, which);
         };
 
         const dns_name::parse_result parsed = dns_name::parse(name);
@@ -1078,7 +1111,7 @@ namespace minimaltcpip
 
         if (parsed->is_localhost())
         {
-            return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = ipv4_address::loopback()});
+            return settled({.state_ = lookup_state::RESOLVED, .address_ = ipv4_address::loopback()});
         }
 
         const minstd::optional<dns_source> source = find_dns_source();
@@ -1093,7 +1126,7 @@ namespace minimaltcpip
         if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now))
         {
             increment(counter::DNS_CACHE_HITS);
-            return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = *cached, .cached_ = true});
+            return settled({.state_ = lookup_state::RESOLVED, .address_ = *cached, .cached_ = true});
         }
 
         const uint16_t id = static_cast<uint16_t>(dns_random_());
@@ -1106,20 +1139,14 @@ namespace minimaltcpip
 
         apply_step(which, lookups_.find(which)->start(now, sender));
 
-        return lookup_handle(which);
+        return lookup(*this, which);
     }
 
-    network_stack::lookup_status network_stack::lookup(lookup_handle which) const
+    network_stack::lookup_status network_stack::lookup_status_for(control_block_id which) const
     {
-        const auto found = lookups_.find(which.id());
+        const auto found = lookups_.find(which);
 
         return found ? found->status() : lookup_status();
-    }
-
-    void network_stack::finish_lookup(lookup_handle which)
-    {
-        dispatcher_.unbind(which.id());
-        lookups_.release(which.id());
     }
 
     //  At most MAX_UDP_SOCKETS + MAX_LOOKUPS of the 16,384 are taken, so a free one turns up at once.
@@ -1153,32 +1180,44 @@ namespace minimaltcpip
 
         (void)dispatcher_.bind(dispatch_key::for_udp(opened_port), which);     //  can't fail: checked free above
 
-        return udp_socket_handle(which);
+        return udp_socket(*this, which, opened_port);
     }
 
-    void network_stack::close_udp(udp_socket_handle which)
+    void network_stack::close(control_block_id owner)
     {
-        dispatcher_.unbind(which.id());
-        sockets_.release(which.id());
+        dispatcher_.unbind(owner);
+
+        switch (owner.kind_)
+        {
+        case control_block_kind::ECHO:
+            echoes_.release(owner);
+            break;
+
+        case control_block_kind::LOOKUP:
+            lookups_.release(owner);
+            break;
+
+        case control_block_kind::UDP_SOCKET:
+            sockets_.release(owner);
+            break;
+
+        case control_block_kind::NONE:
+        case control_block_kind::BINDING:
+            break;
+        }
+
+        owners_--;
     }
 
-    udp_port network_stack::socket_port(udp_socket_handle which) const
-    {
-        const auto socket = sockets_.find(which.id());
-
-        return socket ? socket->port() : udp_port();
-    }
-
-    network_stack::send_udp_result network_stack::send_udp(udp_socket_handle which, const udp_endpoint &destination, byte_view payload,
-                                                         stack_time now)
+    udp_socket::send_result network_stack::send_udp(control_block_id which, const udp_endpoint &destination, byte_view payload, stack_time now)
     {
         recheck_links(now);
 
-        const auto socket = sockets_.find(which.id());
+        const auto socket = sockets_.find(which);
 
         if (!socket)
         {
-            return minstd::unexpected(send_udp_result_code::NO_SOCKET);
+            return minstd::unexpected(send_udp_result_code::CLOSED);
         }
 
         if (destination.port_ == udp_port())
@@ -1191,7 +1230,7 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::TOO_LONG);
         }
 
-        owner_sender sender(*this, which.id(), now);
+        owner_sender sender(*this, which, now);
 
         switch (sender.send_udp(socket->port(), destination, payload).result_code())
         {
@@ -1214,32 +1253,32 @@ namespace minimaltcpip
         return {};
     }
 
-    network_stack::receive_udp_result network_stack::receive_udp(udp_socket_handle which)
+    udp_socket::receive_result network_stack::receive_udp(control_block_id which)
     {
-        const auto socket = sockets_.find(which.id());
+        const auto socket = sockets_.find(which);
 
         if (!socket)
         {
-            return minstd::unexpected(receive_udp_result_code::NO_SOCKET);
+            return minstd::unexpected(receive_udp_result_code::CLOSED);
         }
 
-        const receive_udp_result received = socket->receive();
+        const udp_socket::receive_result received = socket->receive();
 
         if (socket->has_datagrams())
         {
-            complete({.which_ = which.id(), .event_ = completion_event::RECEIVED});
+            complete({.which_ = which, .event_ = completion_event::RECEIVED});
         }
 
         return received;
     }
 
-    network_stack::udp_error_result network_stack::take_udp_error(udp_socket_handle which)
+    udp_socket::error_result network_stack::take_udp_error(control_block_id which)
     {
-        const auto socket = sockets_.find(which.id());
+        const auto socket = sockets_.find(which);
 
         if (!socket)
         {
-            return minstd::unexpected(receive_udp_result_code::NO_SOCKET);
+            return minstd::unexpected(receive_udp_result_code::CLOSED);
         }
 
         return socket->take_error();
@@ -1270,9 +1309,30 @@ namespace minimaltcpip
         case start_echo_result_code::SUCCESS:
             return "started";
         case start_echo_result_code::TOO_LONG:
-            return "payload too long";
+            return "too long";
         case start_echo_result_code::NO_FREE_SLOT:
             return "no free echo slot";
+        case start_echo_result_code::BAD_TIMEOUT:
+            return "bad timeout";
+        case start_echo_result_code::BAD_DESTINATION:
+            return "bad destination";
+        case start_echo_result_code::NO_ROUTE:
+            return "no route";
+        case start_echo_result_code::NOT_SENT:
+            return "not sent";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(start_lookup_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case start_lookup_result_code::SUCCESS:
+            return "started";
+        case start_lookup_result_code::NO_FREE_SLOT:
+            return "no free lookup slot";
         }
 
         return "unknown";
@@ -1299,8 +1359,8 @@ namespace minimaltcpip
         {
         case send_udp_result_code::SUCCESS:
             return "sent or held";
-        case send_udp_result_code::NO_SOCKET:
-            return "no socket";
+        case send_udp_result_code::CLOSED:
+            return "closed";
         case send_udp_result_code::BAD_PORT:
             return "bad port";
         case send_udp_result_code::TOO_LONG:
@@ -1322,8 +1382,8 @@ namespace minimaltcpip
         {
         case receive_udp_result_code::SUCCESS:
             return "success";
-        case receive_udp_result_code::NO_SOCKET:
-            return "no socket";
+        case receive_udp_result_code::CLOSED:
+            return "closed";
         case receive_udp_result_code::EMPTY:
             return "empty";
         }
@@ -1352,8 +1412,8 @@ namespace minimaltcpip
     {
         switch (state)
         {
-        case network_stack::echo_state::FREE:
-            return "free";
+        case network_stack::echo_state::CLOSED:
+            return "closed";
         case network_stack::echo_state::WAITING:
             return "waiting";
         case network_stack::echo_state::REPLIED:
@@ -1366,8 +1426,8 @@ namespace minimaltcpip
             return "no ARP reply";
         case network_stack::echo_state::NOT_SENT:
             return "not sent";
-        case network_stack::echo_state::BAD_DESTINATION:
-            return "bad destination";
+        case network_stack::echo_state::TIMED_OUT:
+            return "timed out";
         }
 
         return "unknown";
@@ -1377,8 +1437,8 @@ namespace minimaltcpip
     {
         switch (state)
         {
-        case network_stack::lookup_state::FREE:
-            return "free";
+        case network_stack::lookup_state::CLOSED:
+            return "closed";
         case network_stack::lookup_state::WAITING:
             return "waiting";
         case network_stack::lookup_state::RESOLVED:

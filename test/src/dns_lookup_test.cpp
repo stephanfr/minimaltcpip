@@ -152,7 +152,7 @@ namespace
 
         check_step(Input(Response(ID)), delivery::ACCEPTED, completion_event::SETTLED, Counter::DNS_RESPONSES);
         CheckState(State::RESOLVED);
-        CHECK_TRUE(lookup.status().ip_address_ == ANSWER);
+        CHECK_TRUE(lookup.status().address_ == ANSWER);
         CHECK_FALSE(lookup.status().cached_);
         CHECK_TRUE(lookup.result().has_value());
         CHECK_TRUE(lookup.result()->ip_address_ == ANSWER);
@@ -241,15 +241,15 @@ namespace
 
     TEST(DnsLookupTests, OneSettledFromTheStartHasNoPortDeadlineOrResult)
     {
-        const dns_lookup cached({.state_ = State::RESOLVED, .ip_address_ = ANSWER, .cached_ = true});
+        const dns_lookup cached({.state_ = State::RESOLVED, .address_ = ANSWER, .cached_ = true});
         const dns_lookup bad_name({.state_ = State::BAD_NAME});
 
         CHECK_EQUAL(static_cast<int>(State::RESOLVED), static_cast<int>(cached.status().state_));
-        CHECK_TRUE(cached.status().ip_address_ == ANSWER);
+        CHECK_TRUE(cached.status().address_ == ANSWER);
         CHECK_TRUE(cached.status().cached_);
 
         CHECK_EQUAL(static_cast<int>(State::BAD_NAME), static_cast<int>(bad_name.status().state_));
-        CHECK_TRUE(bad_name.status().ip_address_.is_unspecified());
+        CHECK_FALSE(bad_name.status().address_.has_value());
         CHECK_FALSE(bad_name.status().cached_);
 
         for (const dns_lookup &settled : {cached, bad_name})

@@ -46,8 +46,8 @@ namespace
     //  An echo's sequence and length come in an echo_request, with their names, not as two loose numbers.
 
     template <typename Stack>
-    concept takes_loose_echo_numbers = requires(Stack &stack, uint16_t sequence, size_t length, stack_time now) {
-        stack.start_echo(ipv4_address(), sequence, length, now);
+    concept takes_loose_echo_numbers = requires(Stack &stack, uint16_t sequence, size_t length, milliseconds timeout, stack_time now) {
+        stack.start_echo(ipv4_address(), sequence, length, timeout, now);
     };
 
     static_assert(!takes_loose_echo_numbers<network_stack>);

@@ -40,9 +40,10 @@
 #include "secure_random.h"
 #include "stack_counters.h"
 #include "stack_key.h"
+#include "stack_owners.h"
 #include "stack_time.h"
 #include "udp.h"
-#include "udp_socket.h"
+#include "udp_socket_block.h"
 
 namespace minimaltcpip
 {
@@ -157,59 +158,13 @@ namespace minimaltcpip
 		static constexpr milliseconds        HOLD_TIME = ipv4_output::HOLD_TIME;
 		static constexpr milliseconds        MAX_RELEASE_WAIT = arp_cache::RETRY_INTERVAL * arp_cache::MAX_REQUESTS;
 		static constexpr size_t              MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;
+		static constexpr milliseconds        MAX_ECHO_TIMEOUT = network_stack_limits::MAX_ECHO_TIMEOUT;
 
 		static constexpr size_t        MAX_UDP_PAYLOAD = udp_datagram::MAX_PAYLOAD;
 
 		static constexpr milliseconds        ICMP_ERROR_INTERVAL = network_stack_limits::ICMP_ERROR_INTERVAL;
 
 		using counter = stack_counters;
-
-		//  Names an echo, a lookup or a socket until it is finished or closed.  After that it names nothing, even once
-		//      another takes its slot, and so does a default-constructed one.
-
-		template <typename KIND>
-		class handle
-		{
-		public:
-			constexpr          handle() noexcept = default;
-
-			bool               operator==( const handle& ) const noexcept = default;
-
-			control_block_id   id() const noexcept
-			{
-				return {.kind_ = KIND::VALUE, .slot_ = slot_, .generation_ = generation_};
-			}
-
-		private:
-			friend class network_stack;
-
-			constexpr explicit handle( control_block_id        which ) noexcept
-				: slot_(which.slot_), generation_(which.generation_)
-			{
-			}
-
-			uint32_t        slot_ = 0;
-			uint32_t        generation_ = 0;		//  never issued
-		};
-
-		struct echo_kind
-		{
-			static constexpr control_block_kind        VALUE = control_block_kind::ECHO;
-		};
-
-		struct lookup_kind
-		{
-			static constexpr control_block_kind        VALUE = control_block_kind::LOOKUP;
-		};
-
-		struct udp_socket_kind
-		{
-			static constexpr control_block_kind        VALUE = control_block_kind::UDP_SOCKET;
-		};
-
-		using echo_handle = handle<echo_kind>;
-		using lookup_handle = handle<lookup_kind>;
-		using udp_socket_handle = handle<udp_socket_kind>;
 
 		using configuration = interface_configuration;
 
@@ -253,7 +208,17 @@ namespace minimaltcpip
 		enum class start_echo_result_code : uint32_t
 		{
 			SUCCESS = 0,
-			TOO_LONG,
+			TOO_LONG,				//  past MAX_ECHO_PAYLOAD, or the MTU of the interface it would leave by
+			NO_FREE_SLOT,
+			BAD_TIMEOUT,			//  not between 1 ms and MAX_ECHO_TIMEOUT
+			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks
+			NO_ROUTE,
+			NOT_SENT,				//  the interface refused it
+		};
+
+		enum class start_lookup_result_code : uint32_t
+		{
+			SUCCESS = 0,
 			NO_FREE_SLOT,
 		};
 
@@ -264,17 +229,7 @@ namespace minimaltcpip
 			NO_FREE_SOCKET,
 		};
 
-		enum class send_udp_result_code : uint32_t
-		{
-			SUCCESS = 0,			//  handed to the interface, or held while ARP resolves the next hop
-			NO_SOCKET,
-			BAD_PORT,
-			TOO_LONG,				//  past MAX_UDP_PAYLOAD, or the MTU of the interface it would leave by
-			BAD_DESTINATION,		//  one no host can have, other than a broadcast, or one of our addresses or networks
-			NO_ROUTE,
-			NOT_SENT,				//  the interface refused it
-		};
-
+		using send_udp_result_code = minimaltcpip::send_udp_result_code;
 		using receive_udp_result_code = minimaltcpip::receive_udp_result_code;
 
 		//  Each fails only for an interface that isn't bound.
@@ -288,12 +243,9 @@ namespace minimaltcpip
 
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
-		using start_echo_result = minstd::value_result<start_echo_result_code, echo_handle>;
-		using start_lookup_result = minstd::value_result<minstd::simple_success_or_failure, lookup_handle>;		   //  every slot in use
-		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket_handle>;
-		using send_udp_result = minstd::status_result<send_udp_result_code>;
-		using receive_udp_result = udp_socket::receive_result;
-		using udp_error_result = udp_socket::error_result;
+		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
+		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
+		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
 
 		using take_completion_result_code = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result_code;
 		using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
@@ -304,6 +256,11 @@ namespace minimaltcpip
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
                                              const stack_key&                     key );
+
+		//  Every socket, lookup and echo it gave out must be closed first: destroying it with one open is a contract
+		//      violation.
+
+		~network_stack();
 
 		network_stack( const network_stack& ) = delete;
 
@@ -362,59 +319,27 @@ namespace minimaltcpip
 
 		stack_time                   next_deadline() const;
 
-		//  Sends an echo request.  Its slot keeps the outcome until finish_echo(), which every started echo needs: there
-		//      are only MAX_ECHOES slots.
+		//  Sends an echo request.  It is WAITING until a reply or an error comes back, or TIMED_OUT once 'timeout' has
+		//      passed.  It holds its slot until it is closed: there are only MAX_ECHOES.
 
 		start_echo_result            start_echo( ipv4_address               destination,
                                                  const echo_request&        request,
+                                                 milliseconds               timeout,
                                                  stack_time                 now );
-
-		//  An echo that went out is WAITING until a reply or an error comes back, however long that takes: the stack
-		//      never times one out, so the caller does, with finish_echo().  FREE for a handle that names nothing.
-
-		echo_status                  echo( echo_handle        which ) const;
-
-		void                         finish_echo( echo_handle        which );
 
 		//  Resolves a name with the DNS server of the first interface that is up and has one, or from what that server
 		//      answered before, unless the interface's address or network may have changed since.  localhost, and any name
 		//      under it, is always 127.0.0.1, which nothing can be sent to.  A lookup that localhost, the cache, a bad name
-		//      or having no server settles is done at once.  Unlike an echo, one sent to a server ends by
-		//      itself, TIMED_OUT after dns_lookup::ATTEMPTS queries.  Like an echo, it holds its slot until finish_lookup(), and
-		//      lookup() of a handle that names nothing is FREE.
+		//      or having no server settles is done at once.  One sent to a server ends by itself, TIMED_OUT after
+		//      dns_lookup::ATTEMPTS queries.  It holds its slot until it is closed.
 
 		start_lookup_result          start_lookup( minstd::string_view        name,
                                                    stack_time                 now );
 
-		lookup_status                lookup( lookup_handle        which ) const;
-
-		void                         finish_lookup( lookup_handle        which );
-
-		//  UDP endpoints.  open_udp(udp_port()) takes an ephemeral port.  A socket queues up to udp_socket::QUEUE_DEPTH
-		//      datagrams and drops the rest.  A closed socket's handle sends and receives nothing, and its port is 0.
+		//  A UDP port, open until the socket is closed or destroyed.  open_udp(udp_port()) takes an ephemeral port.  A
+		//      socket queues up to udp_socket_block::QUEUE_DEPTH datagrams and drops the rest.
 
 		open_udp_result              open_udp( udp_port        port );
-
-		void                         close_udp( udp_socket_handle        socket );
-
-		udp_port                     socket_port( udp_socket_handle        socket ) const;
-
-		//  SUCCESS once the datagram is handed to the interface, or held while ARP resolves the next hop; holding it can
-		//      drop one this socket sent earlier to the same hop.  NOT_SENT when the interface refused it.
-
-		send_udp_result              send_udp( udp_socket_handle          socket,
-                                               const udp_endpoint&        destination,
-                                               byte_view                  payload,
-                                               stack_time                 now );
-
-		//  The oldest datagram.  A read that leaves some behind reports RECEIVED again, so one read per RECEIVED reads
-		//      them all.
-
-		receive_udp_result           receive_udp( udp_socket_handle        socket );
-
-		//  The latest ICMP error about what the socket sent, once.  EMPTY when there is none.
-
-		udp_error_result             take_udp_error( udp_socket_handle        socket );
 
 		//  What changed since the last call, oldest first.  OVERFLOWED: some were lost, so re-check everything.
 
@@ -437,6 +362,8 @@ namespace minimaltcpip
 		static minstd::string_view   to_string( lookup_state        state ) noexcept;
 
 		static minstd::string_view   to_string( start_echo_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( start_lookup_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( open_udp_result_code        code ) noexcept;
 
@@ -462,6 +389,11 @@ namespace minimaltcpip
 		friend class network_stack_test_access;
 #endif
 
+		friend class control_block_owner;
+		friend class echo;
+		friend class lookup;
+		friend class udp_socket;
+
 		//  Private data members
 
 		stack_statistics        statistics_;
@@ -472,7 +404,7 @@ namespace minimaltcpip
 
 		control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>                    echoes_;
 		control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>                lookups_;
-		control_block_table<udp_socket, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
+		control_block_table<udp_socket_block, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
 
 		dns_cache               dns_cache_;
 		ipv4_reassembler        reassembler_;
@@ -481,6 +413,7 @@ namespace minimaltcpip
 		completion_queue<network_stack_limits::COMPLETION_CAPACITY>        completion_queue_;
 
 		uint32_t          completions_ = 0;
+		uint32_t          owners_ = 0;		   //  open sockets, lookups and echoes
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
@@ -519,6 +452,24 @@ namespace minimaltcpip
 		bool                         is_valid_source( ipv4_address        source ) const;
 
 		udp_port                     ephemeral_port();
+
+		//  Frees an owner's control block and whatever it holds in the dispatcher.  A datagram still held for ARP keeps
+		//      the id, which no longer names anything.
+
+		void                         close( control_block_id        owner );
+
+		udp_socket::send_result      send_udp( control_block_id           socket,
+                                               const udp_endpoint&        destination,
+                                               byte_view                  payload,
+                                               stack_time                 now );
+
+		udp_socket::receive_result   receive_udp( control_block_id        socket );
+
+		udp_socket::error_result     take_udp_error( control_block_id        socket );
+
+		lookup_status                lookup_status_for( control_block_id        which ) const;
+
+		echo_status                  echo_status_for( control_block_id        which ) const;
 
 		//  Where a lookup started now would get its answer.
 

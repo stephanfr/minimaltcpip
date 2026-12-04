@@ -25,13 +25,17 @@ namespace
     using EchoState = network_stack::echo_state;
     using StartEchoCode = network_stack::start_echo_result_code;
 
-    //  The handle a start or an open issued; fails the test if it issued none.
+    //  Long enough that no echo times out unless a test means it to.
+
+    constexpr milliseconds ECHO_TIMEOUT = network_stack::MAX_ECHO_TIMEOUT;
+
+    //  What a start or an open made; fails the test if it made nothing.
 
     template <typename RESULT>
-    auto Started(const RESULT &result)
+    auto Started(RESULT &&result)
     {
         CHECK_TRUE(result.has_value());
-        return *result;
+        return minstd::move(*result);
     }
 
     const ipv4_address HOST(10, 0, 2, 15);
@@ -531,11 +535,11 @@ namespace
         for (uint32_t i = 0; i < 2 * network_stack_limits::COMPLETION_CAPACITY; i++)
         {
             const uint32_t before = stack.completions();
-            const network_stack::echo_handle echo = Started(stack.start_echo(HOST, {.sequence_ = 1, .payload_length_ = 0}, now));
+            lookup resolving = Started(stack.start_lookup("a..b", now));
 
             CHECK_EQUAL(before + 1, stack.completions());
 
-            stack.finish_echo(echo);
+            resolving.close();
             CHECK_EQUAL(before + 1, stack.completions());
         }
 
@@ -545,29 +549,33 @@ namespace
 
     TEST(NetworkStackCompletionTests, AnEchoSettlesOnce)
     {
-        const network_stack::echo_handle echo = Started(stack.start_echo(HOST, {.sequence_ = 1, .payload_length_ = 0}, now));
+        echo echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, 1ms, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::BAD_DESTINATION), static_cast<int>(stack.echo(echo).state_));
+        check_no_completions(stack);
+        stack.poll(now + 1ms);
+
+        CHECK_EQUAL(static_cast<int>(EchoState::TIMED_OUT), static_cast<int>(echo.status().state_));
         check_only_completion(stack, echo.id(), completion_event::SETTLED);
 
-        stack.finish_echo(echo);
+        stack.poll(now + 2ms);
+        echo.close();
         check_no_completions(stack);
     }
 
     TEST(NetworkStackCompletionTests, ALookupSettlesOnce)
     {
-        const network_stack::lookup_handle lookup = Started(stack.start_lookup("a..b", now));
+        lookup resolving = Started(stack.start_lookup("a..b", now));
 
-        check_only_completion(stack, lookup.id(), completion_event::SETTLED);
+        check_only_completion(stack, resolving.id(), completion_event::SETTLED);
 
-        stack.finish_lookup(lookup);
+        resolving.close();
         check_no_completions(stack);
     }
 
     TEST(NetworkStackCompletionTests, ASocketSaysWhenItHasDatagramsToRead)
     {
-        const network_stack::udp_socket_handle other = Started(stack.open_udp(udp_port(5001)));
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket other = Started(stack.open_udp(udp_port(5001)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
 
         CHECK_FALSE(other.id() == socket.id());
 
@@ -587,7 +595,7 @@ namespace
 
         for (uint32_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
         {
-            CHECK_TRUE(stack.receive_udp(socket).has_value());
+            CHECK_TRUE(socket.receive().has_value());
         }
 
         CHECK_EQUAL(network_stack_test_access::UDP_QUEUE_DEPTH - 1, take_completions(stack).size());
@@ -598,7 +606,7 @@ namespace
 
     TEST(NetworkStackCompletionTests, ReadingOneDatagramPerCompletionReadsThemAll)
     {
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         uint32_t read = 0;
 
         FeedDatagram(udp_port(5000));
@@ -610,19 +618,19 @@ namespace
             {
                 CHECK_TRUE(log[i].which_ == socket.id());
                 CHECK_EQUAL(static_cast<int>(completion_event::RECEIVED), static_cast<int>(log[i].event_));
-                CHECK_TRUE(stack.receive_udp(socket).has_value());
+                CHECK_TRUE(socket.receive().has_value());
                 read++;
             }
         }
 
         CHECK_EQUAL(2U, read);
-        CHECK_FALSE(stack.receive_udp(socket).has_value());
+        CHECK_FALSE(socket.receive().has_value());
     }
 
     TEST(NetworkStackCompletionTests, ASocketReportsEachError)
     {
-        const network_stack::udp_socket_handle other = Started(stack.open_udp(udp_port(5001)));
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket other = Started(stack.open_udp(udp_port(5001)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         const ipv4_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = udp_port(5000), .destination_ = udp_port(7)}, byte_view());
         const ethernet_frame error = icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
                                                              {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, sent.bytes())
@@ -834,7 +842,7 @@ namespace
 
         const stack_time now = BindChecked(stack, nic, configuration, At(0));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(Started(stack.start_echo(other_end, {.sequence_ = 1, .payload_length_ = 0}, now))).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(Started(stack.start_echo(other_end, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now)).status().state_));
         CHECK_TRUE(IsArpRequestFor(*nic.Take(), other_end));
 
         //  An echo request to the address a /30 would call the broadcast is answered: it is ours.
@@ -869,7 +877,7 @@ namespace
         for (const ipv4_address &destination : destinations)
         {
             CHECK_EQUAL(static_cast<int>(EchoState::WAITING),
-                        static_cast<int>(stack.echo(Started(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, now))).state_));
+                        static_cast<int>(Started(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now)).status().state_));
         }
 
         CHECK_EQUAL(1U, nic.Pending());
@@ -933,9 +941,9 @@ namespace
 
     TEST(NetworkStackTests, EchoResolvesTheNextHopThenCompletes)
     {
-        const network_stack::echo_handle slot = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 56}, now));
+        echo slot = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 56}, ECHO_TIMEOUT, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.status().state_));
         CHECK_EQUAL(1U, nic.Pending());
         CHECK_EQUAL(1U, Count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(ETHERNET_MIN_FRAME, nic.frames[0].length());
@@ -957,7 +965,7 @@ namespace
         now += 3ms;
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 1, 56), now);
 
-        const network_stack::echo_status status = stack.echo(slot);
+        const network_stack::echo_status status = slot.status();
 
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(status.state_));
         CHECK_EQUAL(PEER.value(), status.responder_.value());
@@ -966,29 +974,29 @@ namespace
         CHECK_EQUAL(1U, Count(Counter::ICMP_ECHO_REPLIES));
         CHECK_EQUAL(1U, Count(Counter::IP_SENT));
 
-        stack.finish_echo(slot);
-        CHECK_EQUAL(static_cast<int>(EchoState::FREE), static_cast<int>(stack.echo(slot).state_));
+        slot.close();
+        CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(slot.status().state_));
     }
 
     TEST(NetworkStackTests, ResolvedNeighboursAreNotAskedAgain)
     {
         LearnPeer();
 
-        const network_stack::echo_handle slot = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, now));
+        const echo slot = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         const FakeInterface::take_result sent = nic.Take();
 
         const minstd::optional<icmp_message> message = SentIcmp(sent, PEER_MAC, PEER);
 
         CHECK_TRUE(message.has_value());
         CHECK_EQUAL(0U, Count(Counter::ARP_REQUESTS_SENT));
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.status().state_));
     }
 
     TEST(NetworkStackTests, RepliesOnlyMatchTheirEcho)
     {
         LearnPeer();
 
-        const network_stack::echo_handle slot = Started(stack.start_echo(PEER, {.sequence_ = 5, .payload_length_ = 8}, now));
+        const echo slot = Started(stack.start_echo(PEER, {.sequence_ = 5, .payload_length_ = 8}, ECHO_TIMEOUT, now));
 
         const FakeInterface::take_result sent = nic.Take();
         const minstd::optional<icmp_message> message = SentIcmp(sent, PEER_MAC, PEER);
@@ -1009,7 +1017,7 @@ namespace
         feed_unmatched(IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 9));
         feed_unmatched(IcmpFrame(ipv4_address(10, 0, 2, 3), HOST, icmp_message::ECHO_REPLY, message->identifier(), 5, 8));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.status().state_));
         CHECK_EQUAL(0U, Count(Counter::ICMP_ECHO_REPLIES));
     }
 
@@ -1065,7 +1073,7 @@ namespace
     TEST(NetworkStackTests, MadeUpHostsDontPushOutTheNeighbourWeSendThrough)
     {
         LearnPeer();
-        Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo first = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         //  More than the cache holds, all on the subnet.  Some ask for our address, then send to a closed port, which an
         //      error answers.  The others' pings need replies.
@@ -1085,7 +1093,7 @@ namespace
 
         CHECK_EQUAL(2 * arp_cache_test_access::ENTRIES, Count(Counter::ICMP_ERRORS_SENT));
 
-        Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, now));
+        const echo second = Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_TRUE(SentIcmp(nic.Take(), PEER_MAC, REMOTE).has_value());
     }
 
@@ -1138,7 +1146,7 @@ namespace
         };
         const minstd::array<ipv4_address, 2> broadcasts = {ipv4_address::broadcast(), ipv4_address(10, 0, 2, 255)};
         const minstd::array<uint8_t, 4> payload = {1, 2, 3, 4};
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(0)));
+        udp_socket socket = Started(stack.open_udp(udp_port(0)));
 
         LearnPeer();
 
@@ -1146,28 +1154,24 @@ namespace
 
         for (const ipv4_address &destination : nowhere)
         {
-            const network_stack::echo_handle slot = Started(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, now));
-
-            CHECK_EQUAL(static_cast<int>(EchoState::BAD_DESTINATION), static_cast<int>(stack.echo(slot).state_));
-            stack.finish_echo(slot);
+            CHECK_EQUAL(static_cast<int>(StartEchoCode::BAD_DESTINATION),
+                        static_cast<int>(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
 
             CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::BAD_DESTINATION),
-                        static_cast<int>(stack.send_udp(socket, {.ip_address_ = destination, .port_ = udp_port(7)}, byte_view(payload), now).result_code()));
+                        static_cast<int>(socket.send({.ip_address_ = destination, .port_ = udp_port(7)}, byte_view(payload), now).result_code()));
         }
 
         for (const ipv4_address &destination : broadcasts)
         {
-            const network_stack::echo_handle slot = Started(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, now));
-
-            CHECK_EQUAL(static_cast<int>(EchoState::BAD_DESTINATION), static_cast<int>(stack.echo(slot).state_));
-            stack.finish_echo(slot);
+            CHECK_EQUAL(static_cast<int>(StartEchoCode::BAD_DESTINATION),
+                        static_cast<int>(stack.start_echo(destination, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
         }
 
         CHECK_EQUAL(0U, nic.Pending());
 
         for (const ipv4_address &destination : broadcasts)
         {
-            CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = destination, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
+            CHECK_TRUE(socket.send({.ip_address_ = destination, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
 
             const FakeInterface::take_result sent = nic.Take();
 
@@ -1221,7 +1225,7 @@ namespace
 
     TEST(NetworkStackTests, OffLinkDestinationsGoThroughTheGateway)
     {
-        CHECK_TRUE(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now).has_value());
+        CHECK_TRUE(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).has_value());
 
         AnswerArp(PEER, PEER_MAC);
 
@@ -1239,9 +1243,8 @@ namespace
         configuration.prefix_length_ = 24;
         now = BindChecked(stack, nic, configuration, now);
 
-        const network_stack::echo_handle slot = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
-
-        CHECK_EQUAL(static_cast<int>(EchoState::NO_ROUTE), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_ROUTE),
+                    static_cast<int>(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
         CHECK_EQUAL(0U, nic.Pending());
         CHECK_EQUAL(1U, Count(Counter::IP_NO_ROUTE));
     }
@@ -1249,7 +1252,7 @@ namespace
     TEST(NetworkStackTests, UnansweredArpRetriesThenFailsTheEcho)
     {
         counter_values before = counter_snapshot(stack);
-        const network_stack::echo_handle slot = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo slot = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT});
 
@@ -1275,24 +1278,25 @@ namespace
             CHECK_TRUE(IsArpRequestFor(*request, SILENT));
         }
 
-        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(slot.status().state_));
         check_only_completion(stack, slot.id(), completion_event::SETTLED);
         CHECK_EQUAL(1U, Count(Counter::ARP_FAILURES));
         CHECK_EQUAL(1U, Count(Counter::HELD_FRAMES_DROPPED));
         CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
     }
 
-    TEST(NetworkStackTests, AFinishedEchoStillHeldForArpLeavesItsSlotAlone)
+    TEST(NetworkStackTests, AClosedEchoStillHeldForArpLeavesItsSlotAlone)
     {
         LearnPeer();
 
-        const network_stack::echo_handle abandoned = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, now));
+        echo abandoned = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+        const control_block_id abandoned_id = abandoned.id();
 
-        stack.finish_echo(abandoned);
+        abandoned.close();
 
-        const network_stack::echo_handle reused = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, now));
+        const echo reused = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
-        CHECK_FALSE(abandoned == reused);
+        CHECK_FALSE(abandoned_id == reused.id());
 
         for (stack_time t = now; t <= now + 5 * arp_cache_test_access::RETRY_INTERVAL; t += 100ms)
         {
@@ -1301,14 +1305,14 @@ namespace
 
         CHECK_EQUAL(1U, Count(Counter::ARP_FAILURES));
         CHECK_EQUAL(1U, Count(Counter::HELD_FRAMES_DROPPED));
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(reused).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(reused.status().state_));
     }
 
     TEST(NetworkStackTests, ErrorsQuotingAnEchoCompleteIt)
     {
         LearnPeer();
 
-        const network_stack::echo_handle slot = Started(stack.start_echo(REMOTE, {.sequence_ = 3, .payload_length_ = 0}, now));
+        const echo slot = Started(stack.start_echo(REMOTE, {.sequence_ = 3, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         const FakeInterface::take_result sent = nic.Take();
 
         const counter_values before = counter_snapshot(stack);
@@ -1317,7 +1321,7 @@ namespace
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
                               counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
 
-        const network_stack::echo_status status = stack.echo(slot);
+        const network_stack::echo_status status = slot.status();
 
         CHECK_EQUAL(static_cast<int>(EchoState::UNREACHABLE), static_cast<int>(status.state_));
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, status.error_type_);
@@ -1328,39 +1332,39 @@ namespace
 
     TEST(NetworkStackTests, WithMoreHostsToFindThanRoomTheOldestEchoIsNotSent)
     {
-        minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_HELD_FRAMES + 1> slots;
+        minstd::array<minstd::optional<echo>, network_stack_test_access::MAX_HELD_FRAMES + 1> slots;
         for (uint32_t i = 0; i <= network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
             const uint64_t dropped = (i < network_stack_test_access::MAX_HELD_FRAMES) ? 0 : 1;
             const counter_values before = counter_snapshot(stack);
 
             take_completions(stack);
-            slots[i] = Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), {.sequence_ = 1, .payload_length_ = 0}, now));
+            slots[i].emplace(Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now)));
             check_counter_changes(before, stack, counter_change{Counter::ARP_REQUESTS_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED, dropped});
         }
 
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(slots[0]).state_));
-        check_only_completion(stack, slots[0].id(), completion_event::SETTLED);
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(slots[0]->status().state_));
+        check_only_completion(stack, slots[0]->id(), completion_event::SETTLED);
 
         for (uint32_t i = 1; i <= network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
-            CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slots[i]).state_));
+            CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slots[i]->status().state_));
         }
     }
 
     TEST(NetworkStackTests, PingsFromUnknownHostsTakeNoRoomFromWhatWeSend)
     {
-        minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_HELD_FRAMES> slots;
+        minstd::array<minstd::optional<echo>, network_stack_test_access::MAX_HELD_FRAMES> slots;
 
         for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
             stack.input(nic, IcmpFrame(ipv4_address(10, 0, 2, static_cast<uint8_t>(200 + i)), HOST, icmp_message::ECHO_REQUEST, 1, 1, 8), now);
-            slots[i] = Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), {.sequence_ = 1, .payload_length_ = 0}, now));
+            slots[i].emplace(Started(stack.start_echo(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now)));
         }
 
-        for (const network_stack::echo_handle &slot : slots)
+        for (const minstd::optional<echo> &slot : slots)
         {
-            CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(slot).state_));
+            CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot->status().state_));
         }
 
         //  The latest is still answered, once its host is found.
@@ -1378,46 +1382,168 @@ namespace
     {
         LearnPeer();
 
-        minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_ECHOES> echoes;
+        minstd::array<minstd::optional<echo>, network_stack_test_access::MAX_ECHOES> echoes;
         for (uint32_t i = 0; i < network_stack_test_access::MAX_ECHOES; i++)
         {
-            echoes[i] = Started(stack.start_echo(PEER, {.sequence_ = static_cast<uint16_t>(i), .payload_length_ = 0}, now));
+            echoes[i].emplace(Started(stack.start_echo(PEER, {.sequence_ = static_cast<uint16_t>(i), .payload_length_ = 0}, ECHO_TIMEOUT, now)));
         }
 
-        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_FREE_SLOT), static_cast<int>(stack.start_echo(PEER, {.sequence_ = 99, .payload_length_ = 0}, now).result_code()));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_FREE_SLOT), static_cast<int>(stack.start_echo(PEER, {.sequence_ = 99, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
 
-        stack.finish_echo(echoes[3]);
-        CHECK_TRUE(stack.start_echo(PEER, {.sequence_ = 99, .payload_length_ = 0}, now).has_value());
+        echoes[3]->close();
+        CHECK_TRUE(stack.start_echo(PEER, {.sequence_ = 99, .payload_length_ = 0}, ECHO_TIMEOUT, now).has_value());
         CHECK_EQUAL(static_cast<int>(StartEchoCode::TOO_LONG),
-                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 100, .payload_length_ = network_stack::MAX_ECHO_PAYLOAD + 1}, now).result_code()));
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 100, .payload_length_ = network_stack::MAX_ECHO_PAYLOAD + 1}, ECHO_TIMEOUT, now).result_code()));
     }
 
-    TEST(NetworkStackTests, AFinishedEchosHandleNamesNothingOnceItsSlotIsReused)
+    TEST(NetworkStackTests, AnEchoTimesOut)
     {
         LearnPeer();
 
-        const network_stack::echo_handle finished = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const stack_time deadline = now + 500ms;
+        const echo slot = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, 500ms, now));
+        const minstd::optional<icmp_message> request = SentIcmp(nic.Take(), PEER_MAC, PEER);
 
-        stack.finish_echo(finished);
+        CHECK_TRUE(request.has_value());
+        CHECK_TRUE(stack.next_deadline() == deadline);
 
-        const network_stack::echo_handle successor = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, now));
+        stack.poll(deadline - 1ms);
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.status().state_));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::FREE), static_cast<int>(stack.echo(finished).state_));
-        stack.finish_echo(finished);
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(successor).state_));
-        CHECK_EQUAL(static_cast<int>(EchoState::FREE), static_cast<int>(stack.echo(network_stack::echo_handle()).state_));
+        take_completions(stack);
+        stack.poll(deadline);
+        CHECK_EQUAL(static_cast<int>(EchoState::TIMED_OUT), static_cast<int>(slot.status().state_));
+        check_only_completion(stack, slot.id(), completion_event::SETTLED);
+        CHECK_TRUE(stack.next_deadline() > deadline);
+
+        //  A reply too late changes nothing.
+
+        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, request->identifier(), 1, 0), deadline + 1ms);
+        CHECK_EQUAL(static_cast<int>(EchoState::TIMED_OUT), static_cast<int>(slot.status().state_));
+        CHECK_EQUAL(0U, Count(Counter::ICMP_ECHO_REPLIES));
+    }
+
+    TEST(NetworkStackTests, AnEchoNeedsATimeoutItCanKeep)
+    {
+        const minstd::array<milliseconds, 3> unkept = {0ms, -1ms, network_stack::MAX_ECHO_TIMEOUT + 1ms};
+
+        LearnPeer();
+
+        for (const milliseconds timeout : unkept)
+        {
+            CHECK_EQUAL(static_cast<int>(StartEchoCode::BAD_TIMEOUT),
+                        static_cast<int>(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, timeout, now).result_code()));
+        }
+
+        CHECK_EQUAL(0U, nic.Pending());
+
+        const echo shortest = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, 1ms, now));
+        const echo longest = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, network_stack::MAX_ECHO_TIMEOUT, now));
+
+        CHECK_EQUAL(2U, nic.Pending());
+    }
+
+    //  It takes no slot and settles nothing.
+
+    TEST(NetworkStackTests, AnEchoTheInterfaceRefusesFailsToStart)
+    {
+        LearnPeer();
+        take_completions(stack);
+        nic.count = FakeInterface::CAPACITY;
+
+        for (uint32_t i = 0; i <= network_stack_test_access::MAX_ECHOES; i++)
+        {
+            CHECK_EQUAL(static_cast<int>(StartEchoCode::NOT_SENT),
+                        static_cast<int>(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
+        }
+
+        check_no_completions(stack);
+        CHECK_EQUAL(network_stack_test_access::MAX_ECHOES + 1, Count(Counter::TRANSMIT_FAILURES));
+
+        nic.count = nic.taken = 0;
+
+        const echo sent = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(sent.status().state_));
+        CHECK_EQUAL(1U, nic.Pending());
+    }
+
+    TEST(NetworkStackTests, AnEchoClosesWhenDestroyedAndOnce)
+    {
+        LearnPeer();
+
+        {
+            const echo waiting = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+            CHECK_EQUAL(1, network_stack_test_access::owners(stack));
+        }
+
+        CHECK_EQUAL(0, network_stack_test_access::owners(stack));
+
+        echo first = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+        first.close();
+        CHECK_TRUE(first.id() == control_block_id());
+        CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(first.status().state_));
+
+        //  Closing it again leaves alone the echo that took its slot.
+
+        const echo second = Started(stack.start_echo(PEER, {.sequence_ = 3, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+        first.close();
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(second.status().state_));
+        CHECK_EQUAL(1, network_stack_test_access::owners(stack));
+    }
+
+    TEST(NetworkStackTests, AMovedEchoIsClosedOnlyByItsNewOwner)
+    {
+        LearnPeer();
+
+        echo first = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+        echo second = minstd::move(first);
+
+        first.close();
+        CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(first.status().state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(second.status().state_));
+
+        //  Assigning closes the one it held.
+
+        echo other = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+        const control_block_id held = second.id();
+        const control_block_id taken = other.id();
+
+        second = minstd::move(other);
+        CHECK_TRUE(second.id() == taken);
+        CHECK_FALSE(second.id() == held);
+        CHECK_EQUAL(1, network_stack_test_access::owners(stack));
+        CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+    }
+
+    TEST(NetworkStackTests, AClosedEchoCannotReachTheEchoReusingItsSlot)
+    {
+        LearnPeer();
+
+        echo finished = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+        finished.close();
+
+        const echo successor = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
+
+        CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(finished.status().state_));
+        finished.close();
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(successor.status().state_));
     }
 
     TEST(NetworkStackTests, ALateReplyToAFinishedEchoLeavesItsSuccessorWaiting)
     {
         LearnPeer();
 
-        const network_stack::echo_handle finished = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 8}, now));
+        echo finished = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 8}, ECHO_TIMEOUT, now));
         const minstd::optional<icmp_message> late = SentIcmp(nic.Take(), PEER_MAC, PEER);
 
-        stack.finish_echo(finished);
+        finished.close();
 
-        const network_stack::echo_handle successor = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 8}, now));
+        const echo successor = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 8}, ECHO_TIMEOUT, now));
         const minstd::optional<icmp_message> request = SentIcmp(nic.Take(), PEER_MAC, PEER);
 
         CHECK_TRUE(late.has_value());
@@ -1425,10 +1551,10 @@ namespace
         CHECK(late->identifier() != request->identifier());
 
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, late->identifier(), 1, 8), now);
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(successor).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(successor.status().state_));
 
         stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REPLY, request->identifier(), 1, 8), now);
-        CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(stack.echo(successor).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(successor.status().state_));
     }
 
     TEST(NetworkStackTests, WithItsOnlyLinkDownAnEchoHasNoRoute)
@@ -1436,19 +1562,18 @@ namespace
         LearnPeer();
         nic.link_is_up = false;
 
-        const network_stack::echo_handle slot = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, now));
-
-        CHECK_EQUAL(static_cast<int>(EchoState::NO_ROUTE), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_ROUTE),
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now).result_code()));
         CHECK_EQUAL(1U, Count(Counter::IP_NO_ROUTE));
         CHECK_EQUAL(0U, Count(Counter::TRANSMIT_FAILURES));
     }
 
     TEST(NetworkStackTests, UnbindingDropsHeldFrames)
     {
-        const network_stack::echo_handle slot = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo slot = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         CHECK_TRUE(stack.unbind(nic, At(0)));
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(slot).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(slot.status().state_));
         CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
         CHECK_FALSE(stack.neighbours(nic).has_value());
     }
@@ -1519,7 +1644,7 @@ namespace
     {
         minstd::array<ethernet_frame, 4> originals;
         frame_editor mutated;
-        minstd::array<network_stack::echo_handle, network_stack_test_access::MAX_ECHOES> echoes;
+        minstd::array<minstd::optional<echo>, network_stack_test_access::MAX_ECHOES> echoes;
         uint64_t state = 0x9E3779B97F4A7C15ULL;
 
         auto next = [&]()
@@ -1561,13 +1686,17 @@ namespace
 
             if ((round % 64) == 0)
             {
-                for (network_stack::echo_handle &echo : echoes)
+                for (minstd::optional<echo> &slot : echoes)
                 {
-                    if (echo == network_stack::echo_handle())
+                    if (!slot)
                     {
-                        const network_stack::start_echo_result started = stack.start_echo(PEER, {.sequence_ = static_cast<uint16_t>(round), .payload_length_ = next() % 128}, At(round));
+                        network_stack::start_echo_result started = stack.start_echo(PEER, {.sequence_ = static_cast<uint16_t>(round), .payload_length_ = next() % 128}, ECHO_TIMEOUT, At(round));
 
-                        echo = started ? *started : network_stack::echo_handle();
+                        if (started)
+                        {
+                            slot.emplace(minstd::move(*started));
+                        }
+
                         break;
                     }
                 }
@@ -1585,12 +1714,11 @@ namespace
             nic.count = 0;
             nic.taken = 0;
 
-            for (network_stack::echo_handle &echo : echoes)
+            for (minstd::optional<echo> &slot : echoes)
             {
-                if (stack.echo(echo).state_ != EchoState::WAITING)
+                if (slot && (slot->status().state_ != EchoState::WAITING))
                 {
-                    stack.finish_echo(echo);
-                    echo = network_stack::echo_handle();
+                    slot.reset();
                 }
             }
         }
@@ -1610,7 +1738,8 @@ namespace
 
         Feed(PEER_ASKS_FOR_HOST, At(0));
         CHECK_EQUAL(0U, nic.Pending());
-        CHECK_EQUAL(static_cast<int>(EchoState::NO_ROUTE), static_cast<int>(stack.echo(Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, At(0)))).state_));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_ROUTE),
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, At(0)).result_code()));
 
         take_completions(stack);
 
@@ -1702,13 +1831,13 @@ namespace
 
         //  A datagram waiting on ARP goes with the address.
 
-        const network_stack::echo_handle echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, first + address_claim_test_access::DEFEND_INTERVAL));
+        const echo echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, first + address_claim_test_access::DEFEND_INTERVAL));
 
         Feed(claim, first + address_claim_test_access::DEFEND_INTERVAL + 1ms);
         CHECK_EQUAL(static_cast<int>(AddressState::CONFLICT), static_cast<int>(StatusOf(stack, nic)));
         CHECK_EQUAL(1U, stack.count(Counter::ADDRESS_CONFLICTS));
         CHECK_FALSE(Configured());
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(echo).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(echo.status().state_));
         CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
     }
 
@@ -1745,7 +1874,7 @@ namespace
     TEST(NetworkStackStaticAddressTests, AnAddressInUseIsCheckedAgainWhenTheLinkComesUp)
     {
         stack_time now = BindChecked(stack, nic, configuration, At(0));
-        const network_stack::echo_handle held = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo held = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         take_completions(stack);
 
@@ -1759,7 +1888,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(StatusOf(stack, nic)));
         CHECK_FALSE(Configured());
         CHECK_EQUAL(1U, stack.count(Counter::ADDRESS_RECHECKS));
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(held).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(held.status().state_));
 
         const completion_log completed = take_completions(stack);
 
@@ -1788,7 +1917,7 @@ namespace
     TEST(NetworkStackStaticAddressTests, WhateverIsCalledFirstAfterTheLinkComesUpDoesNotUseTheAddress)
     {
         const minstd::array<uint8_t, 1> payload = {1};
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(0)));
+        udp_socket socket = Started(stack.open_udp(udp_port(0)));
         stack_time now = At(0);
 
         configuration.dns_server_ip_address_ = PEER;
@@ -1807,9 +1936,9 @@ namespace
         };
 
         unused([&] { stack.input(nic, ArpFrame(arp_packet::REQUEST, PEER_ASKS_FOR_HOST), now); });
-        unused([&] { (void)stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, now); });
+        unused([&] { (void)stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now); });
         unused([&] { (void)stack.start_lookup("peer.example", now); });
-        unused([&] { (void)stack.send_udp(socket, {.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now); });
+        unused([&] { (void)socket.send({.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now); });
     }
 
     TEST(NetworkStackStaticAddressTests, AnAddressTakenWhileTheLinkWasDownIsGivenUp)
@@ -1855,7 +1984,7 @@ namespace
     TEST(NetworkStackTests, ALinkBroadcastIsTakenOnlyWithAnIpBroadcastInIt)
     {
         const minstd::array<uint8_t, 4> payload = {1, 2, 3, 4};
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         const link_addresses to_everyone = {.source_ = PEER_MAC, .destination_ = ETHERNET_BROADCAST};
         const uint64_t not_for_us = Count(Counter::IP_NOT_FOR_US);
 
@@ -1871,14 +2000,14 @@ namespace
 
         stack.input(nic, udp_datagram_for({.source_ = PEER, .destination_ = HOST}, 78, {.source_ = udp_port(9), .destination_ = udp_port(5000)}, byte_view(payload)).to_frame(to_everyone),
                     now);
-        CHECK_FALSE(stack.receive_udp(socket).has_value());
+        CHECK_FALSE(socket.receive().has_value());
         CHECK_EQUAL(not_for_us + 2, Count(Counter::IP_NOT_FOR_US));
 
         for (const ipv4_address destination : {ipv4_address::broadcast(), HOST.subnet_broadcast(24)})
         {
             stack.input(nic, udp_datagram_for({.source_ = PEER, .destination_ = destination}, 79, {.source_ = udp_port(9), .destination_ = udp_port(5000)}, byte_view(payload)).to_frame(to_everyone),
                         now);
-            CHECK_TRUE(stack.receive_udp(socket).has_value());
+            CHECK_TRUE(socket.receive().has_value());
         }
 
         CHECK_EQUAL(not_for_us + 2, Count(Counter::IP_NOT_FOR_US));
@@ -1892,33 +2021,32 @@ namespace
     TEST(NetworkStackTests, ADatagramOverTheMtuIsRefusedAndOneThatFitsGoesOut)
     {
         const minstd::array<uint8_t, LARGEST_PAYLOAD_ON_SMALL_MTU + 1> payload = {};
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(0)));
+        udp_socket socket = Started(stack.open_udp(udp_port(0)));
         const udp_endpoint peer = {.ip_address_ = PEER, .port_ = udp_port(7)};
 
         nic.mtu_value = SMALL_MTU;
         LearnPeer();
 
-        CHECK_TRUE(stack.send_udp(socket, peer, byte_view(payload).first(LARGEST_PAYLOAD_ON_SMALL_MTU), now).has_value());
+        CHECK_TRUE(socket.send(peer, byte_view(payload).first(LARGEST_PAYLOAD_ON_SMALL_MTU), now).has_value());
         CHECK_EQUAL(1, nic.Pending());
         CHECK_EQUAL(SMALL_MTU, ipv4_header::parse(*nic.Take())->total_length());
 
         const uint64_t udp_sent = Count(Counter::UDP_SENT);
 
         CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::TOO_LONG),
-                    static_cast<int>(stack.send_udp(socket, peer, byte_view(payload), now).result_code()));
+                    static_cast<int>(socket.send(peer, byte_view(payload), now).result_code()));
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
         CHECK_EQUAL(udp_sent, Count(Counter::UDP_SENT));
 
-        const network_stack::echo_handle fits = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU - ipv4_header::SIZE - icmp_message::HEADER_SIZE}, now));
+        const echo fits = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU - ipv4_header::SIZE - icmp_message::HEADER_SIZE}, ECHO_TIMEOUT, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(fits).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(fits.status().state_));
         CHECK_EQUAL(1, nic.Pending());
         CHECK_TRUE(nic.Take().has_value());
 
-        const network_stack::echo_handle too_big = Started(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = SMALL_MTU - ipv4_header::SIZE - icmp_message::HEADER_SIZE + 1}, now));
-
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(too_big).state_));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::TOO_LONG),
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = SMALL_MTU - ipv4_header::SIZE - icmp_message::HEADER_SIZE + 1}, ECHO_TIMEOUT, now).result_code()));
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(2, Count(Counter::IP_OVER_MTU));
     }
@@ -1929,21 +2057,20 @@ namespace
 
         nic.mtu_value = SMALL_MTU;
 
-        const network_stack::echo_handle echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU}, now));
-
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(echo).state_));
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::TOO_LONG),
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU}, ECHO_TIMEOUT, now).result_code()));
         CHECK_EQUAL(requests, Count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(0, nic.Pending());
     }
 
     TEST(NetworkStackTests, ADatagramHeldForArpIsRefusedIfTheMtuShrinksMeanwhile)
     {
-        const network_stack::echo_handle echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU}, now));
+        const echo echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = SMALL_MTU}, ECHO_TIMEOUT, now));
 
         nic.mtu_value = SMALL_MTU;
         AnswerArp(PEER, PEER_MAC);
 
-        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(stack.echo(echo).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(echo.status().state_));
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
     }
@@ -1978,9 +2105,9 @@ namespace
         nic.mtu_value = 0;
         LearnPeer();
 
-        const network_stack::echo_handle echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = network_stack::MAX_ECHO_PAYLOAD}, now));
+        const echo echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = network_stack::MAX_ECHO_PAYLOAD}, ECHO_TIMEOUT, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(stack.echo(echo).state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(echo.status().state_));
         CHECK_EQUAL(1, nic.Pending());
         CHECK_EQUAL(0, Count(Counter::IP_OVER_MTU));
     }
@@ -2093,7 +2220,7 @@ namespace
 
         second.link_is_up = false;
         CHECK_EQUAL(static_cast<int>(network_stack::lookup_state::NO_SERVER),
-                    static_cast<int>(stack.lookup(Started(stack.start_lookup("peer.example", now))).state_));
+                    static_cast<int>(Started(stack.start_lookup("peer.example", now)).status().state_));
     }
 
     TEST(NetworkStackMultihomedTests, ALookupIsNeverBroadcastEvenToAnotherInterfacesSubnet)
@@ -2196,15 +2323,15 @@ namespace
 
     TEST(NetworkStackTests, AFragmentedDatagramReachesItsSocket)
     {
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
         const FragmentPair fragments = FragmentsOf(datagram, 104);
 
         stack.input(nic, fragments.first_, now);
-        CHECK_FALSE(stack.receive_udp(socket).has_value());
+        CHECK_FALSE(socket.receive().has_value());
         stack.input(nic, fragments.last_, now);
 
-        const network_stack::receive_udp_result received = stack.receive_udp(socket);
+        const udp_socket::receive_result received = socket.receive();
 
         CHECK_TRUE(received.has_value());
         CHECK_TRUE(received->payload_.view() == datagram.bytes().subview(ipv4_header::SIZE + udp_datagram::HEADER_SIZE));
@@ -2213,7 +2340,7 @@ namespace
 
     TEST(NetworkStackTests, FragmentsThatContradictEachOtherAreCountedAndDeliverNothing)
     {
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
 
         stack.input(nic, FragmentOf(datagram, 0, 104, true), now);
@@ -2221,7 +2348,7 @@ namespace
 
         CHECK_EQUAL(1, Count(Counter::IP_FRAGMENTS_DROPPED));
         CHECK_EQUAL(0, Count(Counter::IP_REASSEMBLED));
-        CHECK_FALSE(stack.receive_udp(socket).has_value());
+        CHECK_FALSE(socket.receive().has_value());
     }
 
     TEST(NetworkStackTests, FragmentsAreForgottenWhenTheAddressChanges)
@@ -2401,7 +2528,7 @@ namespace
     {
         LearnPeer();
 
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(0)));
+        udp_socket socket = Started(stack.open_udp(udp_port(0)));
         const minstd::array<uint8_t, 1> payload = {1};
 
         //  The interface refuses it.
@@ -2411,7 +2538,7 @@ namespace
         counter_values before = counter_snapshot(stack);
 
         CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::NOT_SENT),
-                    static_cast<int>(stack.send_udp(socket, {.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now).result_code()));
+                    static_cast<int>(socket.send({.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now).result_code()));
         check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::TRANSMIT_FAILURES});
 
         //  A newer one takes the place of one waiting for ARP.  The newer one is held, so it succeeds.
@@ -2420,18 +2547,18 @@ namespace
 
         for (uint32_t i = 0; i < network_stack_test_access::MAX_HELD_FRAMES; i++)
         {
-            CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = SILENT, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
+            CHECK_TRUE(socket.send({.ip_address_ = SILENT, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
         }
 
         before = counter_snapshot(stack);
-        CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = SILENT, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
+        CHECK_TRUE(socket.send({.ip_address_ = SILENT, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
         check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED});
     }
 
     TEST(NetworkStackTests, ASocketIsToldOfAnErrorAboutWhatItSentOnce)
     {
-        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
-        const network_stack::udp_socket_handle other = Started(stack.open_udp(udp_port(5001)));
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket other = Started(stack.open_udp(udp_port(5001)));
         const link_addresses to_us = {.source_ = PEER_MAC, .destination_ = HOST_MAC};
         const minstd::array<uint8_t, 1> none = {};
 
@@ -2457,9 +2584,9 @@ namespace
 
         feed_error(error_about(udp_port(5000)));
         check_only_completion(stack, socket.id(), completion_event::ERROR_REPORTED);
-        CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::EMPTY), static_cast<int>(stack.take_udp_error(other).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::EMPTY), static_cast<int>(other.take_error().result_code()));
 
-        const network_stack::udp_error_result error = stack.take_udp_error(socket);
+        const udp_socket::error_result error = socket.take_error();
 
         CHECK_TRUE(error.has_value());
         CHECK_TRUE(error->destination_.ip_address_ == PEER);
@@ -2467,20 +2594,20 @@ namespace
         CHECK_TRUE(error->reporter_ == PEER);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, error->type_);
         CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, error->code_);
-        CHECK_FALSE(stack.take_udp_error(socket).has_value());
+        CHECK_FALSE(socket.take_error().has_value());
 
         //  About a port nobody has open; then one held when the socket closes doesn't reach its next owner.
 
         feed_error(error_about(udp_port(6000)));
-        CHECK_FALSE(stack.take_udp_error(socket).has_value());
+        CHECK_FALSE(socket.take_error().has_value());
 
         feed_error(error_about(udp_port(5000)));
-        stack.close_udp(socket);
-        CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::NO_SOCKET), static_cast<int>(stack.take_udp_error(socket).result_code()));
+        socket.close();
+        CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::CLOSED), static_cast<int>(socket.take_error().result_code()));
 
-        const network_stack::udp_socket_handle reopened = Started(stack.open_udp(udp_port(5000)));
+        udp_socket reopened = Started(stack.open_udp(udp_port(5000)));
 
-        CHECK_FALSE(stack.take_udp_error(reopened).has_value());
+        CHECK_FALSE(reopened.take_error().has_value());
     }
 
     TEST(NetworkStackMultihomedTests, AnErrorLeavesByTheInterfaceTheDatagramCameIn)
@@ -2593,7 +2720,7 @@ namespace
         CHECK_EQUAL(1, Count(Counter::ICMP_REDIRECTS_ACCEPTED));
         CHECK_EQUAL(0, nic.Pending());
 
-        const network_stack::echo_handle redirected = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        echo redirected = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         CHECK_EQUAL(1, nic.Pending());
         AnswerArp(BETTER_GATEWAY, BETTER_GATEWAY_MAC);
@@ -2603,9 +2730,9 @@ namespace
 
         CHECK_TRUE(ethernet_header::parse(through_it)->destination() == BETTER_GATEWAY_MAC);
         CHECK_TRUE(ipv4_header::parse(through_it)->destination() == REMOTE);
-        stack.finish_echo(redirected);
+        redirected.close();
 
-        Started(stack.start_echo(REMOTE_NEIGHBOUR, {.sequence_ = 2, .payload_length_ = 0}, now));
+        const echo neighbour = Started(stack.start_echo(REMOTE_NEIGHBOUR, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_EQUAL(1, nic.Pending());
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
@@ -2636,15 +2763,15 @@ namespace
             other.taken = other.count;
 
             fresh.input(other, RedirectFrame({.code_ = code}), at);
-            Started(fresh.start_echo(REMOTE, {.sequence_ = sequence++, .payload_length_ = 0}, at));
+            const echo redirected = Started(fresh.start_echo(REMOTE, {.sequence_ = sequence++, .payload_length_ = 0}, ECHO_TIMEOUT, at));
             CHECK_TRUE(ethernet_header::parse(*other.Take())->destination() == BETTER_GATEWAY_MAC);
-            Started(fresh.start_echo(REMOTE_NEIGHBOUR, {.sequence_ = sequence++, .payload_length_ = 0}, at));
+            const echo direct = Started(fresh.start_echo(REMOTE_NEIGHBOUR, {.sequence_ = sequence++, .payload_length_ = 0}, ECHO_TIMEOUT, at));
             CHECK_TRUE(ethernet_header::parse(*other.Take())->destination() == PEER_MAC);
         }
 
         stack.input(nic, RedirectFrame({.code_ = icmp_message::MAX_REDIRECT_CODE + 1}), now);
         CHECK_EQUAL(1, Count(Counter::ICMP_REDIRECTS_IGNORED));
-        Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo ignored = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
 
@@ -2680,7 +2807,7 @@ namespace
         }
 
         CHECK_EQUAL(0, Count(Counter::ICMP_REDIRECTS_ACCEPTED));
-        Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo unchanged = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
 
@@ -2697,7 +2824,7 @@ namespace
         stack.input(nic, RedirectFrame({.from_ = BETTER_GATEWAY, .gateway_ip_address_ = third}), now);
         CHECK_EQUAL(2, Count(Counter::ICMP_REDIRECTS_ACCEPTED));
 
-        Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo pinged = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_TRUE(IsArpRequestFor(*nic.Take(), third));
     }
 
@@ -2706,7 +2833,7 @@ namespace
         LearnPeer();
         stack.input(nic, RedirectFrame({}), now);
 
-        const network_stack::echo_handle lost = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        echo lost = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         CHECK_TRUE(IsArpRequestFor(*nic.Take(), BETTER_GATEWAY));
 
@@ -2715,14 +2842,14 @@ namespace
             stack.poll(at);
         }
 
-        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(stack.echo(lost).state_));
-        stack.finish_echo(lost);
+        CHECK_EQUAL(static_cast<int>(EchoState::UNRESOLVED), static_cast<int>(lost.status().state_));
+        lost.close();
         nic.taken = nic.count;
 
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now + network_stack::HOLD_TIME);
         CHECK_TRUE(nic.Take().has_value());
 
-        Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, now + network_stack::HOLD_TIME));
+        const echo again = Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, now + network_stack::HOLD_TIME));
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
 
@@ -2739,15 +2866,15 @@ namespace
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), expired - 1ms);
         nic.taken = nic.count;
 
-        const network_stack::echo_handle before = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, expired - 1ms));
+        echo before = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, expired - 1ms));
 
         CHECK_TRUE(IsArpRequestFor(*nic.Take(), BETTER_GATEWAY));
-        stack.finish_echo(before);
+        before.close();
 
         stack.poll(expired);
         nic.taken = nic.count;
 
-        Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, expired));
+        const echo after = Started(stack.start_echo(REMOTE, {.sequence_ = 2, .payload_length_ = 0}, ECHO_TIMEOUT, expired));
         CHECK_EQUAL(1, nic.Pending());
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
@@ -2795,7 +2922,7 @@ namespace
         now = BindChecked(stack, nic, configuration, now);
         LearnPeer();
 
-        Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo pinged = Started(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_TRUE(ethernet_header::parse(*nic.Take())->destination() == PEER_MAC);
     }
 
@@ -2820,7 +2947,7 @@ namespace
 
         //  What the first interface sends to that host still takes its own gateway.
 
-        Started(stack.start_echo(FAR_HOST, {.sequence_ = 1, .payload_length_ = 0}, now));
+        const echo pinged = Started(stack.start_echo(FAR_HOST, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
         CHECK_EQUAL(0, second.Pending());
         CHECK_TRUE(ethernet_header::parse(*first.Take())->destination() == PEER_MAC);
 

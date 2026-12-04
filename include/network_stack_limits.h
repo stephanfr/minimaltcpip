@@ -27,6 +27,7 @@ namespace minimaltcpip::network_stack_limits
     //  Pings, lookups and sockets
 
     inline constexpr uint32_t MAX_ECHOES = 8;
+    inline constexpr milliseconds MAX_ECHO_TIMEOUT{60000};       //  the longest an echo waits for its reply
     inline constexpr uint32_t MAX_LOOKUPS = 4;
     inline constexpr uint32_t MAX_UDP_SOCKETS = 4;
     inline constexpr uint32_t UDP_QUEUE_DEPTH = 4;               //  datagrams waiting on each socket

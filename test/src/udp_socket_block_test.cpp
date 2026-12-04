@@ -5,7 +5,7 @@
 #include "cpputest_support.h"
 
 #include "control_block_test_support.h"
-#include "udp_socket.h"
+#include "udp_socket_block.h"
 
 #include <array>
 #include <stdint.h>
@@ -23,10 +23,10 @@ namespace
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(UdpSocketTests)
+    TEST_GROUP(UdpSocketBlockTests)
     {
         recording_sender sender;
-        udp_socket socket{PORT};
+        udp_socket_block socket{PORT};
 
         //  A datagram of three bytes of 'value', from port 100 + value.
 
@@ -40,7 +40,7 @@ namespace
         void CheckReceives(uint8_t value)
         {
             const minstd::array<uint8_t, 3> expected = {value, value, value};
-            const udp_socket::receive_result received = socket.receive();
+            const udp_socket_block::receive_result received = socket.receive();
 
             CHECK_TRUE(received.has_value());
             CHECK_TRUE(received->source_.ip_address_ == PEER);
@@ -55,25 +55,25 @@ namespace
     };
 #pragma GCC diagnostic pop
 
-    TEST(UdpSocketTests, KeepsItsPortAndStartsEmpty)
+    TEST(UdpSocketBlockTests, KeepsItsPortAndStartsEmpty)
     {
         CHECK_EQUAL(PORT, socket.port());
         CheckEmpty();
         CHECK_EQUAL(static_cast<int>(ReceiveCode::EMPTY), static_cast<int>(socket.take_error().result_code()));
     }
 
-    TEST(UdpSocketTests, QueuesUpToItsDepthThenCountsTheDrops)
+    TEST(UdpSocketBlockTests, QueuesUpToItsDepthThenCountsTheDrops)
     {
         check_step(Input(0), delivery::ACCEPTED, completion_event::RECEIVED);
 
-        for (uint8_t i = 1; i < udp_socket::QUEUE_DEPTH; i++)
+        for (uint8_t i = 1; i < udp_socket_block::QUEUE_DEPTH; i++)
         {
             check_step(Input(i), delivery::ACCEPTED, minstd::nullopt);
         }
 
         check_step(Input(99), delivery::ACCEPTED, minstd::nullopt, Counter::UDP_QUEUE_DROPS);
 
-        for (uint8_t i = 0; i < udp_socket::QUEUE_DEPTH; i++)
+        for (uint8_t i = 0; i < udp_socket_block::QUEUE_DEPTH; i++)
         {
             CheckReceives(i);
         }
@@ -81,7 +81,7 @@ namespace
         CheckEmpty();
     }
 
-    TEST(UdpSocketTests, ReceivedIsReportedOnlyWhenTheQueueWasEmpty)
+    TEST(UdpSocketBlockTests, ReceivedIsReportedOnlyWhenTheQueueWasEmpty)
     {
         check_step(Input(1), delivery::ACCEPTED, completion_event::RECEIVED);
         check_step(Input(2), delivery::ACCEPTED, minstd::nullopt);
@@ -97,9 +97,9 @@ namespace
         check_step(Input(4), delivery::ACCEPTED, completion_event::RECEIVED);
     }
 
-    TEST(UdpSocketTests, KeepsItsOrderAsTheQueueWraps)
+    TEST(UdpSocketBlockTests, KeepsItsOrderAsTheQueueWraps)
     {
-        for (uint8_t i = 0; i < 3 * udp_socket::QUEUE_DEPTH; i++)
+        for (uint8_t i = 0; i < 3 * udp_socket_block::QUEUE_DEPTH; i++)
         {
             Input(i);
             Input(i + 100);
@@ -110,7 +110,7 @@ namespace
         CheckEmpty();
     }
 
-    TEST(UdpSocketTests, ReportsEachErrorAndKeepsTheLatestUntilTaken)
+    TEST(UdpSocketBlockTests, ReportsEachErrorAndKeepsTheLatestUntilTaken)
     {
         for (const uint8_t code : {uint8_t(1), icmp_message::CODE_PORT_UNREACHABLE})
         {
@@ -121,7 +121,7 @@ namespace
                        delivery::ACCEPTED, completion_event::ERROR_REPORTED);
         }
 
-        const udp_socket::error_result error = socket.take_error();
+        const udp_socket_block::error_result error = socket.take_error();
 
         CHECK_TRUE(error.has_value());
         CHECK_TRUE(error->destination_.ip_address_ == PEER);
@@ -133,7 +133,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(ReceiveCode::EMPTY), static_cast<int>(socket.take_error().result_code()));
     }
 
-    TEST(UdpSocketTests, HasNoDeadlineAndIgnoresFailedSends)
+    TEST(UdpSocketBlockTests, HasNoDeadlineAndIgnoresFailedSends)
     {
         CHECK_EQUAL(NO_DEADLINE, socket.next_deadline());
         check_step(socket.on_deadline(At(1000000), sender), delivery::ACCEPTED, minstd::nullopt);

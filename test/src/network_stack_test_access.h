@@ -14,7 +14,7 @@ namespace minimaltcpip
         static constexpr uint32_t MAX_ECHOES = network_stack::MAX_ECHOES;
         static constexpr uint32_t MAX_HELD_FRAMES = ipv4_output::MAX_HELD_FRAMES;
         static constexpr uint32_t MAX_UDP_SOCKETS = network_stack::MAX_UDP_SOCKETS;
-        static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket::QUEUE_DEPTH;
+        static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket_block::QUEUE_DEPTH;
         static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
         static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
         static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
@@ -23,6 +23,19 @@ namespace minimaltcpip
         static control_block_id binding_id(const network_stack &stack, uint32_t binding)
         {
             return stack.binding_id(binding);
+        }
+
+        static uint32_t owners(const network_stack &stack)
+        {
+            return stack.owners_;
+        }
+
+        //  Lets go of its stack without closing: the stack still counts it.
+
+        static void abandon(control_block_owner &owner)
+        {
+            owner.stack_.reset();
+            owner.id_ = control_block_id();
         }
 
         //  Insure that each live control block is found by its own key, and nothing but those and the reserved port is bound.
@@ -50,7 +63,7 @@ namespace minimaltcpip
                                             expect(dispatch_key::for_udp(lookup.port()), which);
                                         } });
 
-            stack.sockets_.for_each([&](control_block_id which, const udp_socket &socket)
+            stack.sockets_.for_each([&](control_block_id which, const udp_socket_block &socket)
                                     { expect(dispatch_key::for_udp(socket.port()), which); });
 
             for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)

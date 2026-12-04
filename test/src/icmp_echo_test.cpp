@@ -23,6 +23,7 @@ namespace
     constexpr uint16_t SEQUENCE = 9;
     constexpr size_t LENGTH = 56;
     constexpr stack_time START = At(1000);
+    constexpr milliseconds TIMEOUT = 2000ms;
     constexpr icmp_echo_fields REQUEST = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = IDENTIFIER, .sequence_ = SEQUENCE};
 
 #pragma GCC diagnostic push
@@ -30,7 +31,7 @@ namespace
     TEST_GROUP(IcmpEchoTests)
     {
         recording_sender sender;
-        icmp_echo echo{DESTINATION, REQUEST, LENGTH, START};
+        icmp_echo echo{DESTINATION, REQUEST, LENGTH, TIMEOUT, START};
 
         step Reply(ipv4_address source = DESTINATION, uint16_t sequence = SEQUENCE, size_t length = LENGTH)
         {
@@ -60,7 +61,7 @@ namespace
         CHECK_EQUAL(0, sender.echoes_sent_);
         CHECK_EQUAL(IDENTIFIER, echo.identifier());
 
-        check_step(echo.start(sender), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(echo.start(sender).has_value());
 
         CheckState(State::WAITING);
         CHECK_EQUAL(1, sender.echoes_sent_);
@@ -73,24 +74,16 @@ namespace
         CHECK_EQUAL(START, echo.status().sent_);
     }
 
-    TEST(IcmpEchoTests, EachSendFailureAtOnceSettlesItsState)
+    TEST(IcmpEchoTests, AStartThatFailsSaysWhy)
     {
-        const struct
-        {
-            SendCode code_;
-            State state_;
-        } failures[] = {{SendCode::BAD_DESTINATION, State::BAD_DESTINATION},
-                        {SendCode::NO_ROUTE, State::NO_ROUTE},
-                        {SendCode::TOO_LONG, State::NOT_SENT},
-                        {SendCode::NOT_SENT, State::NOT_SENT}};
+        const SendCode failures[] = {SendCode::BAD_DESTINATION, SendCode::NO_ROUTE, SendCode::TOO_LONG, SendCode::NOT_SENT};
 
-        for (const auto &failure : failures)
+        for (const SendCode failure : failures)
         {
-            icmp_echo failing{DESTINATION, REQUEST, LENGTH, START};
+            icmp_echo failing{DESTINATION, REQUEST, LENGTH, TIMEOUT, START};
 
-            sender.result_ = failure.code_;
-            check_step(failing.start(sender), delivery::ACCEPTED, completion_event::SETTLED);
-            CHECK_EQUAL(static_cast<int>(failure.state_), static_cast<int>(failing.status().state_));
+            sender.result_ = failure;
+            CHECK_EQUAL(static_cast<int>(failure), static_cast<int>(failing.start(sender).result_code()));
         }
     }
 
@@ -104,9 +97,9 @@ namespace
 
         for (const auto &failure : failures)
         {
-            icmp_echo failing{DESTINATION, REQUEST, LENGTH, START};
+            icmp_echo failing{DESTINATION, REQUEST, LENGTH, TIMEOUT, START};
 
-            failing.start(sender);
+            CHECK_TRUE(failing.start(sender).has_value());
             check_step(failing.on_send_failed(failure.failure_), delivery::ACCEPTED, completion_event::SETTLED);
             CHECK_EQUAL(static_cast<int>(failure.state_), static_cast<int>(failing.status().state_));
         }
@@ -114,7 +107,7 @@ namespace
 
     TEST(IcmpEchoTests, AMatchingReplySettlesIt)
     {
-        echo.start(sender);
+        CHECK_TRUE(echo.start(sender).has_value());
 
         check_step(Reply(), delivery::ACCEPTED, completion_event::SETTLED, Counter::ICMP_ECHO_REPLIES);
         CheckState(State::REPLIED);
@@ -124,7 +117,7 @@ namespace
 
     TEST(IcmpEchoTests, AMismatchedReplyChangesNothing)
     {
-        echo.start(sender);
+        CHECK_TRUE(echo.start(sender).has_value());
 
         check_step(Reply(ROUTER), delivery::ACCEPTED, minstd::nullopt);
         check_step(Reply(DESTINATION, SEQUENCE + 1), delivery::ACCEPTED, minstd::nullopt);
@@ -136,7 +129,7 @@ namespace
 
     TEST(IcmpEchoTests, AnErrorAboutItSettlesIt)
     {
-        echo.start(sender);
+        CHECK_TRUE(echo.start(sender).has_value());
 
         check_step(Error(ROUTER), delivery::ACCEPTED, minstd::nullopt);
         check_step(Error(DESTINATION, SEQUENCE + 1), delivery::ACCEPTED, minstd::nullopt);
@@ -152,24 +145,30 @@ namespace
 
     TEST(IcmpEchoTests, OnceSettledNothingChangesIt)
     {
-        echo.start(sender);
+        CHECK_TRUE(echo.start(sender).has_value());
         Reply();
 
         check_step(Reply(), delivery::ACCEPTED, minstd::nullopt);
         check_step(Error(), delivery::ACCEPTED, minstd::nullopt);
         check_step(echo.on_send_failed(send_failure::NOT_SENT), delivery::ACCEPTED, minstd::nullopt);
+        check_step(echo.on_deadline(START + TIMEOUT, sender), delivery::ACCEPTED, minstd::nullopt);
 
         CheckState(State::REPLIED);
+        CHECK_EQUAL(NO_DEADLINE, echo.next_deadline());
         CHECK_TRUE(echo.status().responder_ == DESTINATION);
     }
 
-    TEST(IcmpEchoTests, ItNeverTimesOut)
+    TEST(IcmpEchoTests, ItTimesOutAtItsDeadline)
     {
-        echo.start(sender);
+        CHECK_TRUE(echo.start(sender).has_value());
 
-        CHECK_EQUAL(NO_DEADLINE, echo.next_deadline());
-        check_step(echo.on_deadline(START + 1000000ms, sender), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_EQUAL(START + TIMEOUT, echo.next_deadline());
+        check_step(echo.on_deadline(START + TIMEOUT - 1ms, sender), delivery::ACCEPTED, minstd::nullopt);
         CheckState(State::WAITING);
+
+        check_step(echo.on_deadline(START + TIMEOUT, sender), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(State::TIMED_OUT);
+        CHECK_EQUAL(NO_DEADLINE, echo.next_deadline());
         CHECK_EQUAL(1, sender.echoes_sent_);
     }
 } // namespace

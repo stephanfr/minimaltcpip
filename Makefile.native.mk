@@ -21,7 +21,10 @@ DEPFLAGS := -MMD -MP
 
 INCLUDE_DIRS := -Iinclude -I$(MINIMALCLIB_DIR)/include -I$(MINIMALSTDIO_DIR)/include -I$(MINIMALSTDLIB_DIR)/include $(INCLUDE_DIRS)
 
+#  Made afresh, so the object of a source that was renamed or removed doesn't stay in it
+
 $(LIB): $(CPP_OBJ)
+	/bin/rm -f $(LIB)
 	$(AR) rcs $(LIB) $(CPP_OBJ)
 
 $(OBJ_DIR)/%.o: $(CPP_SRC_DIR)/%.cpp

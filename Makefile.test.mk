@@ -35,7 +35,7 @@ LDLIBS = -lCppUTest -lCppUTestExt -lminimalstdio -lminimalclib -lminimalstdlib
 
 test: clean checkdirs $(TEST_EXE) compile-checks
 
-#  Code that must not compile, checked with minimalstdlib's script
+#  Code that must not compile, checked with minimalstdlib's script.  An owner or a result left unused is an error there.
 
 COMPILE_CHECKS := $(wildcard test/compile_checks/*.cpp)
 
@@ -43,7 +43,7 @@ COMPILE_CHECKS := $(wildcard test/compile_checks/*.cpp)
 
 compile-checks:
 	@for file in $(COMPILE_CHECKS); do \
-		$(MINIMALSTDLIB_DIR)/test/compile_checks/run_compile_checks.sh $$file $(CC) $(INCLUDE_DIRS) $(CPP_FLAGS) || exit 1; \
+		$(MINIMALSTDLIB_DIR)/test/compile_checks/run_compile_checks.sh $$file $(CC) $(INCLUDE_DIRS) $(CPP_FLAGS) -Werror=unused-result || exit 1; \
 	done
 
 $(TEST_EXE): $(TEST_OBJ) $(OBJ)

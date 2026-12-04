@@ -43,7 +43,7 @@ namespace minimaltcpip
 
         if (response)
         {
-            status_.ip_address_ = response->address();
+            status_.address_ = response->address();
             result_ = answer{.ip_address_ = response->address(), .ttl_seconds_ = response->ttl_seconds(), .received_ = input.now_};
             return settle_with_response(lookup_state::RESOLVED);
         }

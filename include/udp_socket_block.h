@@ -40,13 +40,13 @@ namespace minimaltcpip
     enum class receive_udp_result_code : uint32_t
     {
         SUCCESS = 0,
-        NO_SOCKET,
+        CLOSED,
         EMPTY,
     };
 
     //  An open port's queue of datagrams, and the latest error about what was sent from it.
 
-    class udp_socket
+    class udp_socket_block
     {
     public:
 
@@ -57,12 +57,12 @@ namespace minimaltcpip
         using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
         using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
-        explicit udp_socket( udp_port port ) noexcept
+        explicit udp_socket_block( udp_port port ) noexcept
             : port_(port)
         {
         }
 
-        //  RECEIVED only when the queue was empty; network_stack::receive_udp() reports it again while any are left.
+        //  RECEIVED only when the queue was empty; the stack reports it again after a read that leaves some.
 
         step                             on_input( const udp_input              &input,
                                                    control_block_sender         &sender );
@@ -105,5 +105,5 @@ namespace minimaltcpip
         ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
     };
 
-    static_assert(control_block<udp_socket>);
+    static_assert(control_block<udp_socket_block>);
 } // namespace minimaltcpip

@@ -6,34 +6,20 @@
 
 namespace minimaltcpip
 {
-    icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, stack_time now) noexcept
+    icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, milliseconds timeout,
+                         stack_time now) noexcept
         : request_(request),
-          payload_length_(payload_length)
+          payload_length_(payload_length),
+          deadline_(now + timeout)
     {
         status_.state_ = echo_state::WAITING;
         status_.destination_ = destination;
         status_.sent_ = now;
     }
 
-    step icmp_echo::start(control_block_sender &sender)
+    control_block_sender::send_result icmp_echo::start(control_block_sender &sender)
     {
-        switch (sender.send_echo_request(status_.destination_, request_, payload_length_).result_code())
-        {
-        case control_block_sender::send_result_code::SUCCESS:
-            break;
-
-        case control_block_sender::send_result_code::BAD_DESTINATION:
-            return settle(echo_state::BAD_DESTINATION);
-
-        case control_block_sender::send_result_code::NO_ROUTE:
-            return settle(echo_state::NO_ROUTE);
-
-        case control_block_sender::send_result_code::TOO_LONG:
-        case control_block_sender::send_result_code::NOT_SENT:
-            return settle(echo_state::NOT_SENT);
-        }
-
-        return {};
+        return sender.send_echo_request(status_.destination_, request_, payload_length_);
     }
 
     step icmp_echo::on_input(const echo_input &input, control_block_sender &)
@@ -70,9 +56,14 @@ namespace minimaltcpip
         return settle(echo_state::UNREACHABLE);
     }
 
-    step icmp_echo::on_deadline(stack_time, control_block_sender &)
+    step icmp_echo::on_deadline(stack_time now, control_block_sender &)
     {
-        return {};
+        if (now < deadline_)
+        {
+            return {};
+        }
+
+        return settle(echo_state::TIMED_OUT);
     }
 
     step icmp_echo::on_send_failed(send_failure failure)

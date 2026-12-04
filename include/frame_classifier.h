@@ -35,9 +35,13 @@ namespace minimaltcpip
         const uint32_t                         mtu_ = 0;              //  0: no limit
         const interface_configurations         configurations_;
 
+        //  A binding past the table has no address.
+
         const interface_configuration &ours() const noexcept
         {
-            return configurations_[binding_];
+            static constexpr interface_configuration NONE{};
+
+            return (binding_ < configurations_.size()) ? configurations_[binding_] : NONE;
         }
     };
 

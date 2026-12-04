@@ -139,10 +139,12 @@ namespace minimaltcpip
         {
         }
 
-        byte_view bytes() const noexcept
+        byte_view bytes() const & noexcept
         {
             return bytes_.view();
         }
+
+        byte_view bytes() const && = delete;
 
         size_t length() const noexcept
         {
@@ -154,10 +156,12 @@ namespace minimaltcpip
             return bytes().be16(ethernet_header::ETHERTYPE_OFFSET);
         }
 
-        byte_view payload() const noexcept
+        byte_view payload() const & noexcept
         {
             return bytes().subview(ethernet_header::SIZE);
         }
+
+        byte_view payload() const && = delete;
 
     private:
         byte_buffer<CAPACITY> bytes_;

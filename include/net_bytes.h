@@ -161,10 +161,12 @@ namespace minimaltcpip
             return *this;
         }
 
-        byte_view view() const noexcept
+        byte_view view() const & noexcept
         {
             return byte_view(bytes_, length_);
         }
+
+        byte_view view() const && = delete;
 
         size_t length() const noexcept
         {

@@ -89,7 +89,7 @@ namespace minimaltcpip
     {
         //  No socket gets the DHCP client's port.  On an interface whose client runs, start_dhcp() binds it to the client.
 
-        dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT), control_block_id());
+        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT), control_block_id());      //  can't fail: empty
     }
 
     network_stack::index_result network_stack::find(const network_interface &interface) const
@@ -179,7 +179,7 @@ namespace minimaltcpip
         binding_sender sender(*this, *index, now_ms);
 
         bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now_ms, sender);
-        dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));
+        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));     //  can't fail: claim() freed it
 
         return true;
     }
@@ -397,8 +397,8 @@ namespace minimaltcpip
         case immediate_reply::reply_kind::ECHO_REPLY:
             if (const route_result way = output_.route_from(index, reply.addresses().destination_))
             {
-                output_.send(*way, icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()), now_ms,
-                             ipv4_output::NO_OWNER);
+                (void)output_.send(*way, icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()), now_ms,
+                                   ipv4_output::NO_OWNER);      //  the pinger tries again
             }
             else
             {
@@ -604,8 +604,8 @@ namespace minimaltcpip
 
         next_icmp_error_ms_ = now_ms + ICMP_ERROR_INTERVAL_MS;
         increment(counter::ICMP_ERRORS_SENT);
-        output_.send(*way, icmp_error_datagram_for({.source_ = destination, .destination_ = source}, output_.next_identification(), error, quote),
-                     now_ms, ipv4_output::NO_OWNER);
+        (void)output_.send(*way, icmp_error_datagram_for({.source_ = destination, .destination_ = source}, output_.next_identification(), error, quote),
+                           now_ms, ipv4_output::NO_OWNER);      //  errors are best effort
     }
 
     //  RFC 1122 3.2.2.2: taken only from the current first hop for the destination, about a datagram we sent, and naming
@@ -790,7 +790,7 @@ namespace minimaltcpip
     {
         //  A broadcast needs no route: it goes out of this binding.
 
-        const route_result way = endpoints.destination_.is_broadcast() ? route_result(stack_.output_.broadcast_from(binding_))
+        const route_result way = endpoints.destination_.is_broadcast() ? stack_.output_.broadcast_from(binding_)
                                                                        : stack_.output_.route_from(binding_, endpoints.destination_);
 
         if (!way)
@@ -803,7 +803,7 @@ namespace minimaltcpip
                                                         {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
 
         stack_.increment(counter::UDP_SENT);
-        stack_.output_.send(*way, datagram, now_ms_, stack_.binding_id(binding_));
+        (void)stack_.output_.send(*way, datagram, now_ms_, stack_.binding_id(binding_));     //  DHCP retries
     }
 
     minstd::simple_result network_stack::binding_sender::send_arp_probe(ipv4_address address)
@@ -1008,7 +1008,7 @@ namespace minimaltcpip
         const control_block_id which = *echoes_.allocate(destination, request, payload_length, now_ms);
         icmp_echo &echo = *echoes_.find(which);
 
-        dispatcher_.bind(dispatch_key::for_echo(identifier), which);
+        (void)dispatcher_.bind(dispatch_key::for_echo(identifier), which);     //  can't fail: the slot's own identifier
 
         owner_sender sender(*this, which, now_ms);
 
@@ -1101,7 +1101,7 @@ namespace minimaltcpip
         const uint16_t port = ephemeral_port();
         const control_block_id which = *lookups_.allocate(*parsed, *source, id, port);
 
-        dispatcher_.bind(dispatch_key::for_udp(port), which);
+        (void)dispatcher_.bind(dispatch_key::for_udp(port), which);     //  can't fail: ephemeral_port() found it free
 
         owner_sender sender(*this, which, now_ms);
 
@@ -1152,7 +1152,7 @@ namespace minimaltcpip
         const uint16_t opened_port = (port != 0) ? port : ephemeral_port();
         const control_block_id which = *sockets_.allocate(opened_port);
 
-        dispatcher_.bind(dispatch_key::for_udp(opened_port), which);
+        (void)dispatcher_.bind(dispatch_key::for_udp(opened_port), which);     //  can't fail: checked free above
 
         return udp_socket_handle(which);
     }

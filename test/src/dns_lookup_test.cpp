@@ -36,7 +36,8 @@ namespace
 
     Message Response(uint16_t id, uint16_t flags = 0x8180)
     {
-        Message message(dns_query{id, Name()}.to_bytes().view());
+        const dns_query::bytes_type query = dns_query{id, Name()}.to_bytes();
+        Message message(query.view());
         const size_t question = message.length();
         const bool answered = (flags & 0x020F) == 0;
 

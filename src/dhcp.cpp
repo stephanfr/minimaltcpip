@@ -372,7 +372,9 @@ namespace minimaltcpip
                                       .server_identifier_ = outgoing.server_identifier_,
                                       .requested_ip_address_ = outgoing.requested_ip_address_};
 
-        sender.send_dhcp(message.to_bytes().view(), endpoints);
+        const dhcp_message::message_buffer bytes = message.to_bytes();
+
+        sender.send_dhcp(bytes.view(), endpoints);
     }
 
     void dhcp_client::start(const mac_address &hardware, const secure_random &random, uint64_t now_ms, dhcp_sender &sender)

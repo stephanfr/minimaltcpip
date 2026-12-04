@@ -104,7 +104,14 @@ namespace minimaltcpip
 
     ipv4_output::route_result ipv4_output::route_from(uint32_t link, ipv4_address destination) const noexcept
     {
-        const interface_configuration &configuration = links_[link].config_;
+        const link_result bound = bound_link(link);
+
+        if (!bound)
+        {
+            return minstd::unexpected(send_result_code::NO_ROUTE);
+        }
+
+        const interface_configuration &configuration = bound->config_;
 
         if (!is_sendable(destination, destinations::HOSTS))
         {
@@ -129,8 +136,13 @@ namespace minimaltcpip
         return route_entry(link, gateway_for(link, destination));
     }
 
-    ipv4_output::route_entry ipv4_output::broadcast_from(uint32_t link) const noexcept
+    ipv4_output::route_result ipv4_output::broadcast_from(uint32_t link) const noexcept
     {
+        if (!bound_link(link))
+        {
+            return minstd::unexpected(send_result_code::NO_ROUTE);
+        }
+
         return route_entry(link, ipv4_address::broadcast());
     }
 
@@ -141,7 +153,14 @@ namespace minimaltcpip
 
     bool ipv4_output::over_mtu(const route_entry &way, size_t datagram_length) const noexcept
     {
-        const uint32_t mtu = links_[way.link()].nic().mtu();
+        const link_result bound = bound_link(way.link());
+
+        if (!bound)
+        {
+            return false;
+        }
+
+        const uint32_t mtu = bound->nic().mtu();
 
         return (mtu != 0) && (datagram_length > mtu);
     }
@@ -153,12 +172,22 @@ namespace minimaltcpip
 
     void ipv4_output::resolve_hop(const route_entry &way, uint64_t now_ms)
     {
-        start_arp(way, now_ms, arp_cache::entry_use::OURS);
+        if (bound_link(way.link()))
+        {
+            start_arp(way, now_ms, arp_cache::entry_use::OURS);
+        }
     }
 
     ipv4_output::send_result ipv4_output::send(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
     {
-        const mac_address our_mac = links_[way.link()].nic().address();
+        const link_result bound = bound_link(way.link());
+
+        if (!bound)
+        {
+            return minstd::unexpected(send_result_code::NO_ROUTE);
+        }
+
+        const mac_address our_mac = bound->nic().address();
         const arp_cache::entry_use use = (owner == NO_OWNER) ? arp_cache::entry_use::OTHERS : arp_cache::entry_use::OURS;
         minstd::simple_result sent;
 
@@ -192,18 +221,32 @@ namespace minimaltcpip
 
     void ipv4_output::send_arp_reply(uint32_t link, const mac_address &target_hardware, ipv4_address target)
     {
-        const arp_packet packet = {arp_packet::REPLY, {.sender_mac_address_ = links_[link].nic().address(),
-                                                       .sender_ip_address_ = links_[link].config_.ip_address_,
+        const link_result bound = bound_link(link);
+
+        if (!bound)
+        {
+            return;
+        }
+
+        const arp_packet packet = {arp_packet::REPLY, {.sender_mac_address_ = bound->nic().address(),
+                                                       .sender_ip_address_ = bound->config_.ip_address_,
                                                        .target_mac_address_ = target_hardware,
                                                        .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REPLIES_SENT);
-        send_frame(link, packet.to_frame());
+        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
     }
 
     minstd::simple_result ipv4_output::send_arp_probe(uint32_t link, ipv4_address address)
     {
-        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].nic().address(),
+        const link_result bound = bound_link(link);
+
+        if (!bound)
+        {
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        }
+
+        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->nic().address(),
                                                          .sender_ip_address_ = ipv4_address(),
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
@@ -220,18 +263,25 @@ namespace minimaltcpip
 
     void ipv4_output::send_arp_announcement(uint32_t link, ipv4_address address)
     {
-        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].nic().address(),
+        const link_result bound = bound_link(link);
+
+        if (!bound)
+        {
+            return;
+        }
+
+        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->nic().address(),
                                                          .sender_ip_address_ = address,
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
 
         statistics_.increment(stack_counters::ARP_ANNOUNCEMENTS_SENT);
-        send_frame(link, packet.to_frame());
+        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
     }
 
     void ipv4_output::learn_neighbour(uint32_t link, ipv4_address address, const mac_address &hardware, uint64_t now_ms, bool create)
     {
-        if (neighbours_[link].update(address, hardware, now_ms, create))
+        if (bound_link(link) && neighbours_[link].update(address, hardware, now_ms, create))
         {
             release(route_entry(link, address), now_ms);
         }
@@ -239,7 +289,10 @@ namespace minimaltcpip
 
     void ipv4_output::learn_route(uint32_t link, const redirected_host &host, uint64_t now_ms) noexcept
     {
-        routes_.learn(link, host.destination_, host.gateway_, now_ms);
+        if (bound_link(link))
+        {
+            routes_.learn(link, host.destination_, host.gateway_, now_ms);
+        }
     }
 
     void ipv4_output::forget_routes(uint32_t link) noexcept
@@ -249,6 +302,11 @@ namespace minimaltcpip
 
     void ipv4_output::forget_link(uint32_t link)
     {
+        if (link >= MAX_LINKS)
+        {
+            return;
+        }
+
         for (held_datagram &held : held_)
         {
             if (held.used_ && (held.link_ == link))
@@ -261,8 +319,23 @@ namespace minimaltcpip
         routes_.forget(link);
     }
 
+    ipv4_output::neighbours_result ipv4_output::neighbours(uint32_t link) const noexcept
+    {
+        if (!bound_link(link))
+        {
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        }
+
+        return neighbours_[link];
+    }
+
     void ipv4_output::poll_neighbours(uint32_t link, uint64_t now_ms)
     {
+        if (!bound_link(link))
+        {
+            return;
+        }
+
         neighbours_[link].poll(
             now_ms,
             [&](ipv4_address address)
@@ -319,6 +392,16 @@ namespace minimaltcpip
         return next;
     }
 
+    ipv4_output::link_result ipv4_output::bound_link(uint32_t link) const noexcept
+    {
+        if ((link >= MAX_LINKS) || !links_[link].bound())
+        {
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        }
+
+        return links_[link];
+    }
+
     ipv4_address ipv4_output::gateway_for(uint32_t link, ipv4_address destination) const noexcept
     {
         const route_cache::gateway_result redirected = routes_.gateway_for(link, destination);
@@ -358,7 +441,7 @@ namespace minimaltcpip
                                                          .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REQUESTS_SENT);
-        send_frame(link, packet.to_frame());
+        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
     }
 
     void ipv4_output::start_arp(const route_entry &way, uint64_t now_ms, arp_cache::entry_use use)

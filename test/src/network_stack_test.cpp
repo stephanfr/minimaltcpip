@@ -1194,7 +1194,7 @@ namespace
 
     TEST(NetworkStackTests, OffLinkDestinationsGoThroughTheGateway)
     {
-        stack.start_echo(REMOTE, 1, 0, now);
+        CHECK_TRUE(stack.start_echo(REMOTE, 1, 0, now).has_value());
 
         AnswerArp(PEER, PEER_MAC);
 
@@ -1455,7 +1455,10 @@ namespace
         CHECK_EQUAL(1U, stack.count(Counter::IP_NOT_FOR_US));
 
         frame_for_us();
-        CHECK_TRUE(ipv4_header::parse(edited.frame()).has_value());
+
+        const ethernet_frame whole = edited.frame();
+
+        CHECK_TRUE(ipv4_header::parse(whole).has_value());
         edited.set_be16(IP + 2, ipv4_header::SIZE + icmp_message::HEADER_SIZE + 7);
         edited.set_be16(IP + 6, 0x2000); //  more fragments, in a length that isn't a multiple of 8
         edited.reseal_ipv4();
@@ -1776,9 +1779,9 @@ namespace
         };
 
         unused([&] { stack.input(nic, ArpFrame(arp_packet::REQUEST, PEER_ASKS_FOR_HOST), now); });
-        unused([&] { stack.start_echo(PEER, 1, 0, now); });
-        unused([&] { stack.start_lookup("peer.example", now); });
-        unused([&] { stack.send_udp(socket, {.ip_address_ = PEER, .port_ = 7}, byte_view(payload), now); });
+        unused([&] { (void)stack.start_echo(PEER, 1, 0, now); });
+        unused([&] { (void)stack.start_lookup("peer.example", now); });
+        unused([&] { (void)stack.send_udp(socket, {.ip_address_ = PEER, .port_ = 7}, byte_view(payload), now); });
     }
 
     TEST(NetworkStackStaticAddressTests, AnAddressTakenWhileTheLinkWasDownIsGivenUp)

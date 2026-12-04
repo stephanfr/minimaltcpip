@@ -40,7 +40,8 @@ namespace minimaltcpip
     //  Sends IPv4 datagrams and ARP packets: chooses the route, and holds a datagram while ARP resolves its next hop.
     //
     //      It reads the links but never changes them, and keeps references to all three things it is made with, so each
-    //      must outlive it.  Call forget_link() before changing a link's interface, or the address it uses.
+    //      must outlive it.  Call forget_link() before changing a link's interface, or the address it uses.  A link number
+    //      past the table, or a link with no interface, is refused: nothing is sent or learned for it.
     //
     //      if (const ipv4_output::route_result way = output.route(destination, ipv4_output::destinations::HOSTS))
     //      {
@@ -128,6 +129,7 @@ namespace minimaltcpip
         using send_result = control_block_sender::send_result;
         using send_result_code = control_block_sender::send_result_code;
         using route_result = minstd::value_result<send_result_code, route_entry>;
+        using neighbours_result = minstd::reference_result<minstd::simple_success_or_failure, const arp_cache>;
 
         ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
 
@@ -147,7 +149,7 @@ namespace minimaltcpip
 
         //  The limited broadcast out of this link, which needs no address: a DHCP client has none yet.
 
-        route_entry              broadcast_from( uint32_t link ) const noexcept;
+        route_result             broadcast_from( uint32_t link ) const noexcept;
 
         ipv4_address             source_for( const route_entry &way ) const noexcept;
 
@@ -168,7 +170,7 @@ namespace minimaltcpip
 
         //  At once if the next hop's hardware address is known, else held while ARP resolves it, which can drop an older
         //      one to make room.  Only a held datagram's owner is told that it was dropped, unless it is the one sending
-        //      now.  A failure at once is only returned.
+        //      now.  A failure at once is only returned: NO_ROUTE if the way's link has lost its interface since.
 
         send_result              send( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
 
@@ -193,10 +195,7 @@ namespace minimaltcpip
 
         void                     forget_link( uint32_t link );
 
-        const arp_cache          &neighbours( uint32_t link ) const noexcept
-        {
-            return neighbours_[link];
-        }
+        neighbours_result        neighbours( uint32_t link ) const noexcept;
 
         //  ARP's retries and expiry on one bound link.
 
@@ -224,6 +223,10 @@ namespace minimaltcpip
         uint16_t                                         next_identification_ = 1;
 
         //  Methods
+
+        using link_result = minstd::reference_result<minstd::simple_success_or_failure, const ipv4_link>;
+
+        link_result              bound_link( uint32_t link ) const noexcept;
 
         //  The limited broadcast, or the broadcast of any link's subnet.
 

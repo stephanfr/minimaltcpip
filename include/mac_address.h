@@ -75,10 +75,12 @@ namespace minimaltcpip
             return (index < LENGTH) ? ip_address_[index] : 0;
         }
 
-        byte_view bytes() const noexcept
+        byte_view bytes() const & noexcept
         {
             return byte_view(ip_address_);
         }
+
+        byte_view bytes() const && = delete;
 
         //  C++20 synthesizes operator!= from operator==
 

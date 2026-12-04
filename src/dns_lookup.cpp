@@ -118,7 +118,7 @@ namespace minimaltcpip
 
         status_.queries_++;
         deadline_ms_ = now_ms + RETRY_MS;
-        sender.send_udp(port_, {.ip_address_ = source_.server_, .port_ = DNS_SERVER_PORT}, query.view());
+        (void)sender.send_udp(port_, {.ip_address_ = source_.server_, .port_ = DNS_SERVER_PORT}, query.view());
 
         return {.counts_ = counter_set().add(stack_counters::DNS_QUERIES_SENT)};
     }

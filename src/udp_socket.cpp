@@ -56,7 +56,7 @@ namespace minimaltcpip
 
         const receive_result received = *oldest;
 
-        queue_.pop_front();
+        (void)queue_.pop_front();         //  can't fail: front() found it
 
         return received;
     }

@@ -60,10 +60,12 @@ namespace minimaltcpip
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
-        const minstd::string &text() const noexcept
+        const minstd::string &text() const & noexcept
         {
             return text_;
         }
+
+        const minstd::string &text() const && = delete;
 
         bool empty() const noexcept
         {
@@ -85,7 +87,8 @@ namespace minimaltcpip
 
     //  An A query for a name, recursion desired.
     //
-    //      send(dns_query{id, name}.to_bytes().view());
+    //      const dns_query::bytes_type query = dns_query{id, name}.to_bytes();
+    //      send(query.view());
 
     class dns_query
     {

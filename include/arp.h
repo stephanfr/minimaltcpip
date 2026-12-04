@@ -213,9 +213,18 @@ namespace minimaltcpip
 
         uint64_t next_deadline() const noexcept;
 
-        const entry &at(uint32_t index) const noexcept
+        //  visit(entry) for each entry in use.
+
+        template <typename Visit>
+        void for_each( Visit       &&visit ) const
         {
-            return entries_[index];
+            for (const entry &slot : entries_)
+            {
+                if (slot.state_ != entry_state::FREE)
+                {
+                    visit(slot);
+                }
+            }
         }
 
     private:

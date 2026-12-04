@@ -347,16 +347,18 @@ namespace
     ethernet_frame DhcpFrame(const dhcp_message &reply, ipv4_address destination)
     {
         const mac_address mac = destination.is_broadcast() ? ETHERNET_BROADCAST : HOST_MAC;
+        const dhcp_message::message_buffer bytes = reply.to_bytes();
 
         return UdpFrame(mac, {.source_ = SERVER, .destination_ = destination}, {.source_ = DHCP_SERVER_PORT, .destination_ = DHCP_CLIENT_PORT},
-                        reply.to_bytes().view());
+                        bytes.view());
     }
 
     //  An answer to a query for 'name' with id 'id': an A record, or a name error.
 
     dns_message DnsResponse(uint16_t id, minstd::string_view name, bool found, ipv4_address address, uint32_t ttl)
     {
-        dns_message message(dns_query{id, Name(name)}.to_bytes().view());
+        const dns_query::bytes_type query = dns_query{id, Name(name)}.to_bytes();
+        dns_message message(query.view());
         const size_t question = message.length();
 
         message.set_be16(2, found ? 0x8180 : 0x8183);
@@ -583,12 +585,16 @@ namespace
         CHECK_TRUE(identifier->subview(1) == HOST_MAC.bytes());
 
         discover.type_ = dhcp_message::message_type::RELEASE;
-        CHECK_FALSE(FindOption(discover.to_bytes().view(), dhcp_option::OPTION_PARAMETER_LIST).has_value());
+        const dhcp_message::message_buffer release = discover.to_bytes();
+
+        CHECK_FALSE(FindOption(release.view(), dhcp_option::OPTION_PARAMETER_LIST).has_value());
     }
 
     TEST(DhcpMessageTests, MalformedMessagesAreRefused)
     {
-        data = byte_editor<dhcp_message_test_access::MAX_SIZE>(Reply(dhcp_message::message_type::OFFER, 1).to_bytes().view());
+        const dhcp_message::message_buffer offer = Reply(dhcp_message::message_type::OFFER, 1).to_bytes();
+
+        data = byte_editor<dhcp_message_test_access::MAX_SIZE>(offer.view());
 
         const size_t length = data.length();
 
@@ -626,7 +632,9 @@ namespace
 
     TEST(DhcpMessageTests, FirstInstanceOfAnOptionCounts)
     {
-        data = byte_editor<dhcp_message_test_access::MAX_SIZE>(Reply(dhcp_message::message_type::ACK, 1).to_bytes().view());
+        const dhcp_message::message_buffer ack = Reply(dhcp_message::message_type::ACK, 1).to_bytes();
+
+        data = byte_editor<dhcp_message_test_access::MAX_SIZE>(ack.view());
 
         CHECK_TRUE(FindOption(data.bytes(), dhcp_option::OPTION_ROUTER).has_value());
 
@@ -2050,8 +2058,11 @@ namespace
 
     TEST(DnsNameTests, NamesAreLowerCasedWithoutTheTrailingDot)
     {
-        STRCMP_EQUAL("peer.tnic", Name("Peer.TNIC.").text().c_str());
-        STRCMP_EQUAL("a-1.b2.example", Name("a-1.b2.example").text().c_str());
+        const dns_name dotted = Name("Peer.TNIC.");
+        const dns_name hyphenated = Name("a-1.b2.example");
+
+        STRCMP_EQUAL("peer.tnic", dotted.text().c_str());
+        STRCMP_EQUAL("a-1.b2.example", hyphenated.text().c_str());
         CHECK_TRUE(dns_name::parse("localhost").has_value());
         CHECK_TRUE(dns_name::parse("1.2.3.x4").has_value());
         CHECK_TRUE(Name("PEER.tnic") == Name("peer.TNIC."));
@@ -2123,7 +2134,9 @@ namespace
     {
         const minstd::array<char, 9> unterminated = {'p', 'e', 'e', 'r', '.', 't', 'n', 'i', 'c'};
 
-        STRCMP_EQUAL("peer.tnic", Name(minstd::string_view(unterminated.data(), unterminated.size())).text().c_str());
+        const dns_name name = Name(minstd::string_view(unterminated.data(), unterminated.size()));
+
+        STRCMP_EQUAL("peer.tnic", name.text().c_str());
     }
 
 #pragma GCC diagnostic push
@@ -2136,7 +2149,9 @@ namespace
     {
         const minstd::array<uint8_t, 27> expected = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 4, 'p', 'e', 'e', 'r', 4, 't', 'n', 'i', 'c', 0, 0, 1, 0, 1};
 
-        CHECK_TRUE(dns_query(0x1234, Name("peer.tnic")).to_bytes().view() == byte_view(expected));
+        const dns_query::bytes_type query = dns_query(0x1234, Name("peer.tnic")).to_bytes();
+
+        CHECK_TRUE(query.view() == byte_view(expected));
     }
 
     TEST(DnsMessageTests, TheLongestNameFillsTheQueryExactly)
@@ -2178,7 +2193,8 @@ namespace
         //  www.tnic CNAME host.tnic (TTL 30), then host.tnic A 10.0.2.7 (TTL 300) -- written A first.
 
         const minstd::array<uint8_t, 5> host_label = {4, 'h', 'o', 's', 't'};
-        dns_message data(dns_query{9, Name("www.tnic")}.to_bytes().view());
+        const dns_query::bytes_type query = dns_query{9, Name("www.tnic")}.to_bytes();
+        dns_message data(query.view());
         size_t at = data.length();
 
         data.set_be16(2, 0x8180);
@@ -2888,10 +2904,10 @@ namespace
         configuration = stack.configured(nic).value();
         CHECK_TRUE(configuration.ip_address_.is_unspecified());
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES_LOST));
-        for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
-        {
-            CHECK_EQUAL(static_cast<int>(arp_cache::entry_state::FREE), static_cast<int>(stack.neighbours(nic)->at(i).state_));
-        }
+        uint32_t neighbours = 0;
+
+        stack.neighbours(nic)->for_each([&](const arp_cache::entry &) { neighbours++; });
+        CHECK_EQUAL(0U, neighbours);
 
         const uint64_t leased = Lease(60000);
 

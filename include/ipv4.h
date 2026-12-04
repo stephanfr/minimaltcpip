@@ -47,6 +47,8 @@ namespace minimaltcpip
 
         static parse_result parse(const ethernet_frame &frame) noexcept;
 
+        static parse_result parse(const ethernet_frame &&frame) = delete;
+
         //  A packet outside a frame, such as a reassembled one.
 
         static parse_result parse(byte_view packet) noexcept;
@@ -182,10 +184,12 @@ namespace minimaltcpip
 
         ethernet_frame to_frame(const link_addresses &link) const noexcept;
 
-        byte_view bytes() const noexcept
+        byte_view bytes() const & noexcept
         {
             return bytes_.view();
         }
+
+        byte_view bytes() const && = delete;
 
         size_t length() const noexcept
         {

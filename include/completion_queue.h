@@ -78,7 +78,7 @@ namespace minimaltcpip
 
             const take_result taken = *oldest;
 
-            waiting_.pop_front();
+            (void)waiting_.pop_front();         //  can't fail: front() found it
 
             return taken;
         }

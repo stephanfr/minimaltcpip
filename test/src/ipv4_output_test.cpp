@@ -50,6 +50,8 @@ namespace
 
     constexpr uint32_t NEAR = 0;
     constexpr uint32_t FAR = 1;
+    constexpr uint32_t UNBOUND = 2;
+    constexpr uint32_t PAST_THE_TABLE = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
 
     constexpr control_block_id OWNER = {.kind_ = control_block_kind::ECHO, .slot_ = 1, .generation_ = 7};
     constexpr control_block_id OTHER_OWNER = {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = 2, .generation_ = 9};
@@ -179,6 +181,16 @@ namespace
             return statistics.value(which);
         }
 
+        uint32_t Resolved(uint32_t link) const
+        {
+            uint32_t resolved = 0;
+
+            output.neighbours(link)->for_each([&](const arp_cache::entry &entry)
+                                              { resolved += (entry.state_ == arp_cache::entry_state::RESOLVED) ? 1 : 0; });
+
+            return resolved;
+        }
+
         ipv4_output::route_result FindRoute(ipv4_address destination) const
         {
             return output.route(destination, Destinations::HOSTS_AND_BROADCASTS);
@@ -288,6 +300,9 @@ namespace
 
     TEST_GROUP_BASE(Ipv4OutputDeadlineTests, Ipv4OutputFixture)
     {};
+
+    TEST_GROUP_BASE(Ipv4OutputLinkTests, Ipv4OutputFixture)
+    {};
 #pragma GCC diagnostic pop
 
     //  Routes
@@ -378,10 +393,7 @@ namespace
         links[NEAR].config_ = interface_configuration();
         CheckRoute(FindRoute(ipv4_address::broadcast()), FAR, ipv4_address::broadcast());
 
-        const ipv4_output::route_entry way = output.broadcast_from(NEAR);
-
-        CHECK_EQUAL(NEAR, way.link());
-        CHECK_TRUE(way.next_hop() == ipv4_address::broadcast());
+        CheckRoute(output.broadcast_from(NEAR), NEAR, ipv4_address::broadcast());
     }
 
     TEST(Ipv4OutputRouteTests, ALearnedRouteMovesOneHostOnOneLink)
@@ -473,7 +485,7 @@ namespace
         links[NEAR].config_ = interface_configuration();
 
         const ipv4_output::send_result sent =
-            output.send(output.broadcast_from(NEAR), Datagram(ipv4_address::broadcast()), NOW, ipv4_output::NO_OWNER);
+            output.send(*output.broadcast_from(NEAR), Datagram(ipv4_address::broadcast()), NOW, ipv4_output::NO_OWNER);
 
         CheckSent(SendCode::SUCCESS, sent.result_code());
         CHECK_EQUAL(2, near_nic.count_);
@@ -832,8 +844,8 @@ namespace
 
         output.learn_neighbour(NEAR, NEAR_PEER, PEER_MAC, NOW, true);
         CHECK_TRUE(output.hop_is_known(Route(NEAR_PEER), NOW));
-        CHECK_EQUAL(static_cast<int>(arp_cache::entry_state::RESOLVED), static_cast<int>(output.neighbours(NEAR).at(0).state_));
-        CHECK_EQUAL(static_cast<int>(arp_cache::entry_state::FREE), static_cast<int>(output.neighbours(FAR).at(0).state_));
+        CHECK_EQUAL(1U, Resolved(NEAR));
+        CHECK_EQUAL(0U, Resolved(FAR));
     }
 
     //  Deadlines
@@ -859,5 +871,91 @@ namespace
 
         links[FAR].interface_.reset();
         CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+    }
+
+    //  Link numbers
+
+    TEST(Ipv4OutputLinkTests, OnlyABoundLinkHasABroadcastRoute)
+    {
+        CheckRoute(output.broadcast_from(NEAR), NEAR, ipv4_address::broadcast());
+
+        for (const uint32_t link : {UNBOUND, PAST_THE_TABLE})
+        {
+            CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.broadcast_from(link).result_code()));
+        }
+    }
+
+    TEST(Ipv4OutputLinkTests, NothingIsSentOrLearnedForALinkUnboundOrPastTheTable)
+    {
+        links[UNBOUND].config_ = NEAR_CONFIGURATION;
+
+        for (const uint32_t link : {UNBOUND, PAST_THE_TABLE})
+        {
+            CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.route_from(link, NEAR_PEER).result_code()));
+            output.send_arp_reply(link, PEER_MAC, NEAR_PEER);
+            CHECK_FALSE(output.send_arp_probe(link, SILENT).has_value());
+            output.send_arp_announcement(link, SILENT);
+            output.learn_neighbour(link, NEAR_PEER, PEER_MAC, NOW, true);
+            output.learn_route(link, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
+            output.poll_neighbours(link, NOW + arp_cache::RETRY_MS);
+            CHECK_FALSE(output.neighbours(link).has_value());
+        }
+
+        CHECK_EQUAL(0, near_nic.count_ + far_nic.count_);
+        CHECK_EQUAL(0, Count(Counter::ARP_REPLIES_SENT) + Count(Counter::ARP_PROBES_SENT) + Count(Counter::ARP_ANNOUNCEMENTS_SENT));
+
+        //  Bound now, it has learned nothing: no neighbour and no route.
+
+        links[UNBOUND].interface_ = minstd::reference_wrapper<network_interface>(far_nic);
+
+        CHECK_EQUAL(0U, Resolved(UNBOUND));
+        CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+    }
+
+    TEST(Ipv4OutputLinkTests, ForgettingALinkPastTheTableChangesNothing)
+    {
+        CheckSent(SendCode::SUCCESS, Send(SILENT));
+
+        output.forget_link(PAST_THE_TABLE);
+        output.forget_routes(PAST_THE_TABLE);
+        Learn(SILENT);
+
+        CHECK_EQUAL(2, near_nic.count_);
+        CheckDatagram(near_nic.frames_[1], PEER_MAC, SILENT, 1);
+    }
+
+    TEST(Ipv4OutputLinkTests, ARouteToALinkUnboundSinceSendsNothing)
+    {
+        const ipv4_output::route_entry known = Route(NEAR_PEER);
+        const ipv4_output::route_entry unknown = Route(SILENT);
+        const ipv4_output::route_entry another = Route(FIRST_NEWER);
+
+        Learn(NEAR_PEER);
+        output.resolve_hop(unknown, NOW);
+        CHECK_EQUAL(1, near_nic.count_);
+
+        links[NEAR] = ipv4_link();
+
+        CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.send(known, Datagram(NEAR_PEER), NOW, OWNER).result_code()));
+        CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.send(another, Datagram(FIRST_NEWER), NOW, OWNER).result_code()));
+        CHECK_FALSE(output.over_mtu(known, 2000));
+        output.resolve_hop(another, NOW);
+        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_MS);
+
+        CHECK_EQUAL(1, near_nic.count_);
+        CHECK_EQUAL(1, Count(Counter::ARP_REQUESTS_SENT));
+    }
+
+    TEST(Ipv4OutputLinkTests, ALinkPastTheTableIsNeverRead)
+    {
+        //  Links of their own, outside the fixture, so that a read past them is one ASan sees.
+
+        const ipv4_links own_links;
+        ipv4_output own_output{own_links, statistics, listener};
+
+        CHECK_FALSE(own_output.broadcast_from(PAST_THE_TABLE).has_value());
+        CHECK_FALSE(own_output.route_from(PAST_THE_TABLE, NEAR_PEER).has_value());
+        CHECK_FALSE(own_output.neighbours(PAST_THE_TABLE).has_value());
+        CHECK_FALSE(own_output.send_arp_probe(PAST_THE_TABLE, SILENT).has_value());
     }
 } // namespace

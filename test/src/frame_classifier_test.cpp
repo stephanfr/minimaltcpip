@@ -364,6 +364,16 @@ namespace
         }
     }
 
+    TEST(FrameClassifierIpv4Tests, ABindingPastTheTableHasNoAddress)
+    {
+        const classify_context past{.binding_ = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS, .hardware_ = HOST_MAC, .mtu_ = MTU,
+                                    .configurations_ = Configurations()};
+
+        CHECK_TRUE(past.ours().ip_address_.is_unspecified());
+        CHECK_EQUAL(0U, past.ours().prefix_length_);
+        CheckDropped(frame_classifier::classify_ipv4(past, UdpFrame(), false));
+    }
+
     TEST(FrameClassifierIpv4Tests, AFragmentIsReassembledBeforeItsProtocolIsRead)
     {
         for (const uint16_t fragment : {uint16_t(0x2000), uint16_t(0x0001)})

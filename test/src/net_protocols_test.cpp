@@ -7,6 +7,7 @@
 #include "frame_editor.h"
 #include "arp_test_access.h"
 #include "arp.h"
+#include "dns.h"
 #include "ethernet.h"
 #include "icmp.h"
 #include "ipv4.h"
@@ -236,6 +237,33 @@ namespace
         CHECK_EQUAL(ethernet_frame::CAPACITY, longest.length());
         CHECK_TRUE(longest.bytes() == byte_view(received).first(ethernet_frame::CAPACITY));
     }
+
+    //  A view of a temporary's bytes or text would dangle once the statement ends, so asking for one doesn't compile.  A
+    //      view of a named object does, and so does one from a type that only views bytes it doesn't own.
+
+    template <typename T>
+    concept viewable = requires(T &&owner) { static_cast<T &&>(owner).view(); };
+
+    template <typename T>
+    concept has_bytes = requires(T &&owner) { static_cast<T &&>(owner).bytes(); };
+
+    template <typename T>
+    concept has_payload = requires(T &&owner) { static_cast<T &&>(owner).payload(); };
+
+    template <typename T>
+    concept has_text = requires(T &&owner) { static_cast<T &&>(owner).text(); };
+
+    template <typename T>
+    concept parsable_as_ipv4 = requires(T &&frame) { ipv4_header::parse(static_cast<T &&>(frame)); };
+
+    static_assert(viewable<const byte_buffer<4> &> && !viewable<byte_buffer<4>>);
+    static_assert(has_bytes<const ethernet_frame &> && !has_bytes<ethernet_frame>);
+    static_assert(has_payload<const ethernet_frame &> && !has_payload<ethernet_frame>);
+    static_assert(has_bytes<const ipv4_datagram &> && !has_bytes<ipv4_datagram>);
+    static_assert(has_bytes<const mac_address &> && !has_bytes<mac_address>);
+    static_assert(has_text<const dns_name &> && !has_text<dns_name>);
+    static_assert(parsable_as_ipv4<const ethernet_frame &> && !parsable_as_ipv4<ethernet_frame>);
+    static_assert(has_bytes<ipv4_header> && has_payload<ipv4_header> && has_payload<udp_datagram> && has_payload<icmp_message>);
 
     TEST(ByteViewTests, FirstNeverReachesPastTheView)
     {
@@ -478,6 +506,15 @@ namespace
 
     using Use = arp_cache::entry_use;
 
+    uint32_t InUse(const arp_cache &cache, Use use)
+    {
+        uint32_t count = 0;
+
+        cache.for_each([&](const arp_cache::entry &entry) { count += (entry.use_ == use) ? 1 : 0; });
+
+        return count;
+    }
+
     TEST(ArpCacheTests, ResolvesAndLooksUp)
     {
         arp_cache cache;
@@ -491,6 +528,44 @@ namespace
         CHECK_TRUE(cache.lookup(PEER, 30, Use::OURS).value() == PEER_MAC);
         CHECK_TRUE(cache.update(PEER, PEER_MAC, 40, false));
     }
+
+    TEST(ArpCacheTests, ForEachVisitsOnlyTheEntriesInUse)
+    {
+        const ipv4_address resolving(10, 0, 2, 3);
+        arp_cache cache;
+        uint32_t visits = 0;
+
+        cache.for_each([&](const arp_cache::entry &) { visits++; });
+        CHECK_EQUAL(0U, visits);
+
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, 0, true));
+        CHECK_TRUE(cache.resolve(resolving, 0, Use::OURS));
+
+        cache.for_each([&](const arp_cache::entry &entry)
+                       {
+                           visits++;
+
+                           if (entry.ip_address_ == PEER)
+                           {
+                               CHECK_EQUAL(static_cast<int>(arp_cache::entry_state::RESOLVED), static_cast<int>(entry.state_));
+                               CHECK_TRUE(entry.mac_address_ == PEER_MAC);
+                           }
+                           else
+                           {
+                               CHECK_TRUE(entry.ip_address_ == resolving);
+                               CHECK_EQUAL(static_cast<int>(arp_cache::entry_state::RESOLVING), static_cast<int>(entry.state_));
+                           }
+                       });
+
+        CHECK_EQUAL(2U, visits);
+    }
+
+    //  Entries are reached only through for_each(), so no index can read past the end.
+
+    template <typename Cache>
+    concept indexable = requires(const Cache &cache) { cache.at(0U); };
+
+    static_assert(!indexable<arp_cache>);
 
     TEST(ArpCacheTests, CreatesOnlyWhenAsked)
     {
@@ -514,9 +589,10 @@ namespace
 
         //  Being ours ends with it.
 
-        CHECK_EQUAL(static_cast<int>(Use::OURS), static_cast<int>(cache.at(0).use_));
+        CHECK_EQUAL(1U, InUse(cache, Use::OURS));
         CHECK_TRUE(cache.resolve(PEER, 1000 + arp_cache_test_access::LIFETIME_MS, Use::OTHERS));
-        CHECK_EQUAL(static_cast<int>(Use::OTHERS), static_cast<int>(cache.at(0).use_));
+        CHECK_EQUAL(0U, InUse(cache, Use::OURS));
+        CHECK_EQUAL(1U, InUse(cache, Use::OTHERS));
     }
 
     TEST(ArpCacheTests, RetriesThenFails)
@@ -581,17 +657,7 @@ namespace
         const auto host = [](uint32_t index)
         { return ipv4_address(ipv4_address(10, 0, 2, 100).value() + index); };
 
-        const auto kept = [&](Use use)
-        {
-            uint32_t count = 0;
-
-            for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
-            {
-                count += ((cache.at(i).state_ != arp_cache::entry_state::FREE) && (cache.at(i).use_ == use)) ? 1 : 0;
-            }
-
-            return count;
-        };
+        const auto kept = [&](Use use) { return InUse(cache, use); };
 
         //  Others can fill free places, and give them up to ours above their share.
 
@@ -678,7 +744,8 @@ namespace
 
         CHECK_EQUAL(ipv4_header::SIZE, datagram.length());
 
-        const ipv4_header::parse_result header = ipv4_header::parse(datagram.to_frame(HOST_TO_PEER));
+        const ethernet_frame frame = datagram.to_frame(HOST_TO_PEER);
+        const ipv4_header::parse_result header = ipv4_header::parse(frame);
 
         CHECK_TRUE(header.has_value());
         CHECK_TRUE(header->payload().empty());
@@ -702,7 +769,8 @@ namespace
         CHECK_TRUE(carried.first(sizeof(transport)) == byte_view(transport));
         CHECK_TRUE(carried.subview(sizeof(transport)) == byte_view(data).first(ipv4_datagram::MAX_CONTENTS - sizeof(transport)));
 
-        const ipv4_header::parse_result header = ipv4_header::parse(datagram.to_frame(HOST_TO_PEER));
+        const ethernet_frame frame = datagram.to_frame(HOST_TO_PEER);
+        const ipv4_header::parse_result header = ipv4_header::parse(frame);
 
         CHECK_TRUE(header.has_value());
         CHECK_EQUAL(ipv4_datagram::CAPACITY, header->total_length());
@@ -711,11 +779,13 @@ namespace
     TEST(IPv4HeaderTests, RejectsEachMalformation)
     {
         frame_editor frame;
+        ethernet_frame parsed;
 
         auto parse = [&](size_t length)
         {
             frame.set_length(ethernet_header::SIZE + length);
-            return ipv4_header::parse(frame.frame());
+            parsed = frame.frame();
+            return ipv4_header::parse(parsed);
         };
 
         auto fresh = [&]()
@@ -780,13 +850,16 @@ namespace
 
     TEST(IPv4HeaderTests, FragmentsAreRecognised)
     {
+        ethernet_frame parsed;
+
         auto with_fragment = [&](uint16_t fragment)
         {
             frame_editor frame(IPv4Frame(ipv4_header::PROTOCOL_UDP, 0));
 
             frame.set_be16(IP + 6, fragment);
             frame.reseal_ipv4();
-            return ipv4_header::parse(frame.frame()).value();
+            parsed = frame.frame();
+            return ipv4_header::parse(parsed).value();
         };
 
         CHECK_TRUE(with_fragment(0x2000).is_fragment());  //  more fragments
@@ -828,17 +901,21 @@ namespace
                                                           {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 1, .sequence_ = 2}, byte_view(data));
         const byte_view message = echo.bytes().subview(ipv4_header::SIZE);
 
-        CHECK_PARSE_ERROR(icmp_message::parse_result_code::NOT_ICMP,
-                          icmp_message::parse(ipv4_header::parse(IPv4Frame(ipv4_header::PROTOCOL_UDP, message)).value()));
+        const ethernet_frame udp = IPv4Frame(ipv4_header::PROTOCOL_UDP, message);
+        const ethernet_frame short_icmp = IPv4Frame(ipv4_header::PROTOCOL_ICMP, message.first(icmp_message::HEADER_SIZE - 1));
 
-        CHECK_PARSE_ERROR(icmp_message::parse_result_code::TOO_SHORT,
-                          icmp_message::parse(ipv4_header::parse(IPv4Frame(ipv4_header::PROTOCOL_ICMP, message.first(icmp_message::HEADER_SIZE - 1))).value()));
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::NOT_ICMP, icmp_message::parse(ipv4_header::parse(udp).value()));
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::TOO_SHORT, icmp_message::parse(ipv4_header::parse(short_icmp).value()));
 
         frame_editor frame(IPv4Frame(ipv4_header::PROTOCOL_ICMP, message));
+        const ethernet_frame intact = frame.frame();
 
-        CHECK_TRUE(icmp_message::parse(ipv4_header::parse(frame.frame()).value()).has_value());
+        CHECK_TRUE(icmp_message::parse(ipv4_header::parse(intact).value()).has_value());
         frame.flip(IP + ipv4_header::SIZE + icmp_message::HEADER_SIZE + 1, 0x40);
-        CHECK_PARSE_ERROR(icmp_message::parse_result_code::BAD_CHECKSUM, icmp_message::parse(ipv4_header::parse(frame.frame()).value()));
+
+        const ethernet_frame corrupted = frame.frame();
+
+        CHECK_PARSE_ERROR(icmp_message::parse_result_code::BAD_CHECKSUM, icmp_message::parse(ipv4_header::parse(corrupted).value()));
     }
 
     //  An error message from PEER quoting 'quoted', in 'frame', which it points into.

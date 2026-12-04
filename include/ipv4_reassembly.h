@@ -15,13 +15,13 @@
 #include "ipv4_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
     //  Puts fragmented IPv4 datagrams back together (RFC 791 3.2, RFC 1122 3.3.2), up to MAX_DATAGRAM bytes each.  A
     //      fragment that overlaps another discards its whole datagram, unless it repeats the same bytes exactly.  When
-    //      every slot is in use, a new datagram takes the slot of the one that would time out first.  Single-threaded,
-    //      with the time in milliseconds on a monotonic clock.
+    //      every slot is in use, a new datagram takes the slot of the one that would time out first.  Single-threaded.
     //
     //      const ipv4_reassembler::add_result whole = reassembler.add(link, fragment, now);
     //      if (whole) { const ipv4_header::parse_result datagram = ipv4_header::parse(*whole); ... }
@@ -46,7 +46,7 @@ namespace minimaltcpip
             ipv4_address destination_;
             uint16_t identification_ = 0;
             uint8_t protocol_ = 0;
-            uint64_t expires_ms_ = 0;
+            stack_time expires_;
             uint32_t header_length_ = 0;        //  0 until fragment zero arrives
             uint32_t data_length_ = 0;          //  0 until the last fragment arrives
             uint32_t blocks_held_ = 0;
@@ -56,9 +56,8 @@ namespace minimaltcpip
 
     public:
         static constexpr uint32_t MAX_DATAGRAMS = network_stack_limits::IPV4_REASSEMBLY_DATAGRAMS;
-        static constexpr uint64_t TIMEOUT_MS = network_stack_limits::IPV4_REASSEMBLY_TIMEOUT_MS;
+        static constexpr milliseconds TIMEOUT = network_stack_limits::IPV4_REASSEMBLY_TIMEOUT;
         static constexpr size_t MAX_DATAGRAM = ipv4_datagram::CAPACITY;
-        static constexpr uint64_t NO_DEADLINE = ~0ULL;
 
         enum class add_result_code : uint32_t
         {
@@ -75,17 +74,17 @@ namespace minimaltcpip
 
         //  'fragment' must be one (ipv4_header::is_fragment()).  'link' keeps those from different interfaces apart.
 
-        add_result add(uint32_t link, const ipv4_header &fragment, uint64_t now_ms) noexcept;
+        add_result add(uint32_t link, const ipv4_header &fragment, stack_time now) noexcept;
 
         //  expired(link, quote) for each datagram timed out, which is then discarded.  The quote is fragment zero's header
         //      and first 8 bytes of data, for an ICMP Time Exceeded; empty if fragment zero never came.
 
         template <typename Expired>
-        void poll(uint64_t now_ms, Expired &&expired)
+        void poll(stack_time now, Expired &&expired)
         {
             for (datagram &held : datagrams_)
             {
-                if (held.used_ && (now_ms >= held.expires_ms_))
+                if (held.used_ && (now >= held.expires_))
                 {
                     held.used_ = false;
                     expired(held.link_, first_fragment_quote(held));
@@ -95,7 +94,7 @@ namespace minimaltcpip
 
         void forget(uint32_t link) noexcept;
 
-        uint64_t next_deadline() const noexcept;
+        stack_time next_deadline() const noexcept;
 
         //  Datagrams discarded to make room for another.
 
@@ -113,7 +112,7 @@ namespace minimaltcpip
         uint32_t evictions_ = 0;
 
         find_result find(uint32_t link, const ipv4_header &fragment) noexcept;
-        datagram &start(uint32_t link, const ipv4_header &fragment, uint64_t now_ms) noexcept;
+        datagram &start(uint32_t link, const ipv4_header &fragment, stack_time now) noexcept;
         add_result finish(datagram &held) noexcept;
 
         static bool is_held(const datagram &held, size_t block) noexcept;

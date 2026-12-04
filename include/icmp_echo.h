@@ -10,6 +10,7 @@
 #include "control_block.h"
 #include "control_block_sender.h"
 #include "ipv4_address.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
@@ -33,8 +34,8 @@ namespace minimaltcpip
         ipv4_address        responder_;                       //  of the reply or the error
         uint8_t             error_type_ = 0;
         uint8_t             error_code_ = 0;
-        uint64_t            sent_ms_ = 0;
-        uint64_t            answered_ms_ = 0;
+        stack_time          sent_;
+        stack_time          answered_;
     };
 
     //  One echo request and what came of it.  It never times out: its owner gives up on it.
@@ -44,19 +45,18 @@ namespace minimaltcpip
     public:
         using input_type = echo_input;
 
-        static constexpr uint64_t        NO_DEADLINE = ~0ULL;
 
         //  WAITING, and nothing sent until start().
-        icmp_echo( ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, uint64_t now_ms ) noexcept;
+        icmp_echo( ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, stack_time now ) noexcept;
 
         step                             start( control_block_sender &sender );
 
         step                             on_input( const echo_input &input, control_block_sender &sender );
         step                             on_icmp_error( const icmp_report &report );
-        step                             on_deadline( uint64_t now_ms, control_block_sender &sender );
+        step                             on_deadline( stack_time now, control_block_sender &sender );
         step                             on_send_failed( send_failure failure );
 
-        uint64_t                         next_deadline() const noexcept
+        stack_time                       next_deadline() const noexcept
         {
             return NO_DEADLINE;
         }

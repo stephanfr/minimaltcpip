@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <chrono>
+
 //  Every value in the stack meant to be tuned, in one place.  Change a value here and nowhere else: each component
 //      keeps its own name for it (arp_cache::ENTRIES, network_stack::MAX_ECHOES), defined from this header.
 //
@@ -14,6 +16,9 @@
 
 namespace minimaltcpip::network_stack_limits
 {
+    using minstd::chrono::milliseconds;
+    using minstd::chrono::seconds;
+
     //  Interfaces
 
     inline constexpr uint32_t MAX_NETWORK_INTERFACES = 4;
@@ -31,25 +36,25 @@ namespace minimaltcpip::network_stack_limits
 
     inline constexpr uint32_t ARP_CACHE_ENTRIES = 16;
     inline constexpr uint32_t ARP_OTHERS_ENTRIES = 4;            //  of those, the most other hosts can take from ours
-    inline constexpr uint64_t ARP_RETRY_MS = 1000;
+    inline constexpr milliseconds ARP_RETRY_INTERVAL{1000};
     inline constexpr uint32_t ARP_MAX_REQUESTS = 3;
-    inline constexpr uint64_t ARP_LIFETIME_MS = 300000;
+    inline constexpr milliseconds ARP_LIFETIME{300000};
     inline constexpr uint32_t MAX_HELD_FRAMES = 4;               //  waiting for ARP, across every interface, besides one reply
 
     //  IPv4 and ICMP
 
     inline constexpr uint8_t  IPV4_DEFAULT_TTL = 64;
     inline constexpr uint32_t IPV4_REASSEMBLY_DATAGRAMS = 4;     //  reassembled at once
-    inline constexpr uint64_t IPV4_REASSEMBLY_TIMEOUT_MS = 60000;
+    inline constexpr milliseconds IPV4_REASSEMBLY_TIMEOUT{60000};
     inline constexpr uint32_t ROUTE_CACHE_ENTRIES = 8;           //  routes learned from ICMP redirects
-    inline constexpr uint64_t ROUTE_LIFETIME_MS = 600000;
-    inline constexpr uint64_t ICMP_ERROR_INTERVAL_MS = 100;      //  the least time between two errors the stack sends
+    inline constexpr milliseconds ROUTE_LIFETIME{600000};
+    inline constexpr milliseconds ICMP_ERROR_INTERVAL{100};      //  the least time between two errors the stack sends
 
     //  DNS
 
     inline constexpr uint32_t DNS_CACHE_ENTRIES = 16;
-    inline constexpr uint32_t DNS_MAX_TTL_SECONDS = 86400;       //  longer TTLs are cut to this
-    inline constexpr uint64_t DNS_RETRY_MS = 2000;
+    inline constexpr seconds DNS_MAX_TTL{86400};                 //  longer TTLs are cut to this
+    inline constexpr milliseconds DNS_RETRY_INTERVAL{2000};
     inline constexpr uint32_t DNS_ATTEMPTS = 3;
 
     //  DHCP
@@ -68,7 +73,7 @@ namespace minimaltcpip::network_stack_limits
 
     static_assert(MAX_NETWORK_INTERFACE_BINDINGS >= 1);
     static_assert(FIRST_EPHEMERAL_PORT >= 1024, "below 1024 are the well-known ports");
-    static_assert((IPV4_REASSEMBLY_TIMEOUT_MS >= 60000) && (IPV4_REASSEMBLY_TIMEOUT_MS <= 120000), "RFC 1122 3.3.2: 60 to 120 s");
+    static_assert((IPV4_REASSEMBLY_TIMEOUT >= seconds(60)) && (IPV4_REASSEMBLY_TIMEOUT <= seconds(120)), "RFC 1122 3.3.2: 60 to 120 s");
     static_assert((ARP_OTHERS_ENTRIES >= 1) && (ARP_OTHERS_ENTRIES < ARP_CACHE_ENTRIES));
     static_assert((ARP_MAX_REQUESTS >= 1) && (DNS_ATTEMPTS >= 1) && (DHCP_MAX_REQUESTS >= 1));
 } // namespace minimaltcpip::network_stack_limits

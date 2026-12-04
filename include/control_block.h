@@ -13,6 +13,7 @@
 #include "ipv4_address.h"
 #include "net_bytes.h"
 #include "stack_counters.h"
+#include "stack_time.h"
 #include "udp.h"
 
 namespace minimaltcpip
@@ -83,7 +84,7 @@ namespace minimaltcpip
         uint32_t                 binding_ = 0;
         udp_endpoint             source_{};
         byte_view                payload_;
-        uint64_t                 now_ms_ = 0;
+        stack_time               now_;
     };
 
     struct echo_input
@@ -91,7 +92,7 @@ namespace minimaltcpip
         ipv4_address             source_;
         uint16_t                 sequence_ = 0;
         size_t                   payload_length_ = 0;
-        uint64_t                 now_ms_ = 0;
+        stack_time               now_;
     };
 
     //  An ICMP error about something a control block sent.
@@ -103,7 +104,7 @@ namespace minimaltcpip
         uint8_t                  type_ = 0;
         uint8_t                  code_ = 0;
         uint16_t                 sequence_ = 0;             //  of a quoted echo request
-        uint64_t                 now_ms_ = 0;
+        stack_time               now_;
     };
 
     //  Why a datagram that was held for ARP was never sent.
@@ -120,12 +121,12 @@ namespace minimaltcpip
 
     template <typename T>
     concept control_block = requires( T &block, const typename T::input_type &input, const icmp_report &report,
-                                      control_block_sender &sender, uint64_t now_ms, send_failure failure )
+                                      control_block_sender &sender, stack_time now, send_failure failure )
     {
         { block.on_input(input, sender) } -> minstd::same_as<step>;
         { block.on_icmp_error(report) } -> minstd::same_as<step>;
-        { block.on_deadline(now_ms, sender) } -> minstd::same_as<step>;
+        { block.on_deadline(now, sender) } -> minstd::same_as<step>;
         { block.on_send_failed(failure) } -> minstd::same_as<step>;
-        { block.next_deadline() } -> minstd::same_as<uint64_t>;
+        { block.next_deadline() } -> minstd::same_as<stack_time>;
     };
 } // namespace minimaltcpip

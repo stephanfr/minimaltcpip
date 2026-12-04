@@ -16,12 +16,14 @@
 #include "ipv4_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
+#include "stack_time.h"
+#include "udp_port.h"
 
 namespace minimaltcpip
 {
     //  DNS (RFC 1035) for a stub resolver: A queries over UDP, their responses, and a cache.
 
-    constexpr uint16_t DNS_SERVER_PORT = 53;
+    inline constexpr udp_port DNS_SERVER_PORT(53);
     constexpr size_t DNS_HEADER_SIZE = 12;
 
     //  A host name: labels of 1-63 letters, digits and hyphens joined by dots, at most MAX_LENGTH characters, the last
@@ -173,13 +175,13 @@ namespace minimaltcpip
         bool operator==( const dns_source & ) const noexcept = default;
     };
 
-    //  Names to addresses until their TTLs run out, all from one source.  Times are milliseconds on any monotonic clock.
+    //  Names to addresses until their TTLs run out, all from one source.
 
     class dns_cache
     {
     public:
         static constexpr uint32_t ENTRIES = network_stack_limits::DNS_CACHE_ENTRIES;
-        static constexpr uint32_t MAX_TTL_SECONDS = network_stack_limits::DNS_MAX_TTL_SECONDS;
+        static constexpr seconds MAX_TTL = network_stack_limits::DNS_MAX_TTL;
 
         using lookup_result = minstd::value_result<minstd::simple_success_or_failure, ipv4_address>;
 
@@ -187,12 +189,12 @@ namespace minimaltcpip
 
         void use_source(const dns_source &source) noexcept;
 
-        lookup_result lookup(const dns_name &name, uint64_t now_ms) const noexcept;
+        lookup_result lookup(const dns_name &name, stack_time now) const noexcept;
 
         //  Nothing for a TTL of 0, or an answer from a source other than the one in use.  When full, the entry that
         //      expires first makes way.
 
-        void insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept;
+        void insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, stack_time now) noexcept;
 
         void clear() noexcept;
 
@@ -202,7 +204,7 @@ namespace minimaltcpip
             bool used_ = false;
             dns_name name_;
             ipv4_address ip_address_;
-            uint64_t expires_ms_ = 0;
+            stack_time expires_;
         };
 
         dns_source source_;

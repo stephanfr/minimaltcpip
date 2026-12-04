@@ -6,13 +6,13 @@
 
 namespace minimaltcpip
 {
-    icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, uint64_t now_ms) noexcept
+    icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, stack_time now) noexcept
         : request_(request),
           payload_length_(payload_length)
     {
         status_.state_ = echo_state::WAITING;
         status_.destination_ = destination;
-        status_.sent_ms_ = now_ms;
+        status_.sent_ = now;
     }
 
     step icmp_echo::start(control_block_sender &sender)
@@ -45,7 +45,7 @@ namespace minimaltcpip
         }
 
         status_.responder_ = input.source_;
-        status_.answered_ms_ = input.now_ms_;
+        status_.answered_ = input.now_;
 
         step taken = settle(echo_state::REPLIED);
 
@@ -65,12 +65,12 @@ namespace minimaltcpip
         status_.responder_ = report.reporter_;
         status_.error_type_ = report.type_;
         status_.error_code_ = report.code_;
-        status_.answered_ms_ = report.now_ms_;
+        status_.answered_ = report.now_;
 
         return settle(echo_state::UNREACHABLE);
     }
 
-    step icmp_echo::on_deadline(uint64_t, control_block_sender &)
+    step icmp_echo::on_deadline(stack_time, control_block_sender &)
     {
         return {};
     }

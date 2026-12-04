@@ -52,7 +52,7 @@ namespace minimaltcpip
             return "unknown";
         }
 
-        virtual send_result send_udp( uint16_t source_port, const udp_endpoint &destination, byte_view payload ) = 0;
+        virtual send_result send_udp( udp_port source_port, const udp_endpoint &destination, byte_view payload ) = 0;
 
         virtual send_result send_echo_request( ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length ) = 0;
 

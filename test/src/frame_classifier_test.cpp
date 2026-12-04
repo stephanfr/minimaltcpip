@@ -91,7 +91,7 @@ namespace
 
     ethernet_frame UdpFrame(const ipv4_endpoints &endpoints = PEER_TO_HOST, const link_addresses &link = TO_US)
     {
-        return udp_datagram_for(endpoints, 7, {.source_ = 9000, .destination_ = 5000}, byte_view(DATA)).to_frame(link);
+        return udp_datagram_for(endpoints, 7, {.source_ = udp_port(9000), .destination_ = udp_port(5000)}, byte_view(DATA)).to_frame(link);
     }
 
     //  An ICMP message of any type over 'data', its checksum right.
@@ -538,7 +538,7 @@ namespace
     TEST(FrameClassifierIcmpTests, AnErrorIsDispatchedByWhatItQuotes)
     {
         const ipv4_endpoints sent_to = {.source_ = HOST, .destination_ = STRANGER};
-        const ipv4_datagram udp = udp_datagram_for(sent_to, 1, {.source_ = 5353, .destination_ = 53}, byte_view());
+        const ipv4_datagram udp = udp_datagram_for(sent_to, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
         const ipv4_datagram echo = icmp_echo_datagram_for(sent_to, 1, {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x4321, .sequence_ = 2}, byte_view());
 
         for (const uint8_t type : {icmp_message::DESTINATION_UNREACHABLE, icmp_message::TIME_EXCEEDED, icmp_message::PARAMETER_PROBLEM})
@@ -549,7 +549,7 @@ namespace
             CheckDisposition(disposition::DISPATCH, from_udp);
             CHECK_EQUAL(static_cast<int>(dispatch_event::ERROR), static_cast<int>(from_udp.event()));
             CheckCounts(from_udp.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
-            CHECK_TRUE(from_udp.key() == dispatch_key::for_udp(5353, BINDING));
+            CHECK_TRUE(from_udp.key() == dispatch_key::for_udp(udp_port(5353), BINDING));
             CHECK_FALSE(from_udp.reply_if_unclaimed().has_value());
             CHECK_TRUE(from_udp.parsed().quote_->destination() == STRANGER);
             CHECK_EQUAL(type, from_udp.parsed().icmp_->type());
@@ -568,8 +568,8 @@ namespace
 
     TEST(FrameClassifierIcmpTests, AnErrorAboutNothingWeSentIsDropped)
     {
-        const ipv4_datagram not_ours = udp_datagram_for({.source_ = STRANGER, .destination_ = PEER}, 1, {.source_ = 5353, .destination_ = 53}, byte_view());
-        const ipv4_datagram another_bindings = udp_datagram_for({.source_ = OTHER_HOST, .destination_ = PEER}, 1, {.source_ = 5353, .destination_ = 53}, byte_view());
+        const ipv4_datagram not_ours = udp_datagram_for({.source_ = STRANGER, .destination_ = PEER}, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
+        const ipv4_datagram another_bindings = udp_datagram_for({.source_ = OTHER_HOST, .destination_ = PEER}, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
         const ipv4_datagram echo_reply = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.type_ = icmp_message::ECHO_REPLY, .identifier_ = 1, .sequence_ = 2}, byte_view());
         const ipv4_datagram other_protocol(6, {.source_ = HOST, .destination_ = PEER}, 1, {.data_ = byte_view(DATA)});
 
@@ -617,8 +617,8 @@ namespace
         CheckDisposition(disposition::DISPATCH, decided);
         CHECK_EQUAL(static_cast<int>(dispatch_event::DATA), static_cast<int>(decided.event()));
         CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::UDP_RECEIVED);
-        CHECK_TRUE(decided.key() == dispatch_key::for_udp(5000, BINDING));
-        CHECK_EQUAL(9000, decided.parsed().udp_->source_port());
+        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), BINDING));
+        CHECK_EQUAL(udp_port(9000), decided.parsed().udp_->source_port());
         CHECK_TRUE(decided.parsed().udp_->payload() == byte_view(DATA));
         CHECK_FALSE(decided.reply_now().has_value());
 
@@ -636,7 +636,7 @@ namespace
         const classification decided = frame_classifier::classify_ipv4(other, frame, false);
 
         CheckDisposition(disposition::DISPATCH, decided);
-        CHECK_TRUE(decided.key() == dispatch_key::for_udp(5000, OTHER_BINDING));
+        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), OTHER_BINDING));
     }
 
     TEST(FrameClassifierPurityTests, TheSameFrameIsAlwaysClassifiedTheSame)

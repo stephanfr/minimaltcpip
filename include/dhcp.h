@@ -18,13 +18,15 @@
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "secure_random.h"
+#include "stack_time.h"
+#include "udp_port.h"
 
 namespace minimaltcpip
 {
     //  DHCP for IPv4 (RFC 2131, options from RFC 2132): its messages, and a client's state machine.
 
-    constexpr uint16_t DHCP_SERVER_PORT = 67;
-    constexpr uint16_t DHCP_CLIENT_PORT = 68;
+    inline constexpr udp_port DHCP_SERVER_PORT(67);
+    inline constexpr udp_port DHCP_CLIENT_PORT(68);
 
 #ifdef INCLUDE_TEST_HELPERS
     class dhcp_message_test_access;
@@ -114,14 +116,13 @@ namespace minimaltcpip
 
     uint32_t prefix_length_of(ipv4_address netmask);
 
-    //  A DHCP client for one interface.  Single-threaded, with the time in milliseconds on a monotonic clock, like the
-    //      stack that owns it.  It sends through a dhcp_sender and reports what its lease did.  Every address a server
-    //      grants, at first or by moving a renewal, is checked with an address_claim before it is used: declined if
-    //      another host has it, then announced and defended (RFC 5227).  A renewal that moves the address keeps the old
-    //      one in use until the new one is checked.  When the link comes back up, the address in use is taken out of use,
-    //      since the link may now reach another network: the client asks a server to confirm the lease (INIT-REBOOT,
-    //      RFC 2131 3.7), then checks the address again (RFC 5227 2.1).  With no answer it checks and keeps the lease it
-    //      had, unless that has expired.
+    //  A DHCP client for one interface.  Single-threaded, like the stack that owns it.  It sends through a dhcp_sender
+    //      and reports what its lease did.  Every address a server grants, at first or by moving a renewal, is checked
+    //      with an address_claim before it is used: declined if another host has it, then announced and defended
+    //      (RFC 5227).  A renewal that moves the address keeps the old one in use until the new one is checked.  When
+    //      the link comes back up, the address in use is taken out of use, since the link may now reach another
+    //      network: the client asks a server to confirm the lease (INIT-REBOOT, RFC 2131 3.7), then checks the address
+    //      again (RFC 5227 2.1).  With no answer it checks and keeps the lease it had, unless that has expired.
     //
     //      client.start(mac, random, now, sender);
     //      ...  client.input(message or arp_packet, now, sender)  and  client.poll(now, sender)  report LEASED, RENEWED
@@ -192,10 +193,10 @@ namespace minimaltcpip
             ipv4_address        dns_server_ip_address_;         //  unspecified: none
             ipv4_address        server_;
             uint32_t            lease_seconds_ = 0;
-            uint64_t            acquired_ms_ = 0;               //  the first REQUEST of its transaction: its other times count from this (RFC 2131 4.4.1)
-            uint64_t            renew_ms_ = 0;                  //  T1, NO_DEADLINE for an infinite lease
-            uint64_t            rebind_ms_ = 0;                 //  T2
-            uint64_t            expires_ms_ = 0;
+            stack_time          acquired_;                      //  the first REQUEST of its transaction: its other times count from this (RFC 2131 4.4.1)
+            stack_time          renew_;                         //  T1, NO_DEADLINE for an infinite lease
+            stack_time          rebind_;                        //  T2
+            stack_time          expires_;
         };
 
         struct statistics
@@ -219,7 +220,7 @@ namespace minimaltcpip
 
         void start( const mac_address               &hardware,
                     const secure_random             &random,
-                    uint64_t                        now_ms,
+                    stack_time                      now,
                     dhcp_sender                     &sender );
 
         //  RELEASE to the server if a lease is held, then STOPPED.
@@ -231,18 +232,18 @@ namespace minimaltcpip
         void stop();
 
         event input( const dhcp_message             &message,
-                     uint64_t                       now_ms,
+                     stack_time                     now,
                      dhcp_sender                    &sender );
 
         //  Every ARP packet the interface receives.  Another host on the address being checked has it declined; one
         //      claiming the leased address is answered with an announcement, and a second claim within
-        //      address_claim::DEFEND_INTERVAL_MS gives the address up.
+        //      address_claim::DEFEND_INTERVAL gives the address up.
 
         event input( const arp_packet               &packet,
-                     uint64_t                       now_ms,
+                     stack_time                     now,
                      dhcp_sender                    &sender );
 
-        event poll( uint64_t                        now_ms,
+        event poll( stack_time                      now,
                     dhcp_sender                     &sender );
 
         //  The link came up again, perhaps on another network.  A lease held is SUSPENDED until it is confirmed and its
@@ -250,10 +251,10 @@ namespace minimaltcpip
         //      unless a DECLINE's wait isn't over: a lease granted but still being checked is dropped, and with it the
         //      old address of a renewal that moved, which is LOST.
 
-        event link_up( uint64_t             now_ms,
+        event link_up( stack_time           now,
                        dhcp_sender          &sender );
 
-        uint64_t next_deadline() const noexcept;
+        stack_time next_deadline() const noexcept;
 
         client_state state() const noexcept
         {
@@ -285,16 +286,15 @@ namespace minimaltcpip
         friend class dhcp_client_test_access;
 #endif
 
-        static constexpr uint64_t FIRST_RETRY_MS = 4000;
-        static constexpr uint64_t MAX_RETRY_MS = 64000;
-        static constexpr uint64_t RETRY_JITTER_MS = 1000;
+        static constexpr milliseconds FIRST_RETRY{4000};
+        static constexpr milliseconds MAX_RETRY{64000};
+        static constexpr milliseconds RETRY_JITTER{1000};
         static constexpr uint32_t MAX_REQUESTS = network_stack_limits::DHCP_MAX_REQUESTS;
         static constexpr uint32_t MAX_REBOOT_REQUESTS = network_stack_limits::DHCP_MAX_REBOOT_REQUESTS;
-        static constexpr uint64_t MIN_RENEW_RETRY_MS = 60000;
-        static constexpr uint64_t NO_DEADLINE = ~0ULL;
+        static constexpr milliseconds MIN_RENEW_RETRY{60000};
         static constexpr uint32_t MAX_CONFLICTS = 10;
-        static constexpr uint64_t RATE_LIMIT_INTERVAL_MS = 60000;
-        static constexpr uint64_t DECLINE_WAIT_MS = 10000;
+        static constexpr milliseconds RATE_LIMIT_INTERVAL{60000};
+        static constexpr milliseconds DECLINE_WAIT{10000};
 
         //  What a message sets beyond what the client always sends.  An address left out is the unspecified one, as an
         //      absent field is on the wire.
@@ -318,11 +318,11 @@ namespace minimaltcpip
         mac_address             mac_address_;
         minstd::optional<secure_random>     random_;            //  empty until it is started
         uint32_t                xid_ = 0;
-        uint64_t                began_ms_ = 0;                  //  of this acquisition, renewal or confirmation, for 'secs'
+        stack_time              began_;                         //  of this acquisition, renewal or confirmation, for 'secs'
         uint16_t                discover_seconds_ = 0;          //  a REQUEST repeats its DISCOVER's 'secs', for relays (RFC 2131 3.1)
-        uint64_t                request_sent_ms_ = 0;           //  the first REQUEST of this transaction
-        uint64_t                retry_ms_ = FIRST_RETRY_MS;
-        uint64_t                deadline_ms_ = NO_DEADLINE;     //  in CHECKING, when the candidate or a held lease expires
+        stack_time              request_sent_;                  //  the first REQUEST of this transaction
+        milliseconds            retry_interval_ = FIRST_RETRY;
+        stack_time              deadline_ = NO_DEADLINE;        //  in CHECKING, when the candidate or a held lease expires
         uint32_t                requests_sent_ = 0;
         uint32_t                recent_conflicts_ = 0;          //  since the last lease bound
         lease                   suspended_;                     //  held when the link came up, until it is confirmed, kept or lost
@@ -340,49 +340,49 @@ namespace minimaltcpip
 
         uint32_t        new_xid();
 
-        uint16_t        seconds_since_began( uint64_t       now_ms ) const noexcept;
+        uint16_t        seconds_since_began( stack_time     now ) const noexcept;
 
-        void            next_retry( uint64_t                now_ms );
+        void            next_retry( stack_time              now );
 
-        void            reset_selecting( uint64_t           began_ms );
+        void            reset_selecting( stack_time         began );
 
-        void            begin_selecting( uint64_t           now_ms,
+        void            begin_selecting( stack_time         now,
                                          dhcp_sender        &sender );
 
-        void            send_discover( uint64_t             now_ms,
+        void            send_discover( stack_time           now,
                                        dhcp_sender          &sender );
 
-        void            send_request( uint64_t              now_ms,
+        void            send_request( stack_time            now,
                                       dhcp_sender           &sender );
 
-        void            send_renewal( uint64_t              now_ms,
+        void            send_renewal( stack_time            now,
                                       dhcp_sender           &sender );
 
-        void            begin_rebooting( uint64_t           now_ms,
+        void            begin_rebooting( stack_time         now,
                                          dhcp_sender        &sender );
 
-        void            send_reboot_request( uint64_t       now_ms,
+        void            send_reboot_request( stack_time     now,
                                              dhcp_sender    &sender );
 
         lease_result    lease_from( const dhcp_message      &message ) const;
 
         void            begin_checking( const lease         &granted,
-                                        uint64_t            now_ms );
+                                        stack_time          now );
 
         //  Drops the candidate and starts over.  LOST if a lease was held or suspended.
 
-        event           abandon_check( uint64_t             now_ms,
+        event           abandon_check( stack_time           now,
                                        dhcp_sender          &sender );
 
         event           bind();
 
         void            decline( const lease                &declined,
-                                 uint64_t                   now_ms,
+                                 stack_time                 now,
                                  dhcp_sender                &sender);
 
         event           give_up_old_address();
 
-        event           lose( uint64_t                      now_ms,
+        event           lose( stack_time                    now,
                               dhcp_sender                   &sender);
 
         void            send( const outgoing_message        &outgoing,

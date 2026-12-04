@@ -112,13 +112,13 @@ namespace minimaltcpip
     //  A free or expired entry, if there is one.  Else the one used longest ago, of other hosts' entries if they have more
     //      than their share, counting the new one, and of ours if not.
 
-    arp_cache::entry &arp_cache::allocate(uint64_t now_ms, entry_use use) noexcept
+    arp_cache::entry &arp_cache::allocate(stack_time now, entry_use use) noexcept
     {
         uint32_t others = (use == entry_use::OTHERS) ? 1 : 0;
 
         for (entry &slot : entries_)
         {
-            if ((slot.state_ == entry_state::FREE) || ((slot.state_ == entry_state::RESOLVED) && (now_ms >= slot.deadline_ms_)))
+            if ((slot.state_ == entry_state::FREE) || ((slot.state_ == entry_state::RESOLVED) && (now >= slot.deadline_)))
             {
                 return slot;
             }
@@ -135,7 +135,7 @@ namespace minimaltcpip
             const bool can_go = (entries_[i].use_ == from);
             const bool victim_can_go = (entries_[victim].use_ == from);
 
-            if ((can_go && !victim_can_go) || ((can_go == victim_can_go) && (entries_[i].used_ms_ < entries_[victim].used_ms_)))
+            if ((can_go && !victim_can_go) || ((can_go == victim_can_go) && (entries_[i].used_ < entries_[victim].used_)))
             {
                 victim = i;
             }
@@ -144,9 +144,9 @@ namespace minimaltcpip
         return entries_[victim];
     }
 
-    void arp_cache::mark_used(entry &slot, uint64_t now_ms, entry_use use) noexcept
+    void arp_cache::mark_used(entry &slot, stack_time now, entry_use use) noexcept
     {
-        slot.used_ms_ = now_ms;
+        slot.used_ = now;
 
         if (use == entry_use::OURS)
         {
@@ -155,24 +155,24 @@ namespace minimaltcpip
     }
 
     arp_cache::lookup_result arp_cache::lookup( ipv4_address            ip_address,
-                                                uint64_t                now_ms,
+                                                stack_time              now,
                                                 entry_use               use ) noexcept
     {
         const find_result found = find(ip_address);
 
-        if (!found || (found->state_ != entry_state::RESOLVED) || (now_ms >= found->deadline_ms_))
+        if (!found || (found->state_ != entry_state::RESOLVED) || (now >= found->deadline_))
         {
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        mark_used(*found, now_ms, use);
+        mark_used(*found, now, use);
 
         return found->mac_address_;
     }
 
     bool arp_cache::update( ipv4_address            ip_address,
                             mac_address             mac_address,
-                            uint64_t                now_ms,
+                            stack_time              now,
                             bool                    create ) noexcept
     {
         const find_result found = find(ip_address);
@@ -182,55 +182,55 @@ namespace minimaltcpip
             return false;
         }
 
-        entry &slot = found ? *found : allocate(now_ms, entry_use::OTHERS);
+        entry &slot = found ? *found : allocate(now, entry_use::OTHERS);
 
         if (!found)
         {
             slot.use_ = entry_use::OTHERS;
-            slot.used_ms_ = now_ms;
+            slot.used_ = now;
         }
 
         slot.state_ = entry_state::RESOLVED;
         slot.ip_address_ = ip_address;
         slot.mac_address_ = mac_address;
-        slot.deadline_ms_ = now_ms + LIFETIME_MS;
+        slot.deadline_ = now + LIFETIME;
         slot.requests_ = 0;
 
         return true;
     }
 
-    bool arp_cache::resolve(ipv4_address address, uint64_t now_ms, entry_use use) noexcept
+    bool arp_cache::resolve(ipv4_address address, stack_time now, entry_use use) noexcept
     {
         const find_result found = find(address);
 
-        if (found && ((found->state_ == entry_state::RESOLVING) || (now_ms < found->deadline_ms_)))
+        if (found && ((found->state_ == entry_state::RESOLVING) || (now < found->deadline_)))
         {
-            mark_used(*found, now_ms, use);
+            mark_used(*found, now, use);
             return false;
         }
 
-        entry &slot = found ? *found : allocate(now_ms, use);
+        entry &slot = found ? *found : allocate(now, use);
 
         slot.state_ = entry_state::RESOLVING;
         slot.use_ = use;
         slot.ip_address_ = address;
         slot.mac_address_ = mac_address();
-        slot.deadline_ms_ = now_ms + RETRY_MS;
-        slot.used_ms_ = now_ms;
+        slot.deadline_ = now + RETRY_INTERVAL;
+        slot.used_ = now;
         slot.requests_ = 1;
 
         return true;
     }
 
-    uint64_t arp_cache::next_deadline() const noexcept
+    stack_time arp_cache::next_deadline() const noexcept
     {
-        uint64_t next = NO_DEADLINE;
+        stack_time next = NO_DEADLINE;
 
         for (const entry &slot : entries_)
         {
-            if ((slot.state_ != entry_state::FREE) && (slot.deadline_ms_ < next))
+            if ((slot.state_ != entry_state::FREE) && (slot.deadline_ < next))
             {
-                next = slot.deadline_ms_;
+                next = slot.deadline_;
             }
         }
 

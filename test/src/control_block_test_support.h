@@ -25,7 +25,7 @@ namespace minimaltcpip
 
         struct sent_datagram
         {
-            uint16_t                              source_port_ = 0;
+            udp_port                              source_port_;
             udp_endpoint                          destination_{};
             byte_buffer<udp_datagram::MAX_PAYLOAD> payload_;
         };
@@ -37,7 +37,7 @@ namespace minimaltcpip
             size_t                                payload_length_ = 0;
         };
 
-        send_result send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload) override
+        send_result send_udp(udp_port source_port, const udp_endpoint &destination, byte_view payload) override
         {
             CHECK_TRUE(datagrams_sent_ < CAPACITY);
 

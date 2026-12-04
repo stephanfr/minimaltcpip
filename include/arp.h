@@ -14,6 +14,7 @@
 #include "ipv4_address.h"
 #include "mac_address.h"
 #include "network_stack_limits.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
@@ -117,7 +118,7 @@ namespace minimaltcpip
         ipv4_address    target_ip_address_;
     };
 
-    //  One interface's neighbours.  Times are milliseconds on any monotonic clock.
+    //  One interface's neighbours.
     //
     //      Other hosts can make us keep entries, by asking for our address or by needing replies.  Those can fill free
     //      places, but take at most OTHERS_ENTRIES of the places that the hosts we send to need.
@@ -128,9 +129,8 @@ namespace minimaltcpip
 
         static constexpr uint32_t ENTRIES = network_stack_limits::ARP_CACHE_ENTRIES;
         static constexpr uint32_t OTHERS_ENTRIES = network_stack_limits::ARP_OTHERS_ENTRIES;
-        static constexpr uint64_t RETRY_MS = network_stack_limits::ARP_RETRY_MS;
+        static constexpr milliseconds RETRY_INTERVAL = network_stack_limits::ARP_RETRY_INTERVAL;
         static constexpr uint32_t MAX_REQUESTS = network_stack_limits::ARP_MAX_REQUESTS;
-        static constexpr uint64_t NO_DEADLINE = ~0ULL;
 
         enum class entry_state : uint32_t
         {
@@ -151,8 +151,8 @@ namespace minimaltcpip
             entry_use           use_ = entry_use::OTHERS;
             ipv4_address        ip_address_;
             mac_address         mac_address_;
-            uint64_t            deadline_ms_ = 0;           //  RESOLVED: when it expires; RESOLVING: when the next request is due
-            uint64_t            used_ms_ = 0;
+            stack_time          deadline_;                  //  RESOLVED: when it expires; RESOLVING: when the next request is due
+            stack_time          used_;
             uint32_t            requests_ = 0;
         };
 
@@ -163,7 +163,7 @@ namespace minimaltcpip
         //  The ip_address's mac_address ip_address if it is resolved and current, for sending to it now.
 
         lookup_result lookup(ipv4_address       ip_address,
-                             uint64_t           now_ms,
+                             stack_time         now,
                              entry_use          use ) noexcept;
 
         //  RFC 826's merge: an entry for 'ip_address' is refreshed; one is created only if 'create'.  True when it now has
@@ -171,30 +171,30 @@ namespace minimaltcpip
 
         bool update( ipv4_address               ip_address,
                      mac_address                mac_address,
-                     uint64_t                   now_ms,
+                     stack_time                 now,
                      bool                       create ) noexcept;
 
         //  Begins resolving 'ip_address' if it isn't already; true when the caller should send the first request now.
 
         bool resolve( ipv4_address              ip_address,
-                      uint64_t                  now_ms,
+                      stack_time                now,
                       entry_use                 use ) noexcept;
 
         //  request(ip_address) for each request due again; failed(ip_address) for each that ran out of requests, which is
         //      then forgotten.  Expired entries are freed.
 
         template <typename Request, typename Failed>
-        void poll( uint64_t                 now_ms,
+        void poll( stack_time               now,
                    Request                  &&request,
                    Failed                   &&failed )
         {
             for (entry &slot : entries_)
             {
-                if ((slot.state_ == entry_state::RESOLVED) && (now_ms >= slot.deadline_ms_))
+                if ((slot.state_ == entry_state::RESOLVED) && (now >= slot.deadline_))
                 {
                     slot.state_ = entry_state::FREE;
                 }
-                else if ((slot.state_ == entry_state::RESOLVING) && (now_ms >= slot.deadline_ms_))
+                else if ((slot.state_ == entry_state::RESOLVING) && (now >= slot.deadline_))
                 {
                     if (slot.requests_ >= MAX_REQUESTS)
                     {
@@ -204,14 +204,14 @@ namespace minimaltcpip
                     else
                     {
                         slot.requests_++;
-                        slot.deadline_ms_ = now_ms + RETRY_MS;
+                        slot.deadline_ = now + RETRY_INTERVAL;
                         request(slot.ip_address_);
                     }
                 }
             }
         }
 
-        uint64_t next_deadline() const noexcept;
+        stack_time next_deadline() const noexcept;
 
         //  visit(entry) for each entry in use.
 
@@ -235,7 +235,7 @@ namespace minimaltcpip
 
         //  Constants
 
-        static constexpr uint64_t LIFETIME_MS = network_stack_limits::ARP_LIFETIME_MS;
+        static constexpr milliseconds LIFETIME = network_stack_limits::ARP_LIFETIME;
 
         //  Data members
 
@@ -247,11 +247,11 @@ namespace minimaltcpip
 
         find_result     find( ipv4_address          ip_address ) noexcept;
 
-        entry           &allocate( uint64_t         now_ms,
+        entry           &allocate( stack_time       now,
                                    entry_use        use ) noexcept;
 
         static void     mark_used( entry            &slot,
-                                   uint64_t         now_ms,
+                                   stack_time       now,
                                    entry_use        use ) noexcept;
     };
 } // namespace minimaltcpip

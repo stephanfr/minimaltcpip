@@ -519,14 +519,14 @@ namespace
     {
         arp_cache cache;
 
-        CHECK_FALSE(cache.lookup(PEER, 0, Use::OURS).has_value());
-        CHECK_TRUE(cache.resolve(PEER, 0, Use::OURS));
-        CHECK_FALSE(cache.resolve(PEER, 10, Use::OURS));
-        CHECK_FALSE(cache.lookup(PEER, 10, Use::OURS).has_value());
-        CHECK_TRUE(cache.update(PEER, PEER_MAC, 20, false));
-        CHECK_TRUE(cache.lookup(PEER, 30, Use::OURS).has_value());
-        CHECK_TRUE(cache.lookup(PEER, 30, Use::OURS).value() == PEER_MAC);
-        CHECK_TRUE(cache.update(PEER, PEER_MAC, 40, false));
+        CHECK_FALSE(cache.lookup(PEER, At(0), Use::OURS).has_value());
+        CHECK_TRUE(cache.resolve(PEER, At(0), Use::OURS));
+        CHECK_FALSE(cache.resolve(PEER, At(10), Use::OURS));
+        CHECK_FALSE(cache.lookup(PEER, At(10), Use::OURS).has_value());
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, At(20), false));
+        CHECK_TRUE(cache.lookup(PEER, At(30), Use::OURS).has_value());
+        CHECK_TRUE(cache.lookup(PEER, At(30), Use::OURS).value() == PEER_MAC);
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, At(40), false));
     }
 
     TEST(ArpCacheTests, ForEachVisitsOnlyTheEntriesInUse)
@@ -538,8 +538,8 @@ namespace
         cache.for_each([&](const arp_cache::entry &) { visits++; });
         CHECK_EQUAL(0U, visits);
 
-        CHECK_TRUE(cache.update(PEER, PEER_MAC, 0, true));
-        CHECK_TRUE(cache.resolve(resolving, 0, Use::OURS));
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, At(0), true));
+        CHECK_TRUE(cache.resolve(resolving, At(0), Use::OURS));
 
         cache.for_each([&](const arp_cache::entry &entry)
                        {
@@ -571,26 +571,26 @@ namespace
     {
         arp_cache cache;
 
-        CHECK_FALSE(cache.update(PEER, PEER_MAC, 0, false));
-        CHECK_FALSE(cache.lookup(PEER, 0, Use::OURS).has_value());
-        CHECK_TRUE(cache.update(PEER, PEER_MAC, 0, true));
-        CHECK_TRUE(cache.lookup(PEER, 0, Use::OURS).has_value());
+        CHECK_FALSE(cache.update(PEER, PEER_MAC, At(0), false));
+        CHECK_FALSE(cache.lookup(PEER, At(0), Use::OURS).has_value());
+        CHECK_TRUE(cache.update(PEER, PEER_MAC, At(0), true));
+        CHECK_TRUE(cache.lookup(PEER, At(0), Use::OURS).has_value());
     }
 
     TEST(ArpCacheTests, EntriesExpire)
     {
         arp_cache cache;
 
-        cache.update(PEER, PEER_MAC, 1000, true);
+        cache.update(PEER, PEER_MAC, At(1000), true);
 
-        CHECK_EQUAL(1000 + arp_cache_test_access::LIFETIME_MS, cache.next_deadline());
-        CHECK_TRUE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS - 1, Use::OURS).has_value());
-        CHECK_FALSE(cache.lookup(PEER, 1000 + arp_cache_test_access::LIFETIME_MS, Use::OURS).has_value());
+        CHECK_EQUAL(At(1000) + arp_cache_test_access::LIFETIME, cache.next_deadline());
+        CHECK_TRUE(cache.lookup(PEER, At(1000) + arp_cache_test_access::LIFETIME - 1ms, Use::OURS).has_value());
+        CHECK_FALSE(cache.lookup(PEER, At(1000) + arp_cache_test_access::LIFETIME, Use::OURS).has_value());
 
         //  Being ours ends with it.
 
         CHECK_EQUAL(1U, InUse(cache, Use::OURS));
-        CHECK_TRUE(cache.resolve(PEER, 1000 + arp_cache_test_access::LIFETIME_MS, Use::OTHERS));
+        CHECK_TRUE(cache.resolve(PEER, At(1000) + arp_cache_test_access::LIFETIME, Use::OTHERS));
         CHECK_EQUAL(0U, InUse(cache, Use::OURS));
         CHECK_EQUAL(1U, InUse(cache, Use::OTHERS));
     }
@@ -600,11 +600,11 @@ namespace
         arp_cache cache;
         uint32_t requests = 0;
         uint32_t failures = 0;
-        uint64_t now = 0;
+        stack_time now = At(0);
 
         cache.resolve(PEER, now, Use::OURS);
 
-        for (; now <= 10 * arp_cache_test_access::RETRY_MS; now += arp_cache_test_access::RETRY_MS / 4)
+        for (; now <= At(0) + 10 * arp_cache_test_access::RETRY_INTERVAL; now += arp_cache_test_access::RETRY_INTERVAL / 4)
         {
             cache.poll(now, [&](ipv4_address address)
                        { requests++; CHECK_EQUAL(PEER.value(), address.value()); },
@@ -614,7 +614,7 @@ namespace
 
         CHECK_EQUAL(arp_cache_test_access::MAX_REQUESTS - 1, requests);
         CHECK_EQUAL(1U, failures);
-        CHECK_EQUAL(arp_cache_test_access::NO_DEADLINE, cache.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, cache.next_deadline());
     }
 
     TEST(ArpCacheTests, EvictsTheLeastRecentlyUsedWhenFull)
@@ -623,16 +623,16 @@ namespace
 
         for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
         {
-            cache.update(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), PEER_MAC, i, true);
+            cache.update(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), PEER_MAC, At(i), true);
         }
 
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 50, Use::OURS).has_value()); //  now the most recently used
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), At(50), Use::OURS).has_value()); //  now the most recently used
 
-        cache.update(ipv4_address(10, 0, 2, 200), PEER_MAC, 60, true);
+        cache.update(ipv4_address(10, 0, 2, 200), PEER_MAC, At(60), true);
 
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), 70, Use::OURS).has_value());
-        CHECK_FALSE(cache.lookup(ipv4_address(10, 0, 2, 101), 70, Use::OURS).has_value());
-        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 200), 70, Use::OURS).has_value());
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 100), At(70), Use::OURS).has_value());
+        CHECK_FALSE(cache.lookup(ipv4_address(10, 0, 2, 101), At(70), Use::OURS).has_value());
+        CHECK_TRUE(cache.lookup(ipv4_address(10, 0, 2, 200), At(70), Use::OURS).has_value());
 
         //  Needing one that is still being resolved is a use too.
 
@@ -640,19 +640,19 @@ namespace
 
         for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
         {
-            CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), i, Use::OURS));
+            CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + i)), At(i), Use::OURS));
         }
 
-        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), 50, Use::OURS));
-        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 200), 60, Use::OURS));
-        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), 70, Use::OURS));
-        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 101), 80, Use::OURS));
+        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), At(50), Use::OURS));
+        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 200), At(60), Use::OURS));
+        CHECK_FALSE(resolving.resolve(ipv4_address(10, 0, 2, 100), At(70), Use::OURS));
+        CHECK_TRUE(resolving.resolve(ipv4_address(10, 0, 2, 101), At(80), Use::OURS));
     }
 
     TEST(ArpCacheTests, OthersTakeOnlyTheirShareOfTheEntriesWeUse)
     {
         arp_cache cache;
-        uint64_t now = 0;
+        stack_time now = At(0);
 
         const auto host = [](uint32_t index)
         { return ipv4_address(ipv4_address(10, 0, 2, 100).value() + index); };
@@ -663,14 +663,14 @@ namespace
 
         for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
         {
-            cache.update(host(i), PEER_MAC, now++, true);
+            cache.update(host(i), PEER_MAC, Tick(now), true);
         }
 
         CHECK_EQUAL(arp_cache::ENTRIES, kept(Use::OTHERS));
 
         for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
         {
-            cache.resolve(host(50 + i), now++, Use::OURS);
+            cache.resolve(host(50 + i), Tick(now), Use::OURS);
         }
 
         CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
@@ -679,8 +679,8 @@ namespace
 
         for (uint32_t i = 0; i < arp_cache::ENTRIES; i++)
         {
-            cache.update(host(100 + i), PEER_MAC, now++, true);
-            cache.resolve(host(130 + i), now++, Use::OTHERS);
+            cache.update(host(100 + i), PEER_MAC, Tick(now), true);
+            cache.resolve(host(130 + i), Tick(now), Use::OTHERS);
         }
 
         CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
@@ -690,7 +690,7 @@ namespace
 
         CHECK_TRUE(cache.lookup(host(100 + arp_cache::ENTRIES - 1), now, Use::OURS).has_value());
         CHECK_EQUAL(arp_cache::OTHERS_ENTRIES - 1, kept(Use::OTHERS));
-        cache.update(PEER, PEER_MAC, now++, true);
+        cache.update(PEER, PEER_MAC, Tick(now), true);
         CHECK_EQUAL(arp_cache::OTHERS_ENTRIES, kept(Use::OTHERS));
         CHECK_TRUE(cache.lookup(host(100 + arp_cache::ENTRIES - 1), now, Use::OURS).has_value());
     }

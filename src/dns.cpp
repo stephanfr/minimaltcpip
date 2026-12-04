@@ -416,11 +416,11 @@ namespace minimaltcpip
         }
     }
 
-    dns_cache::lookup_result dns_cache::lookup(const dns_name &name, uint64_t now_ms) const noexcept
+    dns_cache::lookup_result dns_cache::lookup(const dns_name &name, stack_time now) const noexcept
     {
         for (const entry &cached : entries_)
         {
-            if (cached.used_ && (now_ms < cached.expires_ms_) && (cached.name_ == name))
+            if (cached.used_ && (now < cached.expires_) && (cached.name_ == name))
             {
                 return cached.ip_address_;
             }
@@ -429,7 +429,7 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    void dns_cache::insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, uint64_t now_ms) noexcept
+    void dns_cache::insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, stack_time now) noexcept
     {
         if ((ttl_seconds == 0) || (source != source_))
         {
@@ -451,19 +451,19 @@ namespace minimaltcpip
                 break;
             }
 
-            if (current.used_ && (!candidate.used_ || (candidate.expires_ms_ < current.expires_ms_)))
+            if (current.used_ && (!candidate.used_ || (candidate.expires_ < current.expires_)))
             {
                 chosen = i;
             }
         }
 
-        const uint32_t ttl = (ttl_seconds < MAX_TTL_SECONDS) ? ttl_seconds : MAX_TTL_SECONDS;
+        const seconds ttl = (seconds(ttl_seconds) < MAX_TTL) ? seconds(ttl_seconds) : MAX_TTL;
         entry &slot = entries_[chosen];
 
         slot.used_ = true;
         slot.name_ = name;
         slot.ip_address_ = address;
-        slot.expires_ms_ = now_ms + static_cast<uint64_t>(ttl) * 1000;
+        slot.expires_ = now + ttl;
     }
 
     void dns_cache::clear() noexcept

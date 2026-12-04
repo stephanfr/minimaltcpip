@@ -22,7 +22,7 @@ namespace
     using SendCode = ipv4_output::send_result_code;
     using Destinations = ipv4_output::destinations;
 
-    constexpr uint64_t NOW = 1000;
+    constexpr stack_time NOW = At(1000);
 
     const mac_address NEAR_MAC(0x02, 0, 0, 0, 0, 0x01);
     const mac_address FAR_MAC(0x02, 0, 0, 0, 0, 0x02);
@@ -218,10 +218,10 @@ namespace
             payload.append_zeros(payload_length);
 
             return udp_datagram_for({.source_ = NEAR_ADDRESS, .destination_ = destination}, output.next_identification(),
-                                    {.source_ = 5000, .destination_ = 6000}, payload.view());
+                                    {.source_ = udp_port(5000), .destination_ = udp_port(6000)}, payload.view());
         }
 
-        SendCode Send(ipv4_address destination, control_block_id owner = OWNER, uint64_t now = NOW)
+        SendCode Send(ipv4_address destination, control_block_id owner = OWNER, stack_time now = NOW)
         {
             return output.send(Route(destination), Datagram(destination), now, owner).result_code();
         }
@@ -231,7 +231,7 @@ namespace
             CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(sent));
         }
 
-        void Learn(ipv4_address address, uint64_t now = NOW)
+        void Learn(ipv4_address address, stack_time now = NOW)
         {
             output.learn_neighbour(NEAR, address, PEER_MAC, now, true);
         }
@@ -242,7 +242,7 @@ namespace
         {
             for (uint32_t i = 0; i < arp_cache_test_access::ENTRIES; i++)
             {
-                output.resolve_hop(Route(ipv4_address(FIRST_NEWER.value() + i)), (i == 0) ? NOW + 1 : NOW + 2);
+                output.resolve_hop(Route(ipv4_address(FIRST_NEWER.value() + i)), (i == 0) ? NOW + 1ms : NOW + 2ms);
             }
         }
 
@@ -416,10 +416,10 @@ namespace
     {
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
 
-        output.poll(NOW + route_cache::LIFETIME_MS - 1);
+        output.poll(NOW + route_cache::LIFETIME - 1ms);
         CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
 
-        output.poll(NOW + route_cache::LIFETIME_MS);
+        output.poll(NOW + route_cache::LIFETIME);
         CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
     }
 
@@ -662,13 +662,13 @@ namespace
 
         for (uint32_t i = 1; i < arp_cache::MAX_REQUESTS; i++)
         {
-            output.poll_neighbours(NEAR, NOW + i * arp_cache::RETRY_MS);
+            output.poll_neighbours(NEAR, NOW + i * arp_cache::RETRY_INTERVAL);
         }
 
         CHECK_EQUAL(arp_cache::MAX_REQUESTS + 1, Count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(0, listener.count_);
 
-        output.poll_neighbours(NEAR, NOW + arp_cache::MAX_REQUESTS * arp_cache::RETRY_MS);
+        output.poll_neighbours(NEAR, NOW + arp_cache::MAX_REQUESTS * arp_cache::RETRY_INTERVAL);
 
         CHECK_EQUAL(2, listener.count_);
         CheckReported(0, OWNER, send_failure::UNRESOLVED);
@@ -686,7 +686,7 @@ namespace
         for (uint32_t i = 1; i <= arp_cache::MAX_REQUESTS; i++)
         {
             CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
-            output.poll_neighbours(NEAR, NOW + i * arp_cache::RETRY_MS);
+            output.poll_neighbours(NEAR, NOW + i * arp_cache::RETRY_INTERVAL);
         }
 
         CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
@@ -768,23 +768,23 @@ namespace
         for (uint32_t i = 1; i <= arp_cache::MAX_REQUESTS; i++)
         {
             near_nic.count_ = 0;
-            output.poll_neighbours(NEAR, NOW + 2 + i * arp_cache::RETRY_MS);
+            output.poll_neighbours(NEAR, NOW + 2ms + i * arp_cache::RETRY_INTERVAL);
         }
 
         CHECK_EQUAL(arp_cache_test_access::ENTRIES, Count(Counter::ARP_FAILURES));
-        CHECK_EQUAL(NOW + ipv4_output::HOLD_MS, output.next_deadline());
+        CHECK_EQUAL(NOW + ipv4_output::HOLD_TIME, output.next_deadline());
 
-        output.poll(NOW + ipv4_output::HOLD_MS - 1);
+        output.poll(NOW + ipv4_output::HOLD_TIME - 1ms);
         CHECK_EQUAL(0, listener.count_);
 
         //  Each expires by itself: a newer one to the same hop has its own time.
 
-        CheckSent(SendCode::SUCCESS, Send(SILENT, OTHER_OWNER, NOW + ipv4_output::HOLD_MS - 1));
-        output.poll(NOW + ipv4_output::HOLD_MS);
+        CheckSent(SendCode::SUCCESS, Send(SILENT, OTHER_OWNER, NOW + ipv4_output::HOLD_TIME - 1ms));
+        output.poll(NOW + ipv4_output::HOLD_TIME);
         CHECK_EQUAL(1, listener.count_);
         CheckReported(0, OWNER, send_failure::UNRESOLVED);
 
-        output.poll(NOW + 2 * ipv4_output::HOLD_MS - 1);
+        output.poll(NOW + 2 * ipv4_output::HOLD_TIME - 1ms);
         CHECK_EQUAL(2, listener.count_);
         CheckReported(1, OTHER_OWNER, send_failure::UNRESOLVED);
     }
@@ -824,14 +824,14 @@ namespace
     TEST(Ipv4OutputArpTests, AHopIsAskedForOnceUntilItsRetryIsDue)
     {
         output.resolve_hop(Route(SILENT), NOW);
-        output.resolve_hop(Route(SILENT), NOW + 1);
+        output.resolve_hop(Route(SILENT), NOW + 1ms);
         CHECK_EQUAL(1, near_nic.count_);
         CheckArpRequest(near_nic.frames_[0], SILENT);
 
-        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_MS - 1);
+        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_INTERVAL - 1ms);
         CHECK_EQUAL(1, near_nic.count_);
 
-        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_MS);
+        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_INTERVAL);
         CHECK_EQUAL(2, near_nic.count_);
         CheckArpRequest(near_nic.frames_[1], SILENT);
         CHECK_EQUAL(2, Count(Counter::ARP_REQUESTS_SENT));
@@ -852,25 +852,25 @@ namespace
 
     TEST(Ipv4OutputDeadlineTests, TheNextDeadlineIsTheSoonestOfAll)
     {
-        CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
 
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
-        CHECK_EQUAL(NOW + route_cache::LIFETIME_MS, output.next_deadline());
+        CHECK_EQUAL(NOW + route_cache::LIFETIME, output.next_deadline());
 
-        output.resolve_hop(Route(FAR_PEER), NOW + 10);
-        CHECK_EQUAL(NOW + 10 + arp_cache::RETRY_MS, output.next_deadline());
+        output.resolve_hop(Route(FAR_PEER), NOW + 10ms);
+        CHECK_EQUAL(NOW + 10ms + arp_cache::RETRY_INTERVAL, output.next_deadline());
 
         output.resolve_hop(Route(NEAR_PEER), NOW);
-        CHECK_EQUAL(NOW + arp_cache::RETRY_MS, output.next_deadline());
+        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, output.next_deadline());
     }
 
     TEST(Ipv4OutputDeadlineTests, AFreeLinksNeighboursAreNotADeadline)
     {
         output.resolve_hop(Route(FAR_PEER), NOW);
-        CHECK_EQUAL(NOW + arp_cache::RETRY_MS, output.next_deadline());
+        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, output.next_deadline());
 
         links[FAR].interface_.reset();
-        CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
     }
 
     //  Link numbers
@@ -897,7 +897,7 @@ namespace
             output.send_arp_announcement(link, SILENT);
             output.learn_neighbour(link, NEAR_PEER, PEER_MAC, NOW, true);
             output.learn_route(link, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
-            output.poll_neighbours(link, NOW + arp_cache::RETRY_MS);
+            output.poll_neighbours(link, NOW + arp_cache::RETRY_INTERVAL);
             CHECK_FALSE(output.neighbours(link).has_value());
         }
 
@@ -909,7 +909,7 @@ namespace
         links[UNBOUND].interface_ = minstd::reference_wrapper<network_interface>(far_nic);
 
         CHECK_EQUAL(0U, Resolved(UNBOUND));
-        CHECK_EQUAL(ipv4_output::NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
     }
 
     TEST(Ipv4OutputLinkTests, ForgettingALinkPastTheTableChangesNothing)
@@ -940,7 +940,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.send(another, Datagram(FIRST_NEWER), NOW, OWNER).result_code()));
         CHECK_FALSE(output.over_mtu(known, 2000));
         output.resolve_hop(another, NOW);
-        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_MS);
+        output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_INTERVAL);
 
         CHECK_EQUAL(1, near_nic.count_);
         CHECK_EQUAL(1, Count(Counter::ARP_REQUESTS_SENT));

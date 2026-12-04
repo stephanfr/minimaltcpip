@@ -165,20 +165,20 @@ namespace minimaltcpip
         return (mtu != 0) && (datagram_length > mtu);
     }
 
-    bool ipv4_output::hop_is_known(const route_entry &way, uint64_t now_ms) noexcept
+    bool ipv4_output::hop_is_known(const route_entry &way, stack_time now) noexcept
     {
-        return is_broadcast_hop(way) || neighbours_[way.link()].lookup(way.next_hop(), now_ms, arp_cache::entry_use::OTHERS).has_value();
+        return is_broadcast_hop(way) || neighbours_[way.link()].lookup(way.next_hop(), now, arp_cache::entry_use::OTHERS).has_value();
     }
 
-    void ipv4_output::resolve_hop(const route_entry &way, uint64_t now_ms)
+    void ipv4_output::resolve_hop(const route_entry &way, stack_time now)
     {
         if (bound_link(way.link()))
         {
-            start_arp(way, now_ms, arp_cache::entry_use::OURS);
+            start_arp(way, now, arp_cache::entry_use::OURS);
         }
     }
 
-    ipv4_output::send_result ipv4_output::send(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
+    ipv4_output::send_result ipv4_output::send(const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner)
     {
         const link_result bound = bound_link(way.link());
 
@@ -201,14 +201,14 @@ namespace minimaltcpip
         {
             sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}));
         }
-        else if (const arp_cache::lookup_result hardware = neighbours_[way.link()].lookup(way.next_hop(), now_ms, use))
+        else if (const arp_cache::lookup_result hardware = neighbours_[way.link()].lookup(way.next_hop(), now, use))
         {
             sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = *hardware}));
         }
         else
         {
-            hold(way, datagram, now_ms, owner);
-            start_arp(way, now_ms, use);
+            hold(way, datagram, now, owner);
+            start_arp(way, now, use);
         }
 
         if (!sent)
@@ -279,19 +279,19 @@ namespace minimaltcpip
         (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
     }
 
-    void ipv4_output::learn_neighbour(uint32_t link, ipv4_address address, const mac_address &hardware, uint64_t now_ms, bool create)
+    void ipv4_output::learn_neighbour(uint32_t link, ipv4_address address, const mac_address &hardware, stack_time now, bool create)
     {
-        if (bound_link(link) && neighbours_[link].update(address, hardware, now_ms, create))
+        if (bound_link(link) && neighbours_[link].update(address, hardware, now, create))
         {
-            release(route_entry(link, address), now_ms);
+            release(route_entry(link, address), now);
         }
     }
 
-    void ipv4_output::learn_route(uint32_t link, const redirected_host &host, uint64_t now_ms) noexcept
+    void ipv4_output::learn_route(uint32_t link, const redirected_host &host, stack_time now) noexcept
     {
         if (bound_link(link))
         {
-            routes_.learn(link, host.destination_, host.gateway_, now_ms);
+            routes_.learn(link, host.destination_, host.gateway_, now);
         }
     }
 
@@ -329,7 +329,7 @@ namespace minimaltcpip
         return neighbours_[link];
     }
 
-    void ipv4_output::poll_neighbours(uint32_t link, uint64_t now_ms)
+    void ipv4_output::poll_neighbours(uint32_t link, stack_time now)
     {
         if (!bound_link(link))
         {
@@ -337,7 +337,7 @@ namespace minimaltcpip
         }
 
         neighbours_[link].poll(
-            now_ms,
+            now,
             [&](ipv4_address address)
             { send_arp_request(link, address); },
             [&](ipv4_address address)
@@ -351,26 +351,26 @@ namespace minimaltcpip
             });
     }
 
-    void ipv4_output::poll(uint64_t now_ms)
+    void ipv4_output::poll(stack_time now)
     {
-        routes_.poll(now_ms);
+        routes_.poll(now);
 
         //  A datagram whose resolution was evicted from a full cache, rather than failed, ends here.
 
         for (held_datagram &held : held_)
         {
-            if (held.used_ && (now_ms >= held.expires_ms_))
+            if (held.used_ && (now >= held.expires_))
             {
                 drop(held, send_failure::UNRESOLVED);
             }
         }
     }
 
-    uint64_t ipv4_output::next_deadline() const noexcept
+    stack_time ipv4_output::next_deadline() const noexcept
     {
-        uint64_t next = routes_.next_deadline();
+        stack_time next = routes_.next_deadline();
 
-        const auto consider = [&next](uint64_t deadline)
+        const auto consider = [&next](stack_time deadline)
         { next = (deadline < next) ? deadline : next; };
 
         for (uint32_t i = 0; i < MAX_LINKS; i++)
@@ -385,7 +385,7 @@ namespace minimaltcpip
         {
             if (held.used_)
             {
-                consider(held.expires_ms_);
+                consider(held.expires_);
             }
         }
 
@@ -444,9 +444,9 @@ namespace minimaltcpip
         (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
     }
 
-    void ipv4_output::start_arp(const route_entry &way, uint64_t now_ms, arp_cache::entry_use use)
+    void ipv4_output::start_arp(const route_entry &way, stack_time now, arp_cache::entry_use use)
     {
-        if (neighbours_[way.link()].resolve(way.next_hop(), now_ms, use))
+        if (neighbours_[way.link()].resolve(way.next_hop(), now, use))
         {
             send_arp_request(way.link(), way.next_hop());
         }
@@ -505,7 +505,7 @@ namespace minimaltcpip
         return held_[chosen];
     }
 
-    void ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner)
+    void ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner)
     {
         held_datagram &place = (owner == NO_OWNER) ? held_[REPLY_PLACE] : place_for(way);
 
@@ -523,14 +523,14 @@ namespace minimaltcpip
         place.sequence_ = next_sequence_++;
         place.link_ = way.link();
         place.next_hop_ = way.next_hop();
-        place.expires_ms_ = now_ms + HOLD_MS;
+        place.expires_ = now + HOLD_TIME;
         place.owner_ = owner;
         place.datagram_ = datagram;
     }
 
     //  The hop has just resolved, so each goes straight out, oldest first, unless the MTU shrank while it was held.
 
-    void ipv4_output::release(const route_entry &way, uint64_t now_ms)
+    void ipv4_output::release(const route_entry &way, stack_time now)
     {
         for (size_t sent = 0; sent < held_.size(); sent++)
         {
@@ -547,7 +547,7 @@ namespace minimaltcpip
 
             //  Its owner isn't the one sending it now, so it can be told at once.
 
-            if (!send(way, oldest->datagram_, now_ms, owner))
+            if (!send(way, oldest->datagram_, now, owner))
             {
                 listener_.on_send_failed(owner, send_failure::NOT_SENT);
             }

@@ -13,6 +13,7 @@
 #include "dns.h"
 #include "ipv4_address.h"
 #include "network_stack_limits.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
@@ -46,36 +47,35 @@ namespace minimaltcpip
 
         using input_type = udp_input;
 
-        static constexpr uint64_t        RETRY_MS = network_stack_limits::DNS_RETRY_MS;
+        static constexpr milliseconds        RETRY_INTERVAL = network_stack_limits::DNS_RETRY_INTERVAL;
         static constexpr uint32_t        ATTEMPTS = network_stack_limits::DNS_ATTEMPTS;
-        static constexpr uint64_t        NO_DEADLINE = ~0ULL;
 
         struct answer
         {
             ipv4_address        ip_address_;
             uint32_t            ttl_seconds_ = 0;
-            uint64_t            received_ms_ = 0;
+            stack_time          received_;
         };
 
         //  WAITING, and nothing sent until start().
 
-        dns_lookup( const dns_name &name, const dns_source &source, uint16_t id, uint16_t port ) noexcept;
+        dns_lookup( const dns_name &name, const dns_source &source, uint16_t id, udp_port port ) noexcept;
 
         //  Settled from the start, with no port: a bad name, no server to ask, or an address known without asking.
 
         explicit dns_lookup( const lookup_status &settled ) noexcept;
 
-        step                                        start( uint64_t now_ms, control_block_sender &sender );
+        step                                        start( stack_time now, control_block_sender &sender );
 
         step                                        on_input( const udp_input &input, control_block_sender &sender );
         step                                        on_icmp_error( const icmp_report &report );
-        step                                        on_deadline( uint64_t now_ms, control_block_sender &sender );
+        step                                        on_deadline( stack_time now, control_block_sender &sender );
 
         //  Nothing: a retry covers it.
 
         step                                        on_send_failed( send_failure failure );
 
-        uint64_t                                    next_deadline() const noexcept;
+        stack_time                                  next_deadline() const noexcept;
 
         const lookup_status                         &status() const noexcept
         {
@@ -101,7 +101,7 @@ namespace minimaltcpip
 
         //  0 if it has none.
 
-        uint16_t                                    port() const noexcept
+        udp_port                                    port() const noexcept
         {
             return port_;
         }
@@ -111,12 +111,12 @@ namespace minimaltcpip
         dns_name                                    name_;
         dns_source                                  source_;
         uint16_t                                    id_ = 0;
-        uint16_t                                    port_ = 0;
-        uint64_t                                    deadline_ms_ = NO_DEADLINE;
+        udp_port                                    port_;
+        stack_time                                  deadline_ = NO_DEADLINE;
         lookup_status                               status_;
         minstd::optional<answer>                    result_;
 
-        step                                        send_query( uint64_t now_ms, control_block_sender &sender );
+        step                                        send_query( stack_time now, control_block_sender &sender );
         step                                        settle( lookup_state state );
         step                                        settle_with_response( lookup_state state );
     };

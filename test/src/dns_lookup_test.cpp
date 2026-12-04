@@ -21,9 +21,9 @@ namespace
     const ipv4_address ROUTER(10, 0, 2, 3);
     const ipv4_address ANSWER(10, 0, 2, 7);
     constexpr uint16_t ID = 0x1234;
-    constexpr uint16_t PORT = 50000;
+    constexpr udp_port PORT(50000);
     constexpr uint32_t TTL = 60;
-    constexpr uint64_t START = 1000;
+    constexpr stack_time START = At(1000);
 
     using Message = byte_editor<512>;
 
@@ -70,14 +70,14 @@ namespace
             check_step(lookup.start(START, sender), delivery::ACCEPTED, minstd::nullopt, Counter::DNS_QUERIES_SENT);
         }
 
-        step Input(const Message &message, ipv4_address source = SERVER, uint16_t port = DNS_SERVER_PORT)
+        step Input(const Message &message, ipv4_address source = SERVER, udp_port port = DNS_SERVER_PORT)
         {
-            return lookup.on_input({.source_ = {.ip_address_ = source, .port_ = port}, .payload_ = message.bytes(), .now_ms_ = START + 1}, sender);
+            return lookup.on_input({.source_ = {.ip_address_ = source, .port_ = port}, .payload_ = message.bytes(), .now_ = START + 1ms}, sender);
         }
 
         step Error(uint8_t type, uint8_t code, ipv4_address reporter = SERVER, const udp_endpoint &destination = {SERVER, DNS_SERVER_PORT})
         {
-            return lookup.on_icmp_error({.destination_ = destination, .reporter_ = reporter, .type_ = type, .code_ = code, .now_ms_ = START + 1});
+            return lookup.on_icmp_error({.destination_ = destination, .reporter_ = reporter, .type_ = type, .code_ = code, .now_ = START + 1ms});
         }
 
         void CheckState(State expected)
@@ -91,7 +91,7 @@ namespace
     {
         CheckState(State::WAITING);
         CHECK_EQUAL(0, sender.datagrams_sent_);
-        CHECK_EQUAL(dns_lookup::NO_DEADLINE, lookup.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, lookup.next_deadline());
         CHECK_EQUAL(PORT, lookup.port());
         CHECK_TRUE(lookup.name() == Name());
 
@@ -106,7 +106,7 @@ namespace
 
         CHECK_TRUE(sender.datagrams_[0].payload_.view() == query.view());
         CHECK_EQUAL(1, lookup.status().queries_);
-        CHECK_EQUAL(START + dns_lookup::RETRY_MS, lookup.next_deadline());
+        CHECK_EQUAL(START + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
     }
 
     TEST(DnsLookupTests, RetriesThenTimesOut)
@@ -115,19 +115,19 @@ namespace
 
         for (uint32_t query = 2; query <= dns_lookup::ATTEMPTS; query++)
         {
-            const uint64_t due = lookup.next_deadline();
+            const stack_time due = lookup.next_deadline();
 
             check_step(lookup.on_deadline(due, sender), delivery::ACCEPTED, minstd::nullopt, Counter::DNS_QUERIES_SENT);
             CHECK_EQUAL(query, lookup.status().queries_);
             CHECK_EQUAL(query, sender.datagrams_sent_);
-            CHECK_EQUAL(due + dns_lookup::RETRY_MS, lookup.next_deadline());
+            CHECK_EQUAL(due + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
             CHECK_TRUE(sender.datagrams_[query - 1].payload_.view() == sender.datagrams_[0].payload_.view());
         }
 
         check_step(lookup.on_deadline(lookup.next_deadline(), sender), delivery::ACCEPTED, completion_event::SETTLED);
         CheckState(State::TIMED_OUT);
         CHECK_EQUAL(dns_lookup::ATTEMPTS, sender.datagrams_sent_);
-        CHECK_EQUAL(dns_lookup::NO_DEADLINE, lookup.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, lookup.next_deadline());
     }
 
     TEST(DnsLookupTests, AFailedSendIsLeftToTheRetry)
@@ -142,7 +142,7 @@ namespace
         }
 
         CheckState(State::WAITING);
-        CHECK_EQUAL(START + dns_lookup::RETRY_MS, lookup.next_deadline());
+        CHECK_EQUAL(START + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
     }
 
     TEST(DnsLookupTests, AnAnswerResolvesItWithAResultToCache)
@@ -157,8 +157,8 @@ namespace
         CHECK_TRUE(lookup.result().has_value());
         CHECK_TRUE(lookup.result()->ip_address_ == ANSWER);
         CHECK_EQUAL(TTL, lookup.result()->ttl_seconds_);
-        CHECK_EQUAL(START + 1, lookup.result()->received_ms_);
-        CHECK_EQUAL(dns_lookup::NO_DEADLINE, lookup.next_deadline());
+        CHECK_EQUAL(START + 1ms, lookup.result()->received_);
+        CHECK_EQUAL(NO_DEADLINE, lookup.next_deadline());
     }
 
     TEST(DnsLookupTests, EachErrorResponseSettlesItsState)
@@ -179,7 +179,7 @@ namespace
                        delivery::ACCEPTED, completion_event::SETTLED, Counter::DNS_RESPONSES);
             CHECK_EQUAL(static_cast<int>(response.state_), static_cast<int>(failing.status().state_));
             CHECK_FALSE(failing.result().has_value());
-            CHECK_EQUAL(dns_lookup::NO_DEADLINE, failing.next_deadline());
+            CHECK_EQUAL(NO_DEADLINE, failing.next_deadline());
         }
     }
 
@@ -188,7 +188,7 @@ namespace
         Start();
 
         check_step(Input(Response(ID), ROUTER), delivery::IGNORED, minstd::nullopt, Counter::DNS_RESPONSES_IGNORED);
-        check_step(Input(Response(ID), SERVER, 5353), delivery::IGNORED, minstd::nullopt, Counter::DNS_RESPONSES_IGNORED);
+        check_step(Input(Response(ID), SERVER, udp_port(5353)), delivery::IGNORED, minstd::nullopt, Counter::DNS_RESPONSES_IGNORED);
         check_step(Input(Response(ID + 1)), delivery::ACCEPTED, minstd::nullopt, Counter::DNS_RESPONSES_IGNORED);
 
         Message truncated = Response(ID);
@@ -197,7 +197,7 @@ namespace
         check_step(Input(truncated), delivery::ACCEPTED, minstd::nullopt, Counter::DNS_RESPONSES_IGNORED);
 
         CheckState(State::WAITING);
-        CHECK_EQUAL(START + dns_lookup::RETRY_MS, lookup.next_deadline());
+        CHECK_EQUAL(START + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
     }
 
     TEST(DnsLookupTests, OnceSettledItRefusesInputAndIgnoresTheRest)
@@ -207,7 +207,7 @@ namespace
 
         check_step(Input(Response(ID)), delivery::REFUSED, minstd::nullopt);
         check_step(Error(icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PORT_UNREACHABLE), delivery::ACCEPTED, minstd::nullopt);
-        check_step(lookup.on_deadline(START + 100000, sender), delivery::ACCEPTED, minstd::nullopt);
+        check_step(lookup.on_deadline(START + 100000ms, sender), delivery::ACCEPTED, minstd::nullopt);
 
         CheckState(State::RESOLVED);
         CHECK_EQUAL(1, sender.datagrams_sent_);
@@ -224,7 +224,7 @@ namespace
         check_step(Error(UNREACHABLE, 1), delivery::ACCEPTED, minstd::nullopt);
         check_step(Error(icmp_message::TIME_EXCEEDED, PORT_CODE), delivery::ACCEPTED, minstd::nullopt);
         check_step(Error(UNREACHABLE, PORT_CODE, SERVER, {ROUTER, DNS_SERVER_PORT}), delivery::ACCEPTED, minstd::nullopt);
-        check_step(Error(UNREACHABLE, PORT_CODE, SERVER, {SERVER, 5353}), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Error(UNREACHABLE, PORT_CODE, SERVER, {SERVER, udp_port(5353)}), delivery::ACCEPTED, minstd::nullopt);
         CheckState(State::WAITING);
 
         for (const uint8_t code : {PORT_CODE, icmp_message::CODE_PROTOCOL_UNREACHABLE})
@@ -235,7 +235,7 @@ namespace
             check_step(refused.on_icmp_error({.destination_ = {SERVER, DNS_SERVER_PORT}, .reporter_ = SERVER, .type_ = UNREACHABLE, .code_ = code}),
                        delivery::ACCEPTED, completion_event::SETTLED);
             CHECK_EQUAL(static_cast<int>(State::SERVER_UNREACHABLE), static_cast<int>(refused.status().state_));
-            CHECK_EQUAL(dns_lookup::NO_DEADLINE, refused.next_deadline());
+            CHECK_EQUAL(NO_DEADLINE, refused.next_deadline());
         }
     }
 
@@ -254,9 +254,9 @@ namespace
 
         for (const dns_lookup &settled : {cached, bad_name})
         {
-            CHECK_EQUAL(0, settled.port());
+            CHECK_EQUAL(udp_port(0), settled.port());
             CHECK_EQUAL(0, settled.status().queries_);
-            CHECK_EQUAL(dns_lookup::NO_DEADLINE, settled.next_deadline());
+            CHECK_EQUAL(NO_DEADLINE, settled.next_deadline());
             CHECK_FALSE(settled.result().has_value());
         }
     }

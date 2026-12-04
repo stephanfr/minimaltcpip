@@ -16,6 +16,7 @@
 #include "ethernet.h"
 #include "ipv4.h"
 #include "network_stack_limits.h"
+#include "udp_port.h"
 
 namespace minimaltcpip
 {
@@ -28,9 +29,9 @@ namespace minimaltcpip
         uint16_t                        local_ = 0;             //  UDP port, or ICMP echo identifier
         minstd::optional<uint32_t>      binding_;               //  empty: any interface
 
-        static dispatch_key for_udp( uint16_t port, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
+        static dispatch_key for_udp( udp_port port, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port, .binding_ = binding};
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port.value(), .binding_ = binding};
         }
 
         static dispatch_key for_echo( uint16_t identifier, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept

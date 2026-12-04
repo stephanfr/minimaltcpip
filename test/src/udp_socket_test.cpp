@@ -19,7 +19,7 @@ namespace
 
     const ipv4_address PEER(10, 0, 2, 2);
     const ipv4_address ROUTER(10, 0, 2, 3);
-    constexpr uint16_t PORT = 5000;
+    constexpr udp_port PORT(5000);
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -34,7 +34,7 @@ namespace
         {
             const minstd::array<uint8_t, 3> payload = {value, value, value};
 
-            return socket.on_input({.source_ = {.ip_address_ = PEER, .port_ = static_cast<uint16_t>(100 + value)}, .payload_ = byte_view(payload)}, sender);
+            return socket.on_input({.source_ = {.ip_address_ = PEER, .port_ = udp_port(static_cast<uint16_t>(100 + value))}, .payload_ = byte_view(payload)}, sender);
         }
 
         void CheckReceives(uint8_t value)
@@ -44,7 +44,7 @@ namespace
 
             CHECK_TRUE(received.has_value());
             CHECK_TRUE(received->source_.ip_address_ == PEER);
-            CHECK_EQUAL(100 + value, received->source_.port_);
+            CHECK_EQUAL(udp_port(static_cast<uint16_t>(100 + value)), received->source_.port_);
             CHECK_TRUE(received->payload_.view() == byte_view(expected));
         }
 
@@ -114,7 +114,7 @@ namespace
     {
         for (const uint8_t code : {uint8_t(1), icmp_message::CODE_PORT_UNREACHABLE})
         {
-            check_step(socket.on_icmp_error({.destination_ = {.ip_address_ = PEER, .port_ = 7},
+            check_step(socket.on_icmp_error({.destination_ = {.ip_address_ = PEER, .port_ = udp_port(7)},
                                              .reporter_ = ROUTER,
                                              .type_ = icmp_message::DESTINATION_UNREACHABLE,
                                              .code_ = code}),
@@ -125,7 +125,7 @@ namespace
 
         CHECK_TRUE(error.has_value());
         CHECK_TRUE(error->destination_.ip_address_ == PEER);
-        CHECK_EQUAL(7, error->destination_.port_);
+        CHECK_EQUAL(udp_port(7), error->destination_.port_);
         CHECK_TRUE(error->reporter_ == ROUTER);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, error->type_);
         CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, error->code_);
@@ -135,8 +135,8 @@ namespace
 
     TEST(UdpSocketTests, HasNoDeadlineAndIgnoresFailedSends)
     {
-        CHECK_EQUAL(udp_socket::NO_DEADLINE, socket.next_deadline());
-        check_step(socket.on_deadline(1000000, sender), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_EQUAL(NO_DEADLINE, socket.next_deadline());
+        check_step(socket.on_deadline(At(1000000), sender), delivery::ACCEPTED, minstd::nullopt);
 
         for (const send_failure failure : {send_failure::NO_ROUTE, send_failure::UNRESOLVED, send_failure::NOT_SENT})
         {

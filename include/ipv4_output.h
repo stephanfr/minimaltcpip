@@ -22,6 +22,7 @@
 #include "network_stack_limits.h"
 #include "route_cache.h"
 #include "stack_counters.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
@@ -45,7 +46,7 @@ namespace minimaltcpip
     //
     //      if (const ipv4_output::route_result way = output.route(destination, ipv4_output::destinations::HOSTS))
     //      {
-    //          output.send(*way, datagram, now_ms, owner);
+    //          output.send(*way, datagram, now, owner);
     //      }
 
     class ipv4_output
@@ -63,15 +64,14 @@ namespace minimaltcpip
             uint64_t                 sequence_ = 0;        //  lower has waited longer
             uint32_t                 link_ = 0;
             ipv4_address             next_hop_;
-            uint64_t                 expires_ms_ = 0;
+            stack_time               expires_;
             control_block_id         owner_;
             ipv4_datagram            datagram_;
         };
 
     public:
         static constexpr uint32_t            MAX_HELD_FRAMES = network_stack_limits::MAX_HELD_FRAMES;
-        static constexpr uint64_t            HOLD_MS = arp_cache::RETRY_MS * (arp_cache::MAX_REQUESTS + 1);
-        static constexpr uint64_t            NO_DEADLINE = arp_cache::NO_DEADLINE;
+        static constexpr milliseconds            HOLD_TIME = arp_cache::RETRY_INTERVAL * (arp_cache::MAX_REQUESTS + 1);
 
         //  Of a reply, which nobody here waits on.  Other hosts decide how many we send, so only the latest is held, in a
         //      place of its own, and its next hop's ARP entry counts as theirs.
@@ -155,11 +155,11 @@ namespace minimaltcpip
 
         bool                     over_mtu( const route_entry &way, size_t datagram_length ) const noexcept;
 
-        bool                     hop_is_known( const route_entry &way, uint64_t now_ms ) noexcept;
+        bool                     hop_is_known( const route_entry &way, stack_time now ) noexcept;
 
         //  Starts ARP for the next hop of something of our own, unless it has already started.
 
-        void                     resolve_hop( const route_entry &way, uint64_t now_ms );
+        void                     resolve_hop( const route_entry &way, stack_time now );
 
         //  For the header of the next datagram built.
 
@@ -172,7 +172,7 @@ namespace minimaltcpip
         //      one to make room.  Only a held datagram's owner is told that it was dropped, unless it is the one sending
         //      now.  A failure at once is only returned: NO_ROUTE if the way's link has lost its interface since.
 
-        send_result              send( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
+        send_result              send( const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner );
 
         void                     send_arp_reply( uint32_t link, const mac_address &target_hardware, ipv4_address target );
 
@@ -184,10 +184,10 @@ namespace minimaltcpip
 
         //  RFC 826's merge, as for arp_cache::update().  Sends what was held for a neighbour this resolves.
 
-        void                     learn_neighbour( uint32_t link, ipv4_address address, const mac_address &hardware, uint64_t now_ms,
+        void                     learn_neighbour( uint32_t link, ipv4_address address, const mac_address &hardware, stack_time now,
                                                   bool create );
 
-        void                     learn_route( uint32_t link, const redirected_host &host, uint64_t now_ms ) noexcept;
+        void                     learn_route( uint32_t link, const redirected_host &host, stack_time now ) noexcept;
 
         void                     forget_routes( uint32_t link ) noexcept;
 
@@ -199,15 +199,15 @@ namespace minimaltcpip
 
         //  ARP's retries and expiry on one bound link.
 
-        void                     poll_neighbours( uint32_t link, uint64_t now_ms );
+        void                     poll_neighbours( uint32_t link, stack_time now );
 
         //  Everything else that expires: learned routes, then held datagrams.
 
-        void                     poll( uint64_t now_ms );
+        void                     poll( stack_time now );
 
         //  Covers poll_neighbours() for every bound link, and poll().
 
-        uint64_t                 next_deadline() const noexcept;
+        stack_time               next_deadline() const noexcept;
 
     private:
         //  Data members
@@ -244,7 +244,7 @@ namespace minimaltcpip
 
         void                     send_arp_request( uint32_t link, ipv4_address target );
 
-        void                     start_arp( const route_entry &way, uint64_t now_ms, arp_cache::entry_use use );
+        void                     start_arp( const route_entry &way, stack_time now, arp_cache::entry_use use );
 
         using held_result = minstd::reference_result<minstd::simple_success_or_failure, held_datagram>;
 
@@ -256,9 +256,9 @@ namespace minimaltcpip
 
         held_datagram            &place_for( const route_entry &way ) noexcept;
 
-        void                     hold( const route_entry &way, const ipv4_datagram &datagram, uint64_t now_ms, control_block_id owner );
+        void                     hold( const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner );
 
-        void                     release( const route_entry &way, uint64_t now_ms );
+        void                     release( const route_entry &way, stack_time now );
 
         void                     drop( held_datagram &held, send_failure failure );
 

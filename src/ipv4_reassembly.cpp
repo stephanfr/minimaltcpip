@@ -56,7 +56,7 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    ipv4_reassembler::datagram &ipv4_reassembler::start(uint32_t link, const ipv4_header &fragment, uint64_t now_ms) noexcept
+    ipv4_reassembler::datagram &ipv4_reassembler::start(uint32_t link, const ipv4_header &fragment, stack_time now) noexcept
     {
         uint32_t chosen = 0;
 
@@ -68,7 +68,7 @@ namespace minimaltcpip
                 break;
             }
 
-            if (datagrams_[i].expires_ms_ < datagrams_[chosen].expires_ms_)
+            if (datagrams_[i].expires_ < datagrams_[chosen].expires_)
             {
                 chosen = i;
             }
@@ -87,7 +87,7 @@ namespace minimaltcpip
         held.destination_ = fragment.destination();
         held.identification_ = fragment.identification();
         held.protocol_ = fragment.protocol();
-        held.expires_ms_ = now_ms + TIMEOUT_MS;
+        held.expires_ = now + TIMEOUT;
         held.header_length_ = 0;
         held.data_length_ = 0;
         held.blocks_held_ = 0;
@@ -103,7 +103,7 @@ namespace minimaltcpip
         return held;
     }
 
-    ipv4_reassembler::add_result ipv4_reassembler::add(uint32_t link, const ipv4_header &fragment, uint64_t now_ms) noexcept
+    ipv4_reassembler::add_result ipv4_reassembler::add(uint32_t link, const ipv4_header &fragment, stack_time now) noexcept
     {
         const byte_view data = fragment.payload();
         const size_t offset = fragment.fragment_offset();
@@ -127,7 +127,7 @@ namespace minimaltcpip
             return minstd::unexpected(add_result_code::TOO_LONG);
         }
 
-        datagram &held = found ? *found : start(link, fragment, now_ms);
+        datagram &held = found ? *found : start(link, fragment, now);
 
         const bool contradicts_the_end = more ? ((held.data_length_ != 0) && (end > held.data_length_))
                                               : (((held.data_length_ != 0) && (held.data_length_ != end)) || holds_past(held, end));
@@ -212,15 +212,15 @@ namespace minimaltcpip
         }
     }
 
-    uint64_t ipv4_reassembler::next_deadline() const noexcept
+    stack_time ipv4_reassembler::next_deadline() const noexcept
     {
-        uint64_t next = NO_DEADLINE;
+        stack_time next = NO_DEADLINE;
 
         for (const datagram &held : datagrams_)
         {
-            if (held.used_ && (held.expires_ms_ < next))
+            if (held.used_ && (held.expires_ < next))
             {
-                next = held.expires_ms_;
+                next = held.expires_;
             }
         }
 

@@ -9,7 +9,7 @@ namespace minimaltcpip
     void address_claim::start( const mac_address            &mac_address,
                                ipv4_address                 ip_address,
                                uint64_t                     random_seed,
-                               uint64_t                     now_ms )
+                               stack_time                   now )
     {
         state_ = claim_state::PROBING;
         mac_address_ = mac_address;
@@ -17,27 +17,32 @@ namespace minimaltcpip
         random_number_generator_.seed(random_seed);
         probes_sent_ = 0;
         announcements_left_ = 0;
-        defended_ms_.reset();
-        deadline_ms_ = now_ms + random_number_generator_() % (PROBE_WAIT_MS + 1);
+        defended_.reset();
+        deadline_ = now + random_up_to(PROBE_WAIT);
+    }
+
+    milliseconds address_claim::random_up_to(milliseconds most)
+    {
+        return milliseconds(static_cast<int64_t>(random_number_generator_() % static_cast<uint64_t>(most.count() + 1)));
     }
 
     void address_claim::stop()
     {
         state_ = claim_state::IDLE;
-        deadline_ms_ = NO_DEADLINE;
-        defended_ms_.reset();
+        deadline_ = NO_DEADLINE;
+        defended_.reset();
     }
 
-    void address_claim::announce( uint64_t                  now_ms,
+    void address_claim::announce( stack_time                now,
                                   address_claim_sender &sender)
     {
         sender.send_arp_announcement(ip_address_);
         announcements_left_--;
-        deadline_ms_ = (announcements_left_ > 0) ? now_ms + ANNOUNCE_INTERVAL_MS : NO_DEADLINE;
+        deadline_ = (announcements_left_ > 0) ? now + ANNOUNCE_INTERVAL : NO_DEADLINE;
     }
 
     address_claim::event address_claim::input( const arp_packet             &packet,
-                                               uint64_t                     now_ms,
+                                               stack_time                   now,
                                                address_claim_sender         &sender)
     {
         if ((state_ == claim_state::IDLE) || (packet.sender_hardware() == mac_address_))
@@ -65,29 +70,29 @@ namespace minimaltcpip
             return event::NONE;
         }
 
-        if (defended_ms_ && (now_ms - *defended_ms_ < DEFEND_INTERVAL_MS))
+        if (defended_ && (now - *defended_ < DEFEND_INTERVAL))
         {
             stop();
             return event::LOST;
         }
 
-        defended_ms_ = now_ms;
+        defended_ = now;
         sender.send_arp_announcement(ip_address_);
 
         return event::DEFENDED;
     }
 
-    address_claim::event address_claim::poll( uint64_t                     now_ms,
+    address_claim::event address_claim::poll( stack_time                   now,
                                               address_claim_sender         &sender)
     {
-        if (now_ms < deadline_ms_)
+        if (now < deadline_)
         {
             return event::NONE;
         }
 
         if (state_ == claim_state::CLAIMED)
         {
-            announce(now_ms, sender);
+            announce(now, sender);
             return event::NONE;
         }
 
@@ -98,13 +103,13 @@ namespace minimaltcpip
                 probes_sent_++;
             }
 
-            deadline_ms_ = now_ms + ((probes_sent_ < PROBE_NUM) ? PROBE_MIN_MS + random_number_generator_() % (PROBE_MAX_MS - PROBE_MIN_MS + 1) : ANNOUNCE_WAIT_MS);
+            deadline_ = now + ((probes_sent_ < PROBE_NUM) ? PROBE_MIN + random_up_to(PROBE_MAX - PROBE_MIN) : ANNOUNCE_WAIT);
             return event::NONE;
         }
 
         state_ = claim_state::CLAIMED;
         announcements_left_ = ANNOUNCE_NUM;
-        announce(now_ms, sender);
+        announce(now, sender);
 
         return event::CLAIMED;
     }

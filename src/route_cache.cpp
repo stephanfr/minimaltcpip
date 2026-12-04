@@ -19,7 +19,7 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    void route_cache::learn(uint32_t link, ipv4_address destination, ipv4_address gateway, uint64_t now_ms) noexcept
+    void route_cache::learn(uint32_t link, ipv4_address destination, ipv4_address gateway, stack_time now) noexcept
     {
         uint32_t chosen = 0;
 
@@ -34,13 +34,13 @@ namespace minimaltcpip
                 break;
             }
 
-            if (current.used_ && (!candidate.used_ || (candidate.expires_ms_ < current.expires_ms_)))
+            if (current.used_ && (!candidate.used_ || (candidate.expires_ < current.expires_)))
             {
                 chosen = i;
             }
         }
 
-        entries_[chosen] = {.used_ = true, .link_ = link, .destination_ = destination, .gateway_ip_address_ = gateway, .expires_ms_ = now_ms + LIFETIME_MS};
+        entries_[chosen] = {.used_ = true, .link_ = link, .destination_ = destination, .gateway_ip_address_ = gateway, .expires_ = now + LIFETIME};
     }
 
     void route_cache::forget(uint32_t link) noexcept
@@ -65,26 +65,26 @@ namespace minimaltcpip
         }
     }
 
-    void route_cache::poll(uint64_t now_ms) noexcept
+    void route_cache::poll(stack_time now) noexcept
     {
         for (entry &route : entries_)
         {
-            if (route.used_ && (now_ms >= route.expires_ms_))
+            if (route.used_ && (now >= route.expires_))
             {
                 route.used_ = false;
             }
         }
     }
 
-    uint64_t route_cache::next_deadline() const noexcept
+    stack_time route_cache::next_deadline() const noexcept
     {
-        uint64_t next = NO_DEADLINE;
+        stack_time next = NO_DEADLINE;
 
         for (const entry &route : entries_)
         {
-            if (route.used_ && (route.expires_ms_ < next))
+            if (route.used_ && (route.expires_ < next))
             {
-                next = route.expires_ms_;
+                next = route.expires_;
             }
         }
 

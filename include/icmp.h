@@ -12,6 +12,7 @@
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
+#include "udp_port.h"
 
 namespace minimaltcpip
 {
@@ -175,14 +176,14 @@ namespace minimaltcpip
             return echo_request_;
         }
 
-        //  0 unless the datagram was UDP.
+        //  Port 0 unless the datagram was UDP.
 
-        uint16_t source_port() const noexcept
+        udp_port source_port() const noexcept
         {
             return source_port_;
         }
 
-        uint16_t destination_port() const noexcept
+        udp_port destination_port() const noexcept
         {
             return destination_port_;
         }
@@ -206,7 +207,7 @@ namespace minimaltcpip
         bool echo_request_ = false;
         uint16_t identifier_ = 0;
         uint16_t sequence_ = 0;
-        uint16_t source_port_ = 0;
-        uint16_t destination_port_ = 0;
+        udp_port source_port_;
+        udp_port destination_port_;
     };
 } // namespace minimaltcpip

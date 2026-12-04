@@ -14,15 +14,15 @@
 #include "arp.h"
 #include "ipv4_address.h"
 #include "mac_address.h"
+#include "stack_time.h"
 
 namespace minimaltcpip
 {
     //  IPv4 address conflict detection (RFC 5227) for one address on one interface: the address is probed with ARP
     //      before it is used, announced once nobody answers, then defended.  A second claim on it within
-    //      DEFEND_INTERVAL_MS of a defence gives it up (RFC 5227 2.4 (b)).  A probe the interface refuses, its link down
-    //      or its driver gone, doesn't count: it is sent again PROBE_MIN_MS to PROBE_MAX_MS later, so the address is
-    //      claimed only once PROBE_NUM probes went out unanswered.  Single-threaded, with the time in milliseconds on a
-    //      monotonic clock.
+    //      DEFEND_INTERVAL of a defence gives it up (RFC 5227 2.4 (b)).  A probe the interface refuses, its link down
+    //      or its driver gone, doesn't count: it is sent again PROBE_MIN to PROBE_MAX later, so the address is
+    //      claimed only once PROBE_NUM probes went out unanswered.  Single-threaded.
     //
     //      claim.start(hardware, address, seed, now);
     //      ...  claim.input(arp_packet, now, sender)  and  claim.poll(now, sender)  report CLAIMED, CONFLICT or LOST.
@@ -52,22 +52,21 @@ namespace minimaltcpip
 
         //  RFC 5227's timings, fixed by the protocol.
 
-        static constexpr uint64_t PROBE_WAIT_MS = 1000;
-        static constexpr uint64_t PROBE_MIN_MS = 1000;
-        static constexpr uint64_t PROBE_MAX_MS = 2000;
-        static constexpr uint64_t ANNOUNCE_WAIT_MS = 2000;
-        static constexpr uint64_t DEFEND_INTERVAL_MS = 10000;
-        static constexpr uint64_t NO_DEADLINE = ~0ULL;
+        static constexpr milliseconds PROBE_WAIT{1000};
+        static constexpr milliseconds PROBE_MIN{1000};
+        static constexpr milliseconds PROBE_MAX{2000};
+        static constexpr milliseconds ANNOUNCE_WAIT{2000};
+        static constexpr milliseconds DEFEND_INTERVAL{10000};
 
     public:
 
         static constexpr uint32_t PROBE_NUM = 3;
         static constexpr uint32_t ANNOUNCE_NUM = 2;
-        static constexpr uint64_t ANNOUNCE_INTERVAL_MS = 2000;
+        static constexpr milliseconds ANNOUNCE_INTERVAL{2000};
 
         //  The longest a check takes from start() to CLAIMED, when the interface takes every probe.
 
-        static constexpr uint64_t MAX_CHECK_MS = PROBE_WAIT_MS + (PROBE_NUM - 1) * PROBE_MAX_MS + ANNOUNCE_WAIT_MS;
+        static constexpr milliseconds MAX_CHECK_TIME = PROBE_WAIT + (PROBE_NUM - 1) * PROBE_MAX + ANNOUNCE_WAIT;
 
         enum class claim_state : uint32_t
         {
@@ -85,13 +84,13 @@ namespace minimaltcpip
             LOST,           //  claimed again too soon after a defence: the address must no longer be used
         };
 
-        //  The first probe waits up to PROBE_WAIT_MS, so hosts started together don't probe in step.  'seed' drives that
+        //  The first probe waits up to PROBE_WAIT, so hosts started together don't probe in step.  'seed' drives that
         //      wait and the spacing of the probes.
 
         void start( const mac_address       &hardware,
                     ipv4_address            address,
                     uint64_t                seed,
-                    uint64_t                now_ms );
+                    stack_time              now );
 
         //  IDLE, sending nothing.
 
@@ -101,15 +100,15 @@ namespace minimaltcpip
         //      for it, is a CONFLICT; once claimed, another host's claim is answered with an announcement.
 
         event input( const arp_packet       &packet,
-                     uint64_t               now_ms,
+                     stack_time             now,
                      address_claim_sender   &sender );
 
-        event poll( uint64_t                now_ms,
+        event poll( stack_time              now,
                     address_claim_sender    &sender );
 
-        uint64_t next_deadline() const noexcept
+        stack_time next_deadline() const noexcept
         {
-            return deadline_ms_;
+            return deadline_;
         }
 
         claim_state state() const noexcept
@@ -138,12 +137,16 @@ namespace minimaltcpip
         minstd::fast_single_threaded_low_quality_rng    random_number_generator_;
         uint32_t                                        probes_sent_ = 0;
         uint32_t                                        announcements_left_ = 0;
-        uint64_t                                        deadline_ms_ = NO_DEADLINE;
-        minstd::optional<uint64_t>                      defended_ms_;
+        stack_time                                      deadline_ = NO_DEADLINE;
+        minstd::optional<stack_time>                    defended_;
 
         //  Methods
 
-        void announce( uint64_t                  now_ms,
+        void announce( stack_time                now,
                        address_claim_sender      &sender);
+
+        //  From none up to 'most', inclusive.
+
+        milliseconds random_up_to( milliseconds          most );
     };
 } // namespace minimaltcpip

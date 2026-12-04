@@ -35,7 +35,7 @@ namespace minimaltcpip
         return {.event_ = completion_event::ERROR_REPORTED};
     }
 
-    step udp_socket::on_deadline(uint64_t, control_block_sender &)
+    step udp_socket::on_deadline(stack_time, control_block_sender &)
     {
         return {};
     }

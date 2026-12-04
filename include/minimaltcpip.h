@@ -17,12 +17,14 @@
 #include "network_stack_limits.h"
 #include "stack_counters.h"
 #include "stack_key.h"
+#include "stack_time.h"
 
-//  Addresses and bytes
+//  Addresses, ports and bytes
 
 #include "ipv4_address.h"
 #include "mac_address.h"
 #include "net_bytes.h"
+#include "udp_port.h"
 
 //  What the stack's calls take, return and report
 

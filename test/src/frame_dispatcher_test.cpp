@@ -17,8 +17,8 @@ namespace
     constexpr control_block_id SOCKET = {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = 1, .generation_ = 3};
     constexpr control_block_id LOOKUP = {.kind_ = control_block_kind::LOOKUP, .slot_ = 1, .generation_ = 3};
     constexpr control_block_id BINDING = {.kind_ = control_block_kind::BINDING, .slot_ = 0, .generation_ = 1};
-    constexpr uint16_t PORT = 5000;
-    constexpr uint16_t RESERVED_PORT = 68;
+    constexpr udp_port PORT(5000);
+    constexpr udp_port RESERVED_PORT(68);
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -44,11 +44,11 @@ namespace
     TEST(FrameDispatcherTests, KeysNameTheirProtocolLocalValueAndInterface)
     {
         const dispatch_key udp = dispatch_key::for_udp(PORT, 2U);
-        const dispatch_key echo = dispatch_key::for_echo(PORT);
+        const dispatch_key echo = dispatch_key::for_echo(PORT.value());
 
         CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, udp.ethertype_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_UDP, udp.protocol_);
-        CHECK_EQUAL(PORT, udp.local_);
+        CHECK_EQUAL(PORT.value(), udp.local_);
         CHECK_EQUAL(2, *udp.binding_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_ICMP, echo.protocol_);
         CHECK_FALSE(echo.binding_.has_value());
@@ -67,8 +67,8 @@ namespace
         CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 0U));
         CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 3U));
 
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT + 1, 0U)).has_value());
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_echo(PORT, 0U)).has_value());
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(udp_port(PORT.value() + 1), 0U)).has_value());
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_echo(PORT.value(), 0U)).has_value());
     }
 
     TEST(FrameDispatcherTests, AKeyForOneInterfaceIsFoundOnlyOnIt)
@@ -86,18 +86,18 @@ namespace
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT), LOOKUP);
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT, 1U), LOOKUP);
 
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT + 1, 1U), SOCKET);
-        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT + 1, 1U), LOOKUP);
-        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT + 1), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U), SOCKET);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U), LOOKUP);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(udp_port(PORT.value() + 1)), LOOKUP);
 
         //  Another interface, or another protocol, doesn't overlap.
 
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT + 1, 2U), LOOKUP);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_echo(PORT), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), 2U), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_echo(PORT.value()), LOOKUP);
 
         CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 1U));
-        CheckOwner(SOCKET, dispatch_key::for_udp(PORT + 1, 1U));
-        CheckOwner(LOOKUP, dispatch_key::for_udp(PORT + 1, 2U));
+        CheckOwner(SOCKET, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U));
+        CheckOwner(LOOKUP, dispatch_key::for_udp(udp_port(PORT.value() + 1), 2U));
         CHECK_EQUAL(4, dispatcher.size());
     }
 
@@ -135,16 +135,16 @@ namespace
         successor.generation_++;
 
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT), SOCKET);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT + 1), SOCKET);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT + 2), LOOKUP);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT + 3), successor);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1)), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 2)), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 3)), successor);
 
         dispatcher.unbind(SOCKET);
 
         CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT)).has_value());
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT + 1)).has_value());
-        CheckOwner(LOOKUP, dispatch_key::for_udp(PORT + 2));
-        CheckOwner(successor, dispatch_key::for_udp(PORT + 3));
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(udp_port(PORT.value() + 1))).has_value());
+        CheckOwner(LOOKUP, dispatch_key::for_udp(udp_port(PORT.value() + 2)));
+        CheckOwner(successor, dispatch_key::for_udp(udp_port(PORT.value() + 3)));
         CHECK_EQUAL(2, dispatcher.size());
 
         //  A freed key can be bound again.
@@ -171,8 +171,8 @@ namespace
         CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(RESERVED_PORT)));
         CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(PORT)));
         CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(PORT, 2U)));
-        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_echo(PORT)));
-        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(PORT + 1)));
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_echo(PORT.value())));
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(udp_port(PORT.value() + 1))));
 
         dispatcher.unbind(SOCKET);
         CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(PORT)));
@@ -184,7 +184,7 @@ namespace
 
         for (uint16_t i = 0; i < frame_dispatcher::ENTRIES; i++)
         {
-            CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(static_cast<uint16_t>(PORT + i)), SOCKET);
+            CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(static_cast<uint16_t>(PORT.value() + i))), SOCKET);
         }
 
         CHECK_EQUAL(frame_dispatcher::ENTRIES, dispatcher.size());

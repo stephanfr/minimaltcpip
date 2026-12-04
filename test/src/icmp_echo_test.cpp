@@ -22,7 +22,7 @@ namespace
     constexpr uint16_t IDENTIFIER = 0x1234;
     constexpr uint16_t SEQUENCE = 9;
     constexpr size_t LENGTH = 56;
-    constexpr uint64_t START = 1000;
+    constexpr stack_time START = At(1000);
     constexpr icmp_echo_fields REQUEST = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = IDENTIFIER, .sequence_ = SEQUENCE};
 
 #pragma GCC diagnostic push
@@ -34,17 +34,17 @@ namespace
 
         step Reply(ipv4_address source = DESTINATION, uint16_t sequence = SEQUENCE, size_t length = LENGTH)
         {
-            return echo.on_input({.source_ = source, .sequence_ = sequence, .payload_length_ = length, .now_ms_ = START + 5}, sender);
+            return echo.on_input({.source_ = source, .sequence_ = sequence, .payload_length_ = length, .now_ = START + 5ms}, sender);
         }
 
         step Error(ipv4_address destination = DESTINATION, uint16_t sequence = SEQUENCE)
         {
-            return echo.on_icmp_error({.destination_ = {.ip_address_ = destination, .port_ = 0},
+            return echo.on_icmp_error({.destination_ = {.ip_address_ = destination, .port_ = udp_port(0)},
                                        .reporter_ = ROUTER,
                                        .type_ = icmp_message::DESTINATION_UNREACHABLE,
                                        .code_ = 1,
                                        .sequence_ = sequence,
-                                       .now_ms_ = START + 5});
+                                       .now_ = START + 5ms});
         }
 
         void CheckState(State expected)
@@ -70,7 +70,7 @@ namespace
         CHECK_EQUAL(SEQUENCE, sender.echoes_[0].fields_.sequence_);
         CHECK_EQUAL(LENGTH, sender.echoes_[0].payload_length_);
         CHECK_TRUE(echo.status().destination_ == DESTINATION);
-        CHECK_EQUAL(START, echo.status().sent_ms_);
+        CHECK_EQUAL(START, echo.status().sent_);
     }
 
     TEST(IcmpEchoTests, EachSendFailureAtOnceSettlesItsState)
@@ -119,7 +119,7 @@ namespace
         check_step(Reply(), delivery::ACCEPTED, completion_event::SETTLED, Counter::ICMP_ECHO_REPLIES);
         CheckState(State::REPLIED);
         CHECK_TRUE(echo.status().responder_ == DESTINATION);
-        CHECK_EQUAL(START + 5, echo.status().answered_ms_);
+        CHECK_EQUAL(START + 5ms, echo.status().answered_);
     }
 
     TEST(IcmpEchoTests, AMismatchedReplyChangesNothing)
@@ -131,7 +131,7 @@ namespace
         check_step(Reply(DESTINATION, SEQUENCE, LENGTH + 1), delivery::ACCEPTED, minstd::nullopt);
 
         CheckState(State::WAITING);
-        CHECK_EQUAL(0, echo.status().answered_ms_);
+        CHECK_EQUAL(At(0), echo.status().answered_);
     }
 
     TEST(IcmpEchoTests, AnErrorAboutItSettlesIt)
@@ -147,7 +147,7 @@ namespace
         CHECK_TRUE(echo.status().responder_ == ROUTER);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, echo.status().error_type_);
         CHECK_EQUAL(1, echo.status().error_code_);
-        CHECK_EQUAL(START + 5, echo.status().answered_ms_);
+        CHECK_EQUAL(START + 5ms, echo.status().answered_);
     }
 
     TEST(IcmpEchoTests, OnceSettledNothingChangesIt)
@@ -167,8 +167,8 @@ namespace
     {
         echo.start(sender);
 
-        CHECK_EQUAL(icmp_echo::NO_DEADLINE, echo.next_deadline());
-        check_step(echo.on_deadline(START + 1000000, sender), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_EQUAL(NO_DEADLINE, echo.next_deadline());
+        check_step(echo.on_deadline(START + 1000000ms, sender), delivery::ACCEPTED, minstd::nullopt);
         CheckState(State::WAITING);
         CHECK_EQUAL(1, sender.echoes_sent_);
     }

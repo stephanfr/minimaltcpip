@@ -12,6 +12,7 @@
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
+#include "udp_port.h"
 
 namespace minimaltcpip
 {
@@ -43,12 +44,12 @@ namespace minimaltcpip
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
-        uint16_t source_port() const noexcept
+        udp_port source_port() const noexcept
         {
             return source_port_;
         }
 
-        uint16_t destination_port() const noexcept
+        udp_port destination_port() const noexcept
         {
             return destination_port_;
         }
@@ -61,28 +62,28 @@ namespace minimaltcpip
     private:
         udp_datagram() noexcept = default;
 
-        uint16_t source_port_ = 0;
-        uint16_t destination_port_ = 0;
+        udp_port source_port_;
+        udp_port destination_port_;
         byte_view payload_;
     };
 
     struct udp_endpoint
     {
         ipv4_address ip_address_;
-        uint16_t port_;
+        udp_port port_;
     };
 
     struct udp_ports
     {
-        uint16_t source_;
-        uint16_t destination_;
+        udp_port source_;
+        udp_port destination_;
     };
 
     //  A UDP datagram in an IPv4 datagram, its checksum computed over 'endpoints'.  A payload past
     //      udp_datagram::MAX_PAYLOAD is cut off.
     //
     //      const ipv4_datagram datagram = udp_datagram_for({.source_ = our_address, .destination_ = server}, identification,
-    //                                                      {.source_ = 49152, .destination_ = 53}, query);
+    //                                                      {.source_ = udp_port(49152), .destination_ = DNS_SERVER_PORT}, query);
 
     ipv4_datagram udp_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const udp_ports &ports, byte_view payload) noexcept;
 } // namespace minimaltcpip

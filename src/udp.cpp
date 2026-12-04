@@ -57,8 +57,8 @@ namespace minimaltcpip
 
         udp_datagram datagram;
 
-        datagram.source_port_ = data.be16(0);
-        datagram.destination_port_ = data.be16(2);
+        datagram.source_port_ = udp_port(data.be16(0));
+        datagram.destination_port_ = udp_port(data.be16(2));
         datagram.payload_ = data.subview(HEADER_SIZE, udp_length - HEADER_SIZE);
 
         return datagram;
@@ -90,8 +90,8 @@ namespace minimaltcpip
         const size_t udp_length = udp_datagram::HEADER_SIZE + payload.length();
         byte_buffer<udp_datagram::HEADER_SIZE> header;
 
-        header.append_be16(ports.source_);
-        header.append_be16(ports.destination_);
+        header.append_be16(ports.source_.value());
+        header.append_be16(ports.destination_.value());
         header.append_be16(static_cast<uint16_t>(udp_length));
         header.append_be16(0);
 

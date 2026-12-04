@@ -20,9 +20,8 @@ namespace minimaltcpip
     {
     public:
         static constexpr uint32_t ENTRIES = arp_cache::ENTRIES;
-        static constexpr uint64_t LIFETIME_MS = arp_cache::LIFETIME_MS;
-        static constexpr uint64_t RETRY_MS = arp_cache::RETRY_MS;
+        static constexpr milliseconds LIFETIME = arp_cache::LIFETIME;
+        static constexpr milliseconds RETRY_INTERVAL = arp_cache::RETRY_INTERVAL;
         static constexpr uint32_t MAX_REQUESTS = arp_cache::MAX_REQUESTS;
-        static constexpr uint64_t NO_DEADLINE = arp_cache::NO_DEADLINE;
     };
 } // namespace minimaltcpip

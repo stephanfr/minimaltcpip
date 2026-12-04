@@ -51,7 +51,7 @@ namespace
         return packet;
     }
 
-    ipv4_reassembler::add_result Add(ipv4_reassembler &reassembler, const FragmentSpec &spec, byte_view data, uint64_t now = 0, uint32_t link = 0)
+    ipv4_reassembler::add_result Add(ipv4_reassembler &reassembler, const FragmentSpec &spec, byte_view data, stack_time now = stack_time(), uint32_t link = 0)
     {
         const auto packet = PacketFor(spec, data);
         const ipv4_header::parse_result header = ipv4_header::parse(packet.view());
@@ -129,7 +129,7 @@ namespace
             CHECK_TRUE(header->payload() == DATA.at(0, DATA_LENGTH));
         }
 
-        CHECK_EQUAL(ipv4_reassembler::NO_DEADLINE, reassembler.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
     }
 
     TEST(Ipv4ReassemblyTests, ARepeatedFragmentChangesNothing)
@@ -151,7 +151,7 @@ namespace
 
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16))));
         CHECK_EQUAL(OVERLAP, CodeOf(Add(reassembler, {.offset_ = 8, .more_ = true}, DATA.at(8, 16))));
-        CHECK_EQUAL(ipv4_reassembler::NO_DEADLINE, reassembler.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
 
         //  The same place, with other bytes: what the second copy says must not win.
 
@@ -179,7 +179,7 @@ namespace
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 32, .more_ = true}, DATA.at(32, 8))));
         CHECK_EQUAL(OVERLAP, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 8))));
 
-        CHECK_EQUAL(ipv4_reassembler::NO_DEADLINE, reassembler.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
     }
 
     TEST(Ipv4ReassemblyTests, AMalformedFragmentIsRefusedAndLeavesTheDatagramAlone)
@@ -199,7 +199,7 @@ namespace
 
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16))));
         CHECK_EQUAL(TOO_LONG, CodeOf(Add(reassembler, {.offset_ = largest, .more_ = false}, DATA.at(0, 1))));
-        CHECK_EQUAL(ipv4_reassembler::NO_DEADLINE, reassembler.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
         CHECK_EQUAL(TOO_LONG, CodeOf(Add(reassembler, {.offset_ = 8184, .more_ = false}, DATA.at(0, 8))));
 
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 800))));
@@ -248,38 +248,38 @@ namespace
             CHECK_EQUAL(SUCCESS, CodeOf(Add(fresh, {.offset_ = 16, .more_ = false}, DATA.at(16, 27))));
         }
 
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), 0, 0)));
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), 0, 1)));
-        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), 0, 0)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), At(0), 0)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), At(0), 1)));
+        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), At(0), 0)));
     }
 
     TEST(Ipv4ReassemblyTests, AFullTableGivesUpTheDatagramThatExpiresFirst)
     {
         for (uint16_t id = 1; id <= ipv4_reassembler::MAX_DATAGRAMS; id++)
         {
-            CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = id}, DATA.at(0, 16), id)));
+            CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = id}, DATA.at(0, 16), At(id))));
         }
 
         CHECK_EQUAL(0, reassembler.evictions());
-        CHECK_EQUAL(1 + ipv4_reassembler::TIMEOUT_MS, reassembler.next_deadline());
+        CHECK_EQUAL(At(1) + ipv4_reassembler::TIMEOUT, reassembler.next_deadline());
 
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = 99}, DATA.at(0, 16), 100)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = 99}, DATA.at(0, 16), At(100))));
         CHECK_EQUAL(1, reassembler.evictions());
-        CHECK_EQUAL(2 + ipv4_reassembler::TIMEOUT_MS, reassembler.next_deadline());
+        CHECK_EQUAL(At(2) + ipv4_reassembler::TIMEOUT, reassembler.next_deadline());
 
-        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 2}, DATA.at(16, 27), 101)));
-        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 3}, DATA.at(16, 8), 101)));
+        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 2}, DATA.at(16, 27), At(101))));
+        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 3}, DATA.at(16, 8), At(101))));
 
         //  The one given up has to start again.
 
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 1}, DATA.at(16, 8), 101)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 1}, DATA.at(16, 8), At(101))));
     }
 
     TEST(Ipv4ReassemblyTests, AnExpiredDatagramReportsItsFirstFragmentIfItCame)
     {
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = 1}, DATA.at(0, 24), 1000)));
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 2}, DATA.at(16, 8), 2000)));
-        CHECK_EQUAL(1000 + ipv4_reassembler::TIMEOUT_MS, reassembler.next_deadline());
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true, .identification_ = 1}, DATA.at(0, 24), At(1000))));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 2}, DATA.at(16, 8), At(2000))));
+        CHECK_EQUAL(At(1000) + ipv4_reassembler::TIMEOUT, reassembler.next_deadline());
 
         uint32_t expired = 0;
         size_t quote_length = 0;
@@ -295,30 +295,30 @@ namespace
             quoted_data = (quote.subview(ipv4_header::SIZE) == DATA.at(0, 8));
         };
 
-        reassembler.poll(1000 + ipv4_reassembler::TIMEOUT_MS - 1, note);
+        reassembler.poll(At(1000) + ipv4_reassembler::TIMEOUT - 1ms, note);
         CHECK_EQUAL(0, expired);
 
-        reassembler.poll(1000 + ipv4_reassembler::TIMEOUT_MS, note);
+        reassembler.poll(At(1000) + ipv4_reassembler::TIMEOUT, note);
         CHECK_EQUAL(1, expired);
         CHECK_EQUAL(ipv4_header::SIZE + 8, quote_length);
         CHECK_EQUAL(0x2000, quoted_fragment_field);
         CHECK_TRUE(quoted_data);
-        CHECK_EQUAL(2000 + ipv4_reassembler::TIMEOUT_MS, reassembler.next_deadline());
+        CHECK_EQUAL(At(2000) + ipv4_reassembler::TIMEOUT, reassembler.next_deadline());
 
-        reassembler.poll(2000 + ipv4_reassembler::TIMEOUT_MS, note);
+        reassembler.poll(At(2000) + ipv4_reassembler::TIMEOUT, note);
         CHECK_EQUAL(2, expired);
         CHECK_EQUAL(0, quote_length);
-        CHECK_EQUAL(ipv4_reassembler::NO_DEADLINE, reassembler.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
     }
 
     TEST(Ipv4ReassemblyTests, ForgettingALinkLeavesTheOthers)
     {
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), 0, 0)));
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), 0, 1)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), At(0), 0)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 0, .more_ = true}, DATA.at(0, 16), At(0), 1)));
 
         reassembler.forget(1);
 
-        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), 0, 1)));
-        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), 0, 0)));
+        CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), At(0), 1)));
+        CHECK_EQUAL(SUCCESS, CodeOf(Add(reassembler, {.offset_ = 16, .more_ = false}, DATA.at(16, 27), At(0), 0)));
     }
 } // namespace

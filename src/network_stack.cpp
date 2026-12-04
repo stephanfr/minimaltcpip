@@ -34,27 +34,27 @@ namespace minimaltcpip
 
         //  What a classification tells its owner.
 
-        udp_input udp_input_from(const classification &decided, uint64_t now_ms)
+        udp_input udp_input_from(const classification &decided, stack_time now)
         {
             const udp_datagram &datagram = *decided.parsed().udp_;
 
             return {.binding_ = *decided.key().binding_,
                     .source_ = {.ip_address_ = decided.parsed().ip_->source(), .port_ = datagram.source_port()},
                     .payload_ = datagram.payload(),
-                    .now_ms_ = now_ms};
+                    .now_ = now};
         }
 
-        echo_input echo_input_from(const classification &decided, uint64_t now_ms)
+        echo_input echo_input_from(const classification &decided, stack_time now)
         {
             const icmp_message &message = *decided.parsed().icmp_;
 
             return {.source_ = decided.parsed().ip_->source(),
                     .sequence_ = message.sequence(),
                     .payload_length_ = message.payload().length(),
-                    .now_ms_ = now_ms};
+                    .now_ = now};
         }
 
-        icmp_report icmp_report_from(const classification &decided, uint64_t now_ms)
+        icmp_report icmp_report_from(const classification &decided, stack_time now)
         {
             const icmp_quote &quote = *decided.parsed().quote_;
 
@@ -63,7 +63,7 @@ namespace minimaltcpip
                     .type_ = decided.parsed().icmp_->type(),
                     .code_ = decided.parsed().icmp_->code(),
                     .sequence_ = quote.sequence(),
-                    .now_ms_ = now_ms};
+                    .now_ = now};
         }
     } // namespace
 
@@ -140,7 +140,7 @@ namespace minimaltcpip
         return index;
     }
 
-    bool network_stack::bind(network_interface &interface, const configuration &configuration, uint64_t now_ms)
+    bool network_stack::bind(network_interface &interface, const configuration &configuration, stack_time now)
     {
         if (!configuration.ip_address_.is_assignable_host() || (configuration.prefix_length_ < MIN_PREFIX) || (configuration.prefix_length_ > MAX_PREFIX) ||
             configuration.ip_address_.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_) ||
@@ -162,12 +162,12 @@ namespace minimaltcpip
         binding_record &binding = bindings_[*index];
 
         binding.requested_ = configuration;
-        binding.claim_.start(interface.address(), configuration.ip_address_, local_network_random_(), now_ms);
+        binding.claim_.start(interface.address(), configuration.ip_address_, local_network_random_(), now);
 
         return true;
     }
 
-    bool network_stack::start_dhcp(network_interface &interface, uint64_t now_ms)
+    bool network_stack::start_dhcp(network_interface &interface, stack_time now)
     {
         const index_result index = claim(interface);
 
@@ -176,17 +176,17 @@ namespace minimaltcpip
             return false;
         }
 
-        binding_sender sender(*this, *index, now_ms);
+        binding_sender sender(*this, *index, now);
 
-        bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now_ms, sender);
+        bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now, sender);
         (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));     //  can't fail: claim() freed it
 
         return true;
     }
 
-    bool network_stack::prepare_release(network_interface &interface, uint64_t now_ms)
+    bool network_stack::prepare_release(network_interface &interface, stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         const index_result found = find(interface);
 
@@ -197,19 +197,19 @@ namespace minimaltcpip
 
         const route_result way = output_.route_from(*found, bindings_[*found].dhcp_.current_lease().server_);
 
-        if (!way || !links_[*found].nic().link_up() || output_.hop_is_known(*way, now_ms))
+        if (!way || !links_[*found].nic().link_up() || output_.hop_is_known(*way, now))
         {
             return true;
         }
 
-        output_.resolve_hop(*way, now_ms);
+        output_.resolve_hop(*way, now);
 
         return false;
     }
 
-    bool network_stack::unbind(network_interface &interface, uint64_t now_ms)
+    bool network_stack::unbind(network_interface &interface, stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         const index_result found = find(interface);
 
@@ -224,9 +224,9 @@ namespace minimaltcpip
 
         //  The RELEASE goes out while the binding still has its address.
 
-        if (binding.dhcp_.has_lease() && way && output_.hop_is_known(*way, now_ms))
+        if (binding.dhcp_.has_lease() && way && output_.hop_is_known(*way, now))
         {
-            binding_sender sender(*this, index, now_ms);
+            binding_sender sender(*this, index, now);
 
             binding.dhcp_.release(sender);
         }
@@ -346,19 +346,19 @@ namespace minimaltcpip
         return frame_classifier::is_valid_source(configurations(), source);
     }
 
-    void network_stack::input(network_interface &interface, const ethernet_frame &frame, uint64_t now_ms)
+    void network_stack::input(network_interface &interface, const ethernet_frame &frame, stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         const index_result found = find(interface);
 
         if (found)
         {
-            execute(*found, frame_classifier::classify(context_for(*found), frame), now_ms);
+            execute(*found, frame_classifier::classify(context_for(*found), frame), now);
         }
     }
 
-    void network_stack::execute(uint32_t index, const classification &decided, uint64_t now_ms)
+    void network_stack::execute(uint32_t index, const classification &decided, stack_time now)
     {
         decided.counts().for_each([this](stack_counters which)
                                  { increment(which); });
@@ -369,35 +369,35 @@ namespace minimaltcpip
             break;
 
         case disposition::REPLY:
-            send_reply(index, *decided.reply_now(), now_ms);
+            send_reply(index, *decided.reply_now(), now);
             break;
 
         case disposition::REASSEMBLE:
-            reassemble(index, *decided.parsed().ip_, now_ms);
+            reassemble(index, *decided.parsed().ip_, now);
             break;
 
         case disposition::OBSERVE_ARP:
-            observe_arp(index, *decided.parsed().arp_, now_ms);
+            observe_arp(index, *decided.parsed().arp_, now);
             break;
 
         case disposition::OBSERVE_REDIRECT:
-            observe_redirect(index, *decided.parsed().ip_, *decided.parsed().icmp_, now_ms);
+            observe_redirect(index, *decided.parsed().ip_, *decided.parsed().icmp_, now);
             break;
 
         case disposition::DISPATCH:
-            dispatch(index, decided, now_ms);
+            dispatch(index, decided, now);
             break;
         }
     }
 
-    void network_stack::send_reply(uint32_t index, const immediate_reply &reply, uint64_t now_ms)
+    void network_stack::send_reply(uint32_t index, const immediate_reply &reply, stack_time now)
     {
         switch (reply.kind())
         {
         case immediate_reply::reply_kind::ECHO_REPLY:
             if (const route_result way = output_.route_from(index, reply.addresses().destination_))
             {
-                (void)output_.send(*way, icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()), now_ms,
+                (void)output_.send(*way, icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()), now,
                                    ipv4_output::NO_OWNER);      //  the pinger tries again
             }
             else
@@ -407,7 +407,7 @@ namespace minimaltcpip
             break;
 
         case immediate_reply::reply_kind::ICMP_ERROR:
-            send_icmp_error(index, reply.data(), reply.error(), now_ms);
+            send_icmp_error(index, reply.data(), reply.error(), now);
             break;
 
         case immediate_reply::reply_kind::ARP_REPLY:
@@ -419,35 +419,35 @@ namespace minimaltcpip
     //  The DHCP client and the address claim see the packet first.  Either can give up the address, which is why
     //      decide_arp() comes after them.
 
-    void network_stack::observe_arp(uint32_t index, const arp_packet &packet, uint64_t now_ms)
+    void network_stack::observe_arp(uint32_t index, const arp_packet &packet, stack_time now)
     {
         binding_record &binding = bindings_[index];
-        binding_sender sender(*this, index, now_ms);
+        binding_sender sender(*this, index, now);
 
         if (binding.dhcp_.state() != dhcp_client::client_state::STOPPED)
         {
-            apply_dhcp(index, binding.dhcp_.input(packet, now_ms, sender));
+            apply_dhcp(index, binding.dhcp_.input(packet, now, sender));
         }
 
-        apply_claim(index, binding.claim_.input(packet, now_ms, sender));
+        apply_claim(index, binding.claim_.input(packet, now, sender));
 
         const arp_decision decided = frame_classifier::decide_arp(links_[index].config_, packet);
 
         if (decided.learn_)
         {
-            output_.learn_neighbour(index, packet.sender_address(), packet.sender_hardware(), now_ms, decided.for_us_);
+            output_.learn_neighbour(index, packet.sender_address(), packet.sender_hardware(), now, decided.for_us_);
         }
 
         if (decided.reply_)
         {
-            send_reply(index, *decided.reply_, now_ms);
+            send_reply(index, *decided.reply_, now);
         }
     }
 
-    void network_stack::reassemble(uint32_t index, const ipv4_header &fragment, uint64_t now_ms)
+    void network_stack::reassemble(uint32_t index, const ipv4_header &fragment, stack_time now)
     {
         const uint32_t evictions = reassembler_.evictions();
-        const ipv4_reassembler::add_result whole = reassembler_.add(index, fragment, now_ms);
+        const ipv4_reassembler::add_result whole = reassembler_.add(index, fragment, now);
 
         if (reassembler_.evictions() != evictions)
         {
@@ -476,12 +476,12 @@ namespace minimaltcpip
 
         //  A whole datagram is never a fragment, so this recurses no further.
 
-        execute(index, frame_classifier::classify_datagram(context_for(index), *reassembled), now_ms);
+        execute(index, frame_classifier::classify_datagram(context_for(index), *reassembled), now);
     }
 
     template <typename TABLE, typename INPUT_FROM>
     void network_stack::deliver(TABLE &table, control_block_id owner, INPUT_FROM &&input_from, uint32_t index, const classification &decided,
-                                uint64_t now_ms)
+                                stack_time now)
     {
         //  Always found: a control block's keys are unbound before it is released.
 
@@ -489,33 +489,33 @@ namespace minimaltcpip
         {
             if (decided.event() == dispatch_event::ERROR)
             {
-                apply_step(owner, found->on_icmp_error(icmp_report_from(decided, now_ms)));
+                apply_step(owner, found->on_icmp_error(icmp_report_from(decided, now)));
             }
             else
             {
-                owner_sender sender(*this, owner, now_ms);
+                owner_sender sender(*this, owner, now);
 
-                apply_step(owner, found->on_input(input_from(decided, now_ms), sender), index, decided, now_ms);
+                apply_step(owner, found->on_input(input_from(decided, now), sender), index, decided, now);
             }
         }
     }
 
-    void network_stack::dispatch(uint32_t index, const classification &decided, uint64_t now_ms)
+    void network_stack::dispatch(uint32_t index, const classification &decided, stack_time now)
     {
         const frame_dispatcher::find_result owner = dispatcher_.find(decided.key());
 
         switch (owner ? owner->kind_ : control_block_kind::NONE)
         {
         case control_block_kind::ECHO:
-            deliver(echoes_, *owner, echo_input_from, index, decided, now_ms);
+            deliver(echoes_, *owner, echo_input_from, index, decided, now);
             break;
 
         case control_block_kind::LOOKUP:
-            deliver(lookups_, *owner, udp_input_from, index, decided, now_ms);
+            deliver(lookups_, *owner, udp_input_from, index, decided, now);
             break;
 
         case control_block_kind::UDP_SOCKET:
-            deliver(sockets_, *owner, udp_input_from, index, decided, now_ms);
+            deliver(sockets_, *owner, udp_input_from, index, decided, now);
             break;
 
         case control_block_kind::BINDING:
@@ -524,12 +524,12 @@ namespace minimaltcpip
 
             if (decided.event() == dispatch_event::DATA)
             {
-                apply_step(*owner, deliver_dhcp(index, udp_input_from(decided, now_ms)), index, decided, now_ms);
+                apply_step(*owner, deliver_dhcp(index, udp_input_from(decided, now)), index, decided, now);
             }
             break;
 
         case control_block_kind::NONE:
-            unclaimed(index, decided, now_ms);
+            unclaimed(index, decided, now);
             break;
         }
     }
@@ -548,33 +548,33 @@ namespace minimaltcpip
         {
             if (const auto lookup = lookups_.find(owner); lookup && lookup->result())
             {
-                dns_cache_.insert(lookup->source(), lookup->name(), lookup->result()->ip_address_, lookup->result()->ttl_seconds_, lookup->result()->received_ms_);
+                dns_cache_.insert(lookup->source(), lookup->name(), lookup->result()->ip_address_, lookup->result()->ttl_seconds_, lookup->result()->received_);
             }
         }
 
         complete({.which_ = owner, .event_ = *taken.event_});
     }
 
-    void network_stack::apply_step(control_block_id owner, const step &taken, uint32_t index, const classification &decided, uint64_t now_ms)
+    void network_stack::apply_step(control_block_id owner, const step &taken, uint32_t index, const classification &decided, stack_time now)
     {
         apply_step(owner, taken);
 
         if (taken.delivery_ == delivery::REFUSED)
         {
-            unclaimed(index, decided, now_ms);
+            unclaimed(index, decided, now);
         }
     }
 
-    void network_stack::unclaimed(uint32_t index, const classification &decided, uint64_t now_ms)
+    void network_stack::unclaimed(uint32_t index, const classification &decided, stack_time now)
     {
         if (decided.reply_if_unclaimed())
         {
             increment(counter::UDP_NO_PORT);
-            send_reply(index, *decided.reply_if_unclaimed(), now_ms);
+            send_reply(index, *decided.reply_if_unclaimed(), now);
         }
     }
 
-    void network_stack::send_icmp_error(uint32_t index, byte_view quote, const icmp_error_fields &error, uint64_t now_ms)
+    void network_stack::send_icmp_error(uint32_t index, byte_view quote, const icmp_error_fields &error, stack_time now)
     {
         const ipv4_address source(quote.be32(12));
         const ipv4_address destination(quote.be32(16));
@@ -596,23 +596,23 @@ namespace minimaltcpip
             return;
         }
 
-        if ((now_ms < next_icmp_error_ms_) || !output_.hop_is_known(*way, now_ms))
+        if ((now < next_icmp_error_) || !output_.hop_is_known(*way, now))
         {
             increment(counter::ICMP_ERRORS_SUPPRESSED);
             return;
         }
 
-        next_icmp_error_ms_ = now_ms + ICMP_ERROR_INTERVAL_MS;
+        next_icmp_error_ = now + ICMP_ERROR_INTERVAL;
         increment(counter::ICMP_ERRORS_SENT);
         (void)output_.send(*way, icmp_error_datagram_for({.source_ = destination, .destination_ = source}, output_.next_identification(), error, quote),
-                           now_ms, ipv4_output::NO_OWNER);      //  errors are best effort
+                           now, ipv4_output::NO_OWNER);      //  errors are best effort
     }
 
     //  RFC 1122 3.2.2.2: taken only from the current first hop for the destination, about a datagram we sent, and naming
     //      another gateway on the subnet it arrived through.  A network redirect moves only the host (3.3.1.2), as the
     //      destination's mask isn't known.
 
-    void network_stack::observe_redirect(uint32_t index, const ipv4_header &packet, const icmp_message &message, uint64_t now_ms)
+    void network_stack::observe_redirect(uint32_t index, const ipv4_header &packet, const icmp_message &message, stack_time now)
     {
         const configuration &configuration = links_[index].config_;
         const ipv4_address gateway = message.redirect_gateway();
@@ -631,7 +631,7 @@ namespace minimaltcpip
             return;
         }
 
-        output_.learn_route(index, {.destination_ = quote->destination(), .gateway_ = gateway}, now_ms);
+        output_.learn_route(index, {.destination_ = quote->destination(), .gateway_ = gateway}, now);
         increment(counter::ICMP_REDIRECTS_ACCEPTED);
     }
 
@@ -651,9 +651,9 @@ namespace minimaltcpip
             return {.counts_ = counter_set().add(counter::DHCP_MALFORMED)};
         }
 
-        binding_sender sender(*this, index, input.now_ms_);
+        binding_sender sender(*this, index, input.now_);
 
-        apply_dhcp(index, bindings_[index].dhcp_.input(*message, input.now_ms_, sender));
+        apply_dhcp(index, bindings_[index].dhcp_.input(*message, input.now_, sender));
 
         return {};
     }
@@ -748,13 +748,13 @@ namespace minimaltcpip
     //  The link came up again.  A static address is checked afresh, whether it was in use or still being checked; one
     //      another host had stays unused.
 
-    void network_stack::recheck(uint32_t index, uint64_t now_ms)
+    void network_stack::recheck(uint32_t index, stack_time now)
     {
         binding_record &binding = bindings_[index];
 
-        binding_sender sender(*this, index, now_ms);
+        binding_sender sender(*this, index, now);
 
-        apply_dhcp(index, binding.dhcp_.link_up(now_ms, sender));
+        apply_dhcp(index, binding.dhcp_.link_up(now, sender));
 
         if (binding.claim_.state() == address_claim::claim_state::IDLE)
         {
@@ -766,10 +766,10 @@ namespace minimaltcpip
             suspend_address(index);
         }
 
-        binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, local_network_random_(), now_ms);
+        binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, local_network_random_(), now);
     }
 
-    void network_stack::recheck_links(uint64_t now_ms)
+    void network_stack::recheck_links(stack_time now)
     {
         for (uint32_t index = 0; index < MAX_BINDINGS; index++)
         {
@@ -781,7 +781,7 @@ namespace minimaltcpip
             if (const uint32_t link_ups = links_[index].nic().link_ups(); link_ups != bindings_[index].link_ups_)
             {
                 bindings_[index].link_ups_ = link_ups;
-                recheck(index, now_ms);
+                recheck(index, now);
             }
         }
     }
@@ -803,7 +803,7 @@ namespace minimaltcpip
                                                         {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
 
         stack_.increment(counter::UDP_SENT);
-        (void)stack_.output_.send(*way, datagram, now_ms_, stack_.binding_id(binding_));     //  DHCP retries
+        (void)stack_.output_.send(*way, datagram, now_, stack_.binding_id(binding_));     //  DHCP retries
     }
 
     minstd::simple_result network_stack::binding_sender::send_arp_probe(ipv4_address address)
@@ -816,7 +816,7 @@ namespace minimaltcpip
         stack_.output_.send_arp_announcement(binding_, address);
     }
 
-    control_block_sender::send_result network_stack::owner_sender::send_udp(uint16_t source_port, const udp_endpoint &destination, byte_view payload)
+    control_block_sender::send_result network_stack::owner_sender::send_udp(udp_port source_port, const udp_endpoint &destination, byte_view payload)
     {
         //  Only a socket may broadcast: a lookup's server is one host.
 
@@ -843,7 +843,7 @@ namespace minimaltcpip
 
         stack_.increment(counter::UDP_SENT);
 
-        return stack_.output_.send(*way, datagram, now_ms_, owner_);
+        return stack_.output_.send(*way, datagram, now_, owner_);
     }
 
     control_block_sender::send_result network_stack::owner_sender::send_echo_request(ipv4_address destination, const icmp_echo_fields &fields,
@@ -862,7 +862,7 @@ namespace minimaltcpip
         const ipv4_datagram request = icmp_echo_datagram_for({.source_ = stack_.output_.source_for(*way), .destination_ = destination},
                                                              stack_.output_.next_identification(), fields, byte_view(ECHO_DATA.bytes_).first(payload_length));
 
-        return stack_.output_.send(*way, request, now_ms_, owner_);
+        return stack_.output_.send(*way, request, now_, owner_);
     }
 
     void network_stack::on_send_failed(control_block_id owner, send_failure failure)
@@ -903,23 +903,23 @@ namespace minimaltcpip
     }
 
     template <typename TABLE>
-    void network_stack::poll_table(TABLE &table, uint64_t now_ms)
+    void network_stack::poll_table(TABLE &table, stack_time now)
     {
         table.for_each([&](control_block_id which, auto &block)
                        {
-                           if (now_ms >= block.next_deadline())
+                           if (now >= block.next_deadline())
                            {
-                               owner_sender sender(*this, which, now_ms);
+                               owner_sender sender(*this, which, now);
 
-                               apply_step(which, block.on_deadline(now_ms, sender));
+                               apply_step(which, block.on_deadline(now, sender));
                            } });
     }
 
     //  next_deadline() covers the same things.
 
-    void network_stack::poll(uint64_t now_ms)
+    void network_stack::poll(stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         for (uint32_t index = 0; index < MAX_BINDINGS; index++)
         {
@@ -930,35 +930,35 @@ namespace minimaltcpip
                 continue;
             }
 
-            output_.poll_neighbours(index, now_ms);
+            output_.poll_neighbours(index, now);
 
-            binding_sender sender(*this, index, now_ms);
+            binding_sender sender(*this, index, now);
 
-            apply_dhcp(index, binding.dhcp_.poll(now_ms, sender));
-            apply_claim(index, binding.claim_.poll(now_ms, sender));
+            apply_dhcp(index, binding.dhcp_.poll(now, sender));
+            apply_claim(index, binding.claim_.poll(now, sender));
         }
 
-        output_.poll(now_ms);
+        output_.poll(now);
 
-        reassembler_.poll(now_ms, [&](uint32_t index, byte_view quote)
+        reassembler_.poll(now, [&](uint32_t index, byte_view quote)
                           {
                               increment(counter::IP_REASSEMBLY_TIMEOUTS);
 
                               if (!quote.empty())
                               {
-                                  send_icmp_error(index, quote, {.type_ = icmp_message::TIME_EXCEEDED, .code_ = icmp_message::CODE_REASSEMBLY_TIME_EXCEEDED}, now_ms);
+                                  send_icmp_error(index, quote, {.type_ = icmp_message::TIME_EXCEEDED, .code_ = icmp_message::CODE_REASSEMBLY_TIME_EXCEEDED}, now);
                               } });
 
-        poll_table(echoes_, now_ms);
-        poll_table(lookups_, now_ms);
-        poll_table(sockets_, now_ms);
+        poll_table(echoes_, now);
+        poll_table(lookups_, now);
+        poll_table(sockets_, now);
     }
 
-    uint64_t network_stack::next_deadline() const
+    stack_time network_stack::next_deadline() const
     {
-        uint64_t next = output_.next_deadline();
+        stack_time next = output_.next_deadline();
 
-        const auto consider = [&next](uint64_t deadline)
+        const auto consider = [&next](stack_time deadline)
         { next = (deadline < next) ? deadline : next; };
 
         const auto consider_block = [&consider](control_block_id, const auto &block)
@@ -982,14 +982,13 @@ namespace minimaltcpip
         return next;
     }
 
-    network_stack::start_echo_result network_stack::start_echo( ipv4_address         destination,
-                                                                uint16_t             sequence,
-                                                                size_t               payload_length,
-                                                                uint64_t             now_ms )
+    network_stack::start_echo_result network_stack::start_echo( ipv4_address                destination,
+                                                                const echo_request          &wanted,
+                                                                stack_time                  now )
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
-        if (payload_length > MAX_ECHO_PAYLOAD)
+        if (wanted.payload_length_ > MAX_ECHO_PAYLOAD)
         {
             return minstd::unexpected(start_echo_result_code::TOO_LONG);
         }
@@ -1004,13 +1003,13 @@ namespace minimaltcpip
         //  The slot in its low bits and the generation above, so a late reply to the slot's last echo doesn't match.
 
         const uint16_t identifier = static_cast<uint16_t>(next->generation_ * MAX_ECHOES + next->slot_);
-        const icmp_echo_fields request = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = identifier, .sequence_ = sequence};
-        const control_block_id which = *echoes_.allocate(destination, request, payload_length, now_ms);
+        const icmp_echo_fields request = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = identifier, .sequence_ = wanted.sequence_};
+        const control_block_id which = *echoes_.allocate(destination, request, wanted.payload_length_, now);
         icmp_echo &echo = *echoes_.find(which);
 
         (void)dispatcher_.bind(dispatch_key::for_echo(identifier), which);     //  can't fail: the slot's own identifier
 
-        owner_sender sender(*this, which, now_ms);
+        owner_sender sender(*this, which, now);
 
         apply_step(which, echo.start(sender));
 
@@ -1050,9 +1049,9 @@ namespace minimaltcpip
         return minstd::nullopt;
     }
 
-    network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, uint64_t now_ms)
+    network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         if (!lookups_.peek_free())
         {
@@ -1091,21 +1090,21 @@ namespace minimaltcpip
 
         dns_cache_.use_source(*source);
 
-        if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now_ms))
+        if (const dns_cache::lookup_result cached = dns_cache_.lookup(*parsed, now))
         {
             increment(counter::DNS_CACHE_HITS);
             return settled({.state_ = lookup_state::RESOLVED, .ip_address_ = *cached, .cached_ = true});
         }
 
         const uint16_t id = static_cast<uint16_t>(dns_random_());
-        const uint16_t port = ephemeral_port();
+        const udp_port port = ephemeral_port();
         const control_block_id which = *lookups_.allocate(*parsed, *source, id, port);
 
         (void)dispatcher_.bind(dispatch_key::for_udp(port), which);     //  can't fail: ephemeral_port() found it free
 
-        owner_sender sender(*this, which, now_ms);
+        owner_sender sender(*this, which, now);
 
-        apply_step(which, lookups_.find(which)->start(now_ms, sender));
+        apply_step(which, lookups_.find(which)->start(now, sender));
 
         return lookup_handle(which);
     }
@@ -1125,21 +1124,21 @@ namespace minimaltcpip
 
     //  At most MAX_UDP_SOCKETS + MAX_LOOKUPS of the 16,384 are taken, so a free one turns up at once.
 
-    uint16_t network_stack::ephemeral_port()
+    udp_port network_stack::ephemeral_port()
     {
-        uint16_t port;
+        udp_port port;
 
         do
         {
-            port = static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + dns_random_() % EPHEMERAL_PORTS);
+            port = udp_port(static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + dns_random_() % EPHEMERAL_PORTS));
         } while (dispatcher_.in_use(dispatch_key::for_udp(port)));
 
         return port;
     }
 
-    network_stack::open_udp_result network_stack::open_udp(uint16_t port)
+    network_stack::open_udp_result network_stack::open_udp(udp_port port)
     {
-        if ((port != 0) && dispatcher_.in_use(dispatch_key::for_udp(port)))
+        if ((port != udp_port()) && dispatcher_.in_use(dispatch_key::for_udp(port)))
         {
             return minstd::unexpected(open_udp_result_code::PORT_IN_USE);
         }
@@ -1149,7 +1148,7 @@ namespace minimaltcpip
             return minstd::unexpected(open_udp_result_code::NO_FREE_SOCKET);
         }
 
-        const uint16_t opened_port = (port != 0) ? port : ephemeral_port();
+        const udp_port opened_port = (port != udp_port()) ? port : ephemeral_port();
         const control_block_id which = *sockets_.allocate(opened_port);
 
         (void)dispatcher_.bind(dispatch_key::for_udp(opened_port), which);     //  can't fail: checked free above
@@ -1163,17 +1162,17 @@ namespace minimaltcpip
         sockets_.release(which.id());
     }
 
-    uint16_t network_stack::udp_port(udp_socket_handle which) const
+    udp_port network_stack::socket_port(udp_socket_handle which) const
     {
         const auto socket = sockets_.find(which.id());
 
-        return socket ? socket->port() : 0;
+        return socket ? socket->port() : udp_port();
     }
 
     network_stack::send_udp_result network_stack::send_udp(udp_socket_handle which, const udp_endpoint &destination, byte_view payload,
-                                                         uint64_t now_ms)
+                                                         stack_time now)
     {
-        recheck_links(now_ms);
+        recheck_links(now);
 
         const auto socket = sockets_.find(which.id());
 
@@ -1182,7 +1181,7 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::NO_SOCKET);
         }
 
-        if (destination.port_ == 0)
+        if (destination.port_ == udp_port())
         {
             return minstd::unexpected(send_udp_result_code::BAD_PORT);
         }
@@ -1192,7 +1191,7 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::TOO_LONG);
         }
 
-        owner_sender sender(*this, which.id(), now_ms);
+        owner_sender sender(*this, which.id(), now);
 
         switch (sender.send_udp(socket->port(), destination, payload).result_code())
         {

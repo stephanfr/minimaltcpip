@@ -132,8 +132,8 @@ namespace minimaltcpip
         quote.echo_request_ = (quote.protocol_ == ipv4_header::PROTOCOL_ICMP) && (carried[0] == icmp_message::ECHO_REQUEST);
         quote.identifier_ = quote.echo_request_ ? carried.be16(4) : 0;
         quote.sequence_ = quote.echo_request_ ? carried.be16(6) : 0;
-        quote.source_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? carried.be16(0) : 0;
-        quote.destination_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? carried.be16(2) : 0;
+        quote.source_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? udp_port(carried.be16(0)) : udp_port();
+        quote.destination_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? udp_port(carried.be16(2)) : udp_port();
 
         return quote;
     }

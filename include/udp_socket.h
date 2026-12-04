@@ -16,6 +16,7 @@
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "ring_queue.h"
+#include "stack_time.h"
 #include "udp.h"
 
 namespace minimaltcpip
@@ -52,12 +53,11 @@ namespace minimaltcpip
         using input_type = udp_input;
 
         static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
-        static constexpr uint64_t        NO_DEADLINE = ~0ULL;
 
         using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
         using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
-        explicit udp_socket( uint16_t port ) noexcept
+        explicit udp_socket( udp_port port ) noexcept
             : port_(port)
         {
         }
@@ -68,19 +68,19 @@ namespace minimaltcpip
                                                    control_block_sender         &sender );
 
         step                             on_icmp_error( const icmp_report       &report );
-        step                             on_deadline( uint64_t                  now_ms,
+        step                             on_deadline( stack_time                now,
                                                       control_block_sender      &sender );
 
         //  Nothing: UDP promises no more.
 
         step                             on_send_failed( send_failure failure );
 
-        uint64_t                         next_deadline() const noexcept
+        stack_time                       next_deadline() const noexcept
         {
             return NO_DEADLINE;
         }
 
-        uint16_t                         port() const noexcept
+        udp_port                         port() const noexcept
         {
             return port_;
         }
@@ -95,7 +95,7 @@ namespace minimaltcpip
 
     private:
 
-        uint16_t                                              port_;
+        udp_port                                              port_;
         minstd::optional<udp_error>                           error_;
         ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
     };

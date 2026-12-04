@@ -17,7 +17,7 @@ namespace minimaltcpip
         static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket::QUEUE_DEPTH;
         static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
         static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
-        static constexpr uint64_t DNS_RETRY_MS = dns_lookup::RETRY_MS;
+        static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
         static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
 
         static control_block_id binding_id(const network_stack &stack, uint32_t binding)
@@ -45,7 +45,7 @@ namespace minimaltcpip
 
             stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
                                     {
-                                        if (lookup.port() != 0)
+                                        if (lookup.port() != udp_port())
                                         {
                                             expect(dispatch_key::for_udp(lookup.port()), which);
                                         } });

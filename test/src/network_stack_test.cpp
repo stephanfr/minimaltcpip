@@ -564,7 +564,7 @@ namespace
         check_no_completions(stack);
     }
 
-    TEST(NetworkStackCompletionTests, ASocketReceivesOnlyWhenItWasEmpty)
+    TEST(NetworkStackCompletionTests, ASocketSaysWhenItHasDatagramsToRead)
     {
         const network_stack::udp_socket_handle other = Started(stack.open_udp(udp_port(5001)));
         const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
@@ -583,13 +583,40 @@ namespace
         FeedDatagram(udp_port(5000));
         check_no_completions(stack);
 
+        //  Each read that leaves some behind says so again.
+
         for (uint32_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
         {
             CHECK_TRUE(stack.receive_udp(socket).has_value());
         }
 
+        CHECK_EQUAL(network_stack_test_access::UDP_QUEUE_DEPTH - 1, take_completions(stack).size());
+
         FeedDatagram(udp_port(5000));
         check_only_completion(stack, socket.id(), completion_event::RECEIVED);
+    }
+
+    TEST(NetworkStackCompletionTests, ReadingOneDatagramPerCompletionReadsThemAll)
+    {
+        const network_stack::udp_socket_handle socket = Started(stack.open_udp(udp_port(5000)));
+        uint32_t read = 0;
+
+        FeedDatagram(udp_port(5000));
+        FeedDatagram(udp_port(5000));
+
+        for (completion_log log = take_completions(stack); log.size() > 0; log = take_completions(stack))
+        {
+            for (size_t i = 0; i < log.size(); i++)
+            {
+                CHECK_TRUE(log[i].which_ == socket.id());
+                CHECK_EQUAL(static_cast<int>(completion_event::RECEIVED), static_cast<int>(log[i].event_));
+                CHECK_TRUE(stack.receive_udp(socket).has_value());
+                read++;
+            }
+        }
+
+        CHECK_EQUAL(2U, read);
+        CHECK_FALSE(stack.receive_udp(socket).has_value());
     }
 
     TEST(NetworkStackCompletionTests, ASocketReportsEachError)
@@ -2370,7 +2397,7 @@ namespace
         CHECK_EQUAL(1, Count(Counter::ICMP_ERRORS_SUPPRESSED));
     }
 
-    TEST(NetworkStackTests, ADatagramLostBeforeTheWireIsCountedAndNotAFailedSend)
+    TEST(NetworkStackTests, ADatagramTheInterfaceRefusesIsNotSent)
     {
         LearnPeer();
 
@@ -2383,10 +2410,11 @@ namespace
 
         counter_values before = counter_snapshot(stack);
 
-        CHECK_TRUE(stack.send_udp(socket, {.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
+        CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::NOT_SENT),
+                    static_cast<int>(stack.send_udp(socket, {.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now).result_code()));
         check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::TRANSMIT_FAILURES});
 
-        //  A newer one takes its place while it waits for ARP.
+        //  A newer one takes the place of one waiting for ARP.  The newer one is held, so it succeeds.
 
         nic.count = nic.taken = 0;
 

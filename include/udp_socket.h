@@ -62,7 +62,7 @@ namespace minimaltcpip
         {
         }
 
-        //  RECEIVED only when the queue was empty: whoever reads it reads until it is empty again.
+        //  RECEIVED only when the queue was empty; network_stack::receive_udp() reports it again while any are left.
 
         step                             on_input( const udp_input              &input,
                                                    control_block_sender         &sender );
@@ -88,6 +88,11 @@ namespace minimaltcpip
         //  The oldest datagram, or EMPTY.
 
         receive_result                   receive();
+
+        bool                             has_datagrams() const noexcept
+        {
+            return !queue_.empty();
+        }
 
         //  The latest error, once, or EMPTY.
 

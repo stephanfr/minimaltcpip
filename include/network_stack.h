@@ -272,6 +272,7 @@ namespace minimaltcpip
 			TOO_LONG,				//  past MAX_UDP_PAYLOAD, or the MTU of the interface it would leave by
 			BAD_DESTINATION,		//  one no host can have, other than a broadcast, or one of our addresses or networks
 			NO_ROUTE,
+			NOT_SENT,				//  the interface refused it
 		};
 
 		using receive_udp_result_code = minimaltcpip::receive_udp_result_code;
@@ -398,10 +399,16 @@ namespace minimaltcpip
 
 		udp_port                     socket_port( udp_socket_handle        socket ) const;
 
+		//  SUCCESS once the datagram is handed to the interface, or held while ARP resolves the next hop; holding it can
+		//      drop one this socket sent earlier to the same hop.  NOT_SENT when the interface refused it.
+
 		send_udp_result              send_udp( udp_socket_handle          socket,
                                                const udp_endpoint&        destination,
                                                byte_view                  payload,
                                                stack_time                 now );
+
+		//  The oldest datagram.  A read that leaves some behind reports RECEIVED again, so one read per RECEIVED reads
+		//      them all.
 
 		receive_udp_result           receive_udp( udp_socket_handle        socket );
 

@@ -1204,9 +1204,9 @@ namespace minimaltcpip
         case control_block_sender::send_result_code::TOO_LONG:
             return minstd::unexpected(send_udp_result_code::TOO_LONG);
 
-        //  Lost here is no different from lost on the wire: it is counted, and UDP promises no more.
-
         case control_block_sender::send_result_code::NOT_SENT:
+            return minstd::unexpected(send_udp_result_code::NOT_SENT);
+
         case control_block_sender::send_result_code::SUCCESS:
             break;
         }
@@ -1223,7 +1223,14 @@ namespace minimaltcpip
             return minstd::unexpected(receive_udp_result_code::NO_SOCKET);
         }
 
-        return socket->receive();
+        const receive_udp_result received = socket->receive();
+
+        if (socket->has_datagrams())
+        {
+            complete({.which_ = which.id(), .event_ = completion_event::RECEIVED});
+        }
+
+        return received;
     }
 
     network_stack::udp_error_result network_stack::take_udp_error(udp_socket_handle which)
@@ -1291,7 +1298,7 @@ namespace minimaltcpip
         switch (code)
         {
         case send_udp_result_code::SUCCESS:
-            return "sent";
+            return "sent or held";
         case send_udp_result_code::NO_SOCKET:
             return "no socket";
         case send_udp_result_code::BAD_PORT:
@@ -1302,6 +1309,8 @@ namespace minimaltcpip
             return "bad destination";
         case send_udp_result_code::NO_ROUTE:
             return "no route";
+        case send_udp_result_code::NOT_SENT:
+            return "not sent";
         }
 
         return "unknown";

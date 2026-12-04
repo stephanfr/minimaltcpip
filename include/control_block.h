@@ -46,7 +46,7 @@ namespace minimaltcpip
     enum class completion_event : uint32_t
     {
         SETTLED = 0,                //  an echo or lookup reached a final state
-        RECEIVED,                   //  a socket's queue went from empty to not empty
+        RECEIVED,                   //  a socket has datagrams to read: one reached its empty queue, or a read left some
         ERROR_REPORTED,
         ADDRESS_CHANGED,            //  a binding's address came into or went out of use
     };

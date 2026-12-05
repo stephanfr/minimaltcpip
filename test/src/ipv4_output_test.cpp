@@ -58,7 +58,7 @@ namespace
 
     //  Records what is transmitted.  With the link down, it refuses every frame.
 
-    class RecordingInterface : public network_interface
+    class RecordingInterface : public link_device
     {
     public:
         static constexpr uint32_t CAPACITY = 32;
@@ -68,17 +68,12 @@ namespace
         {
         }
 
-        const minstd::string &name() const override
-        {
-            return name_;
-        }
-
         mac_address address() const override
         {
             return address_;
         }
 
-        uint32_t mtu() const override
+        minstd::optional<uint32_t> mtu() const override
         {
             return mtu_;
         }
@@ -110,32 +105,13 @@ namespace
             return {};
         }
 
-        receive_result receive() override
-        {
-            return minstd::unexpected(receive_result_code::EMPTY);
-        }
-
-        bool wait_for_activity(minstd::chrono::microseconds) override
-        {
-            return false;
-        }
-
-        void set_activity_listener(network_activity_listener &) override
-        {
-        }
-
-        void clear_activity_listener() override
-        {
-        }
-
         bool link_up_ = true;
-        uint32_t mtu_ = 1500;
+        minstd::optional<uint32_t> mtu_ = 1500;
         minstd::array<ethernet_frame, CAPACITY> frames_;
         uint32_t count_ = 0;
 
     private:
         mac_address address_;
-        minstd::fixed_string<8> name_{"test0"};
     };
 
     class RecordingListener : public send_failure_listener
@@ -172,8 +148,8 @@ namespace
 
         Ipv4OutputFixture()
         {
-            links[NEAR] = {.interface_ = minstd::reference_wrapper<network_interface>(near_nic), .config_ = NEAR_CONFIGURATION};
-            links[FAR] = {.interface_ = minstd::reference_wrapper<network_interface>(far_nic), .config_ = FAR_CONFIGURATION};
+            links[NEAR] = {.device_ = minstd::reference_wrapper<link_device>(near_nic), .config_ = NEAR_CONFIGURATION};
+            links[FAR] = {.device_ = minstd::reference_wrapper<link_device>(far_nic), .config_ = FAR_CONFIGURATION};
         }
 
         uint64_t Count(Counter which) const
@@ -448,7 +424,7 @@ namespace
 
         //  Once the link is free, its addresses are like any other host's.
 
-        links[NEAR].interface_.reset();
+        links[NEAR].device_.reset();
         CHECK_TRUE(output.route(NEAR_ADDRESS, Destinations::HOSTS).has_value());
         CHECK_TRUE(output.route(NEAR_BROADCAST, Destinations::HOSTS).has_value());
     }
@@ -511,11 +487,13 @@ namespace
         CHECK_FALSE(output.over_mtu(way, datagram.length()));
         CheckSent(SendCode::SUCCESS, output.send(way, datagram, NOW, OWNER).result_code());
 
-        //  Not known yet.
+        //  Not known yet: what every host takes (RFC 1122 3.3.3).
 
-        near_nic.mtu_ = 0;
+        near_nic.mtu_ = minstd::nullopt;
         CHECK_FALSE(output.over_mtu(way, datagram.length()));
         CheckSent(SendCode::SUCCESS, output.send(way, datagram, NOW, OWNER).result_code());
+        CHECK_FALSE(output.over_mtu(way, 576));
+        CHECK_TRUE(output.over_mtu(way, 577));
 
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
         CHECK_EQUAL(0, listener.count_);
@@ -869,7 +847,7 @@ namespace
         output.resolve_hop(Route(FAR_PEER), NOW);
         CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, output.next_deadline());
 
-        links[FAR].interface_.reset();
+        links[FAR].device_.reset();
         CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
     }
 
@@ -906,7 +884,7 @@ namespace
 
         //  Bound now, it has learned nothing: no neighbour and no route.
 
-        links[UNBOUND].interface_ = minstd::reference_wrapper<network_interface>(far_nic);
+        links[UNBOUND].device_ = minstd::reference_wrapper<link_device>(far_nic);
 
         CHECK_EQUAL(0U, Resolved(UNBOUND));
         CHECK_EQUAL(NO_DEADLINE, output.next_deadline());

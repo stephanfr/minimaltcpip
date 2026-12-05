@@ -123,11 +123,11 @@ namespace minimaltcpip
         }
     }
 
-    network_stack::index_result network_stack::find(const network_interface &interface) const
+    network_stack::index_result network_stack::find(const link_device &interface) const
     {
         for (uint32_t i = 0; i < MAX_BINDINGS; i++)
         {
-            if (links_[i].bound() && (&links_[i].nic() == &interface))
+            if (links_[i].bound() && (&links_[i].device() == &interface))
             {
                 return i;
             }
@@ -149,7 +149,7 @@ namespace minimaltcpip
 
     //  A free binding for the interface, emptied of what it held.
 
-    network_stack::claim_result network_stack::claim(network_interface &interface)
+    network_stack::claim_result network_stack::claim(link_device &interface)
     {
         if (find(interface))
         {
@@ -176,7 +176,7 @@ namespace minimaltcpip
 
         binding_record &binding = bindings_[*index];
 
-        links_[*index] = {.interface_ = minstd::reference_wrapper<network_interface>(interface), .config_ = configuration()};
+        links_[*index] = {.device_ = minstd::reference_wrapper<link_device>(interface), .config_ = configuration()};
         binding.requested_ = configuration();
         binding.claim_.stop();
         binding.dhcp_.stop();
@@ -186,7 +186,7 @@ namespace minimaltcpip
         return index;
     }
 
-    network_stack::bind_result network_stack::bind(network_interface &interface, const configuration &configuration, stack_time now)
+    network_stack::bind_result network_stack::bind(link_device &interface, const configuration &configuration, stack_time now)
     {
         const ipv4_address address = configuration.ip_address_;
         const uint32_t prefix = configuration.prefix_length_;
@@ -226,7 +226,7 @@ namespace minimaltcpip
         return minimaltcpip::binding(*this, binding_id(*index));
     }
 
-    network_stack::bind_result network_stack::start_dhcp(network_interface &interface, stack_time now)
+    network_stack::bind_result network_stack::start_dhcp(link_device &interface, stack_time now)
     {
         const claim_result index = claim(interface);
 
@@ -367,7 +367,7 @@ namespace minimaltcpip
     {
         const dhcp_client &client = bindings_[binding].dhcp_;
 
-        if (!client.has_lease() || !links_[binding].nic().link_up())
+        if (!client.has_lease() || !links_[binding].device().link_up())
         {
             return false;
         }
@@ -420,9 +420,9 @@ namespace minimaltcpip
 
     classify_context network_stack::context_for(uint32_t binding) const
     {
-        const network_interface &nic = links_[binding].nic();
+        const ipv4_link &link = links_[binding];
 
-        return {.binding_ = binding, .hardware_ = nic.address(), .mtu_ = nic.mtu(), .configurations_ = configurations()};
+        return {.binding_ = binding, .hardware_ = link.device().address(), .mtu_ = link.mtu(), .configurations_ = configurations()};
     }
 
     bool network_stack::is_valid_source(ipv4_address source) const
@@ -430,7 +430,7 @@ namespace minimaltcpip
         return frame_classifier::is_valid_source(configurations(), source);
     }
 
-    void network_stack::input(network_interface &interface, const ethernet_frame &frame, stack_time now)
+    void network_stack::input(link_device &interface, const ethernet_frame &frame, stack_time now)
     {
         recheck_links(now);
 
@@ -857,7 +857,7 @@ namespace minimaltcpip
             suspend_address(index);
         }
 
-        binding.claim_.start(links_[index].nic().address(), binding.requested_.ip_address_, local_network_random_(), now);
+        binding.claim_.start(links_[index].device().address(), binding.requested_.ip_address_, local_network_random_(), now);
     }
 
     void network_stack::recheck_links(stack_time now)
@@ -869,7 +869,7 @@ namespace minimaltcpip
                 continue;
             }
 
-            if (const uint32_t link_ups = links_[index].nic().link_ups(); link_ups != bindings_[index].link_ups_)
+            if (const uint32_t link_ups = links_[index].device().link_ups(); link_ups != bindings_[index].link_ups_)
             {
                 bindings_[index].link_ups_ = link_ups;
                 recheck(index, now);

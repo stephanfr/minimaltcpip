@@ -477,10 +477,6 @@ namespace
 
         CheckDropped(too_big);
         CheckCounts(too_big.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::IP_OVER_MTU);
-
-        //  No limit.
-
-        CheckDisposition(disposition::REPLY, frame_classifier::classify_ipv4(ContextWithMtu(0), frame, false));
     }
 
     TEST(FrameClassifierIcmpTests, AnEchoRequestTooLongToAnswerIsDropped)
@@ -504,7 +500,7 @@ namespace
 
         CHECK_TRUE(header.has_value());
 
-        const classification decided = frame_classifier::classify_datagram(ContextWithMtu(0), *header);
+        const classification decided = frame_classifier::classify_datagram(ContextWithMtu(bytes.size()), *header);
 
         CheckDropped(decided);
         CheckCounts(decided.counts(), Counter::ICMP_RECEIVED);

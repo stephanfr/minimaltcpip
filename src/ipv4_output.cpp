@@ -160,9 +160,7 @@ namespace minimaltcpip
             return false;
         }
 
-        const uint32_t mtu = bound->nic().mtu();
-
-        return (mtu != 0) && (datagram_length > mtu);
+        return datagram_length > bound->mtu();
     }
 
     bool ipv4_output::hop_is_known(const route_entry &way, stack_time now) noexcept
@@ -187,7 +185,7 @@ namespace minimaltcpip
             return minstd::unexpected(send_result_code::NO_ROUTE);
         }
 
-        const mac_address our_mac = bound->nic().address();
+        const mac_address our_mac = bound->device().address();
         const arp_cache::entry_use use = (owner == NO_OWNER) ? arp_cache::entry_use::OTHERS : arp_cache::entry_use::OURS;
         minstd::simple_result sent;
 
@@ -228,7 +226,7 @@ namespace minimaltcpip
             return;
         }
 
-        const arp_packet packet = {arp_packet::REPLY, {.sender_mac_address_ = bound->nic().address(),
+        const arp_packet packet = {arp_packet::REPLY, {.sender_mac_address_ = bound->device().address(),
                                                        .sender_ip_address_ = bound->config_.ip_address_,
                                                        .target_mac_address_ = target_hardware,
                                                        .target_ip_address_ = target}};
@@ -246,7 +244,7 @@ namespace minimaltcpip
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->nic().address(),
+        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->device().address(),
                                                          .sender_ip_address_ = ipv4_address(),
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
@@ -270,7 +268,7 @@ namespace minimaltcpip
             return;
         }
 
-        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->nic().address(),
+        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = bound->device().address(),
                                                          .sender_ip_address_ = address,
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
@@ -419,7 +417,7 @@ namespace minimaltcpip
 
     minstd::simple_result ipv4_output::send_frame(uint32_t link, const ethernet_frame &frame)
     {
-        if (!links_[link].nic().transmit(frame))
+        if (!links_[link].device().transmit(frame))
         {
             statistics_.increment(stack_counters::TRANSMIT_FAILURES);
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
@@ -435,7 +433,7 @@ namespace minimaltcpip
 
     void ipv4_output::send_arp_request(uint32_t link, ipv4_address target)
     {
-        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].nic().address(),
+        const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].device().address(),
                                                          .sender_ip_address_ = links_[link].config_.ip_address_,
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = target}};

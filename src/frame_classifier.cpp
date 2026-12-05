@@ -260,7 +260,7 @@ namespace minimaltcpip
 
         //  A reply carries all of the request's data (RFC 1122 3.2.2.6), or isn't sent.
 
-        if ((context.mtu_ != 0) && (reply_length > context.mtu_))
+        if (reply_length > context.mtu_)
         {
             return classification::drop(counts.add(stack_counters::IP_OVER_MTU));
         }

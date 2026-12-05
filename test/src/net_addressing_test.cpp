@@ -208,22 +208,17 @@ namespace
 
     //  Records what the stack transmits, as network_stack_test.cpp's does.
 
-    class FakeInterface : public network_interface
+    class FakeInterface : public link_device
     {
     public:
         static constexpr uint32_t CAPACITY = 32;
-
-        const minstd::string &name() const override
-        {
-            return name_;
-        }
 
         mac_address address() const override
         {
             return HOST_MAC;
         }
 
-        uint32_t mtu() const override
+        minstd::optional<uint32_t> mtu() const override
         {
             return 1500;
         }
@@ -253,24 +248,6 @@ namespace
             return {};
         }
 
-        receive_result receive() override
-        {
-            return minstd::unexpected(receive_result_code::EMPTY);
-        }
-
-        bool wait_for_activity(minstd::chrono::microseconds) override
-        {
-            return false;
-        }
-
-        void set_activity_listener(network_activity_listener &) override
-        {
-        }
-
-        void clear_activity_listener() override
-        {
-        }
-
         using take_result = minstd::reference_result<minstd::simple_success_or_failure, const ethernet_frame>;
 
         take_result Take()
@@ -291,7 +268,6 @@ namespace
         minstd::array<ethernet_frame, CAPACITY> frames;
         uint32_t count = 0;
         uint32_t taken = 0;
-        minstd::fixed_string<8> name_{"fake0"};
     };
 
     struct SentDatagram

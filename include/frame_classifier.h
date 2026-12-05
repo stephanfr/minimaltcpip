@@ -32,7 +32,7 @@ namespace minimaltcpip
     {
         const uint32_t                         binding_ = 0;          //  the frame's
         const mac_address                      hardware_;
-        const uint32_t                         mtu_ = 0;              //  0: no limit
+        const uint32_t                         mtu_;
         const interface_configurations         configurations_;
 
         //  A binding past the table has no address.

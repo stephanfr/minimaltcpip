@@ -48,9 +48,9 @@ namespace
     const mac_address PEER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
     const mac_address INTRUDER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x09);
 
-    //  Records what the stack transmits.
+    //  Records what the stack transmits.  A link device is all the stack needs.
 
-    class FakeInterface : public network_interface
+    class FakeInterface : public link_device
     {
     public:
         static constexpr uint32_t CAPACITY = 16;
@@ -60,17 +60,12 @@ namespace
         {
         }
 
-        const minstd::string &name() const override
-        {
-            return name_;
-        }
-
         mac_address address() const override
         {
             return ip_address_;
         }
 
-        uint32_t mtu() const override
+        minstd::optional<uint32_t> mtu() const override
         {
             return mtu_value;
         }
@@ -110,24 +105,6 @@ namespace
             return {};
         }
 
-        receive_result receive() override
-        {
-            return minstd::unexpected(receive_result_code::EMPTY);
-        }
-
-        bool wait_for_activity(minstd::chrono::microseconds) override
-        {
-            return false;
-        }
-
-        void set_activity_listener(network_activity_listener &) override
-        {
-        }
-
-        void clear_activity_listener() override
-        {
-        }
-
         //  The oldest frame not yet taken.
 
         using take_result = minstd::reference_result<minstd::simple_success_or_failure, const ethernet_frame>;
@@ -149,14 +126,13 @@ namespace
 
         bool link_is_up = true;
         uint32_t link_up_count = 1;
-        uint32_t mtu_value = 1500;
+        minstd::optional<uint32_t> mtu_value = 1500;
         minstd::array<ethernet_frame, CAPACITY> frames;
         uint32_t count = 0;
         uint32_t taken = 0;
 
     private:
         mac_address ip_address_;
-        minstd::fixed_string<8> name_{"fake0"};
     };
 
     //  Builds what the peer at 10.0.2.2 would send.
@@ -2151,16 +2127,34 @@ namespace
         CHECK_EQUAL(1, Count(Counter::ICMP_ECHOES_ANSWERED));
     }
 
-    TEST(NetworkStackTests, AnMtuNotYetReportedLimitsNothing)
+    TEST(NetworkStackTests, AnMtuNotYetReportedLimitsDatagramsToWhatEveryHostTakes)
     {
-        nic.mtu_value = 0;
+        constexpr uint32_t EVERY_HOST_TAKES = 576; //  RFC 1122 3.3.3
+        constexpr uint32_t LARGEST_ECHO = EVERY_HOST_TAKES - ipv4_header::SIZE - icmp_message::HEADER_SIZE;
+
+        nic.mtu_value = minstd::nullopt;
         LearnPeer();
 
-        const echo echo = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = network_stack::MAX_ECHO_PAYLOAD}, ECHO_TIMEOUT, now));
+        const echo fits = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = LARGEST_ECHO}, ECHO_TIMEOUT, now));
 
-        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(echo.status().state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(fits.status().state_));
         CHECK_EQUAL(1, nic.Pending());
-        CHECK_EQUAL(0, Count(Counter::IP_OVER_MTU));
+        CHECK_EQUAL(EVERY_HOST_TAKES, ipv4_header::parse(*nic.Take())->total_length());
+
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::TOO_LONG),
+                    static_cast<int>(stack.start_echo(PEER, {.sequence_ = 2, .payload_length_ = LARGEST_ECHO + 1}, ECHO_TIMEOUT, now).result_code()));
+        CHECK_EQUAL(0, nic.Pending());
+        CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
+
+        //  Nor is a reply larger.
+
+        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REQUEST, 1, 1, LARGEST_ECHO + 1), now);
+        CHECK_EQUAL(0, nic.Pending());
+        CHECK_EQUAL(2, Count(Counter::IP_OVER_MTU));
+
+        stack.input(nic, IcmpFrame(PEER, HOST, icmp_message::ECHO_REQUEST, 1, 2, LARGEST_ECHO), now);
+        CHECK_EQUAL(1, nic.Pending());
+        CHECK_EQUAL(1, Count(Counter::ICMP_ECHOES_ANSWERED));
     }
 
 #pragma GCC diagnostic push
@@ -2192,7 +2186,7 @@ namespace
 
         //  Binding it again unbinds it again at once.
 
-        bool Unbound(network_interface &interface)
+        bool Unbound(link_device &interface)
         {
             return stack.bind(interface, configuration, At(0)).has_value();
         }

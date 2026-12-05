@@ -12,7 +12,7 @@
 #include <result>
 
 #include "ethernet.h"
-#include "mac_address.h"
+#include "link_device.h"
 #include "network_stack_limits.h"
 
 namespace minimaltcpip
@@ -50,24 +50,13 @@ namespace minimaltcpip
         uint64_t bytes_sent_;
     };
 
-    //  A network interface: Ethernet frames in and out of one link.  transmit() may be called from any task; receive() and
-    //      wait_for_activity() belong to one task, the interface's consumer: the network stack while the interface is
-    //      configured, else a test.
+    //  A network interface: a link device with a name, whose frames its consumer receives.  receive() and
+    //      wait_for_activity() belong to one task, the consumer: the network task while the interface is configured,
+    //      else a test.
 
-    class network_interface
+    class network_interface : public link_device
     {
     public:
-        enum class transmit_result_code : uint32_t
-        {
-            SUCCESS = 0,
-            LINK_DOWN,  //  also while no driver serves the interface
-            FULL,       //  dropped: the driver isn't keeping up
-            BAD_LENGTH,
-            DRIVER_FAILED, //  the driver broke the protocol and is restarting
-        };
-
-        using transmit_result = minstd::status_result<transmit_result_code>;
-
         enum class receive_result_code : uint32_t
         {
             SUCCESS = 0,
@@ -83,28 +72,7 @@ namespace minimaltcpip
 
         using trace_result = minstd::value_result<minstd::simple_success_or_failure, frame_trace>;
 
-        static minstd::string_view to_string(transmit_result_code code) noexcept
-        {
-            switch (code)
-            {
-            case transmit_result_code::SUCCESS:
-                return "sent";
-
-            case transmit_result_code::LINK_DOWN:
-                return "link down";
-
-            case transmit_result_code::FULL:
-                return "ring full";
-
-            case transmit_result_code::BAD_LENGTH:
-                return "bad length";
-
-            case transmit_result_code::DRIVER_FAILED:
-                return "driver failed";
-            }
-
-            return "unknown";
-        }
+        using link_device::to_string;
 
         static minstd::string_view to_string(receive_result_code code) noexcept
         {
@@ -127,19 +95,6 @@ namespace minimaltcpip
         }
 
         virtual const minstd::string &name() const = 0;
-        virtual mac_address address() const = 0;
-
-        //  The largest IPv4 datagram it carries; 0 until the link has reported one.
-
-        virtual uint32_t mtu() const = 0;
-
-        virtual bool link_up() const = 0;
-
-        //  Counts every time the link comes up, however briefly it was down.
-
-        virtual uint32_t link_ups() const = 0;
-
-        virtual transmit_result transmit(const ethernet_frame &frame) = 0;
 
         virtual receive_result receive() = 0;
 

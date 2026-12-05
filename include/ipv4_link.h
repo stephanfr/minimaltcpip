@@ -9,21 +9,25 @@
 #include <optional>
 
 #include "interface_configuration.h"
-#include "network_interface.h"
+#include "link_device.h"
 #include "network_stack_limits.h"
 
 namespace minimaltcpip
 {
-    //  An interface and the configuration it is using.  With no interface, it is free.
+    //  A device and the configuration it is using.  With no device, it is free.
 
     struct ipv4_link
     {
-        minstd::optional<minstd::reference_wrapper<network_interface>>        interface_;
+        //  What every host must take (RFC 1122 3.3.3).
+
+        static constexpr uint32_t DEFAULT_MTU = 576;
+
+        minstd::optional<minstd::reference_wrapper<link_device>>              device_;
         interface_configuration                                               config_;
 
         bool bound() const noexcept
         {
-            return interface_.has_value();
+            return device_.has_value();
         }
 
         bool has_address() const noexcept
@@ -33,14 +37,21 @@ namespace minimaltcpip
 
         bool can_send() const noexcept
         {
-            return has_address() && nic().link_up();
+            return has_address() && device().link_up();
         }
 
         //  Only for a bound link.
 
-        network_interface &nic() const noexcept
+        link_device &device() const noexcept
         {
-            return interface_->get();
+            return device_->get();
+        }
+
+        //  Its device's, or DEFAULT_MTU until the device reports one.  Only for a bound link.
+
+        uint32_t mtu() const noexcept
+        {
+            return device().mtu().value_or(DEFAULT_MTU);
         }
     };
 

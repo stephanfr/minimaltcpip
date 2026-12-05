@@ -12,6 +12,7 @@
 //  The stack, its interfaces and its limits
 
 #include "interface_configuration.h"
+#include "link_device.h"
 #include "network_interface.h"
 #include "network_stack.h"
 #include "network_stack_limits.h"

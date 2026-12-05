@@ -35,7 +35,7 @@
 #include "ipv4_link.h"
 #include "ipv4_output.h"
 #include "ipv4_reassembly.h"
-#include "network_interface.h"
+#include "link_device.h"
 #include "network_stack_limits.h"
 #include "secure_random.h"
 #include "stack_counters.h"
@@ -266,16 +266,16 @@ namespace minimaltcpip
 		//  Configures an interface with an empty ARP cache.  The address is used only once ARP finds no other host on it
 		//      (RFC 5227), up to address_claim::MAX_CHECK_TIME later; the binding's address_status() tells when.
 
-		bind_result                  bind( network_interface&          interface,
+		bind_result                  bind( link_device&                interface,
                                            const configuration&        configuration,
                                            stack_time                  now );
 
 		//  Binds the interface with no address and starts its DHCP client; the configuration follows the lease.
 
-		bind_result                  start_dhcp( network_interface&        interface,
+		bind_result                  start_dhcp( link_device&              interface,
                                                  stack_time                now );
 
-		void                         input( network_interface&           interface,
+		void                         input( link_device&                 interface,
                                             const ethernet_frame&        frame,
                                             stack_time                   now );
 
@@ -410,7 +410,7 @@ namespace minimaltcpip
 			return {.kind_ = control_block_kind::BINDING, .slot_ = binding, .generation_ = bindings_[binding].generation_};
 		}
 
-		index_result                 find( const network_interface&        interface ) const;
+		index_result                 find( const link_device&        interface ) const;
 
 		//  UNBOUND for an id that no longer names a binding.
 
@@ -418,7 +418,7 @@ namespace minimaltcpip
 
 		using claim_result = minstd::value_result<bind_result_code, uint32_t>;
 
-		claim_result                 claim( network_interface&        interface );
+		claim_result                 claim( link_device&        interface );
 
 		//  Stops what runs on the binding and frees it, sending nothing.
 

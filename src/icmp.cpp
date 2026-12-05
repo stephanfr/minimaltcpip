@@ -127,6 +127,7 @@ namespace minimaltcpip
         icmp_quote quote;
 
         quote.protocol_ = data[9];
+        quote.total_length_ = data.be16(2);
         quote.source_ = ipv4_address(data.be32(12));
         quote.destination_ = ipv4_address(data.be32(16));
         quote.echo_request_ = (quote.protocol_ == ipv4_header::PROTOCOL_ICMP) && (carried[0] == icmp_message::ECHO_REQUEST);

@@ -105,6 +105,8 @@ namespace minimaltcpip
         uint8_t                  type_ = 0;
         uint8_t                  code_ = 0;
         uint16_t                 sequence_ = 0;             //  of a quoted echo request
+        minstd::optional<uint32_t> path_mtu_;               //  for fragmentation needed: the largest datagram now sent to
+                                                            //      destination_
         stack_time               now_;
     };
 

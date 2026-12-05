@@ -20,6 +20,7 @@
 #include "ipv4_link.h"
 #include "mac_address.h"
 #include "network_stack_limits.h"
+#include "path_mtu_cache.h"
 #include "route_cache.h"
 #include "stack_counters.h"
 #include "stack_time.h"
@@ -130,6 +131,7 @@ namespace minimaltcpip
         using send_result_code = control_block_sender::send_result_code;
         using route_result = minstd::value_result<send_result_code, route_entry>;
         using neighbours_result = minstd::reference_result<minstd::simple_success_or_failure, const arp_cache>;
+        using mtu_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 
         ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
 
@@ -153,7 +155,9 @@ namespace minimaltcpip
 
         ipv4_address             source_for( const route_entry &way ) const noexcept;
 
-        bool                     over_mtu( const route_entry &way, size_t datagram_length ) const noexcept;
+        //  Past the way's link MTU, or the path MTU learned for the destination.
+
+        bool                     over_mtu( const route_entry &way, ipv4_address destination, size_t datagram_length ) const noexcept;
 
         bool                     hop_is_known( const route_entry &way, stack_time now ) noexcept;
 
@@ -191,7 +195,13 @@ namespace minimaltcpip
 
         void                     forget_routes( uint32_t link ) noexcept;
 
-        //  Drops what the link holds, and forgets its neighbours and learned routes.
+        //  Lowers the destination's path MTU as a router reported, and returns what the link now sends it: no more than the
+        //      link's MTU.  Fails for a link with no interface.
+
+        mtu_result               learn_path_mtu( uint32_t link, ipv4_address destination, const path_mtu_cache::report &reported,
+                                                 stack_time now ) noexcept;
+
+        //  Drops what the link holds, and forgets its neighbours, learned routes and path MTUs.
 
         void                     forget_link( uint32_t link );
 
@@ -201,7 +211,7 @@ namespace minimaltcpip
 
         void                     poll_neighbours( uint32_t link, stack_time now );
 
-        //  Everything else that expires: learned routes, then held datagrams.
+        //  Everything else that expires: learned routes and path MTUs, then held datagrams.
 
         void                     poll( stack_time now );
 
@@ -220,6 +230,7 @@ namespace minimaltcpip
         minstd::array<held_datagram, HELD_PLACES>        held_;
         uint64_t                                         next_sequence_ = 0;
         route_cache                                      routes_;
+        path_mtu_cache                                   paths_;
         uint16_t                                         next_identification_ = 1;
 
         //  Methods
@@ -227,6 +238,10 @@ namespace minimaltcpip
         using link_result = minstd::reference_result<minstd::simple_success_or_failure, const ipv4_link>;
 
         link_result              bound_link( uint32_t link ) const noexcept;
+
+        //  For a bound link.
+
+        uint32_t                 mtu_to( uint32_t link, ipv4_address destination ) const noexcept;
 
         //  The limited broadcast, or the broadcast of any link's subnet.
 

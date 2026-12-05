@@ -49,6 +49,8 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr milliseconds IPV4_REASSEMBLY_TIMEOUT{60000};
     inline constexpr uint32_t ROUTE_CACHE_ENTRIES = 8;           //  routes learned from ICMP redirects
     inline constexpr milliseconds ROUTE_LIFETIME{600000};
+    inline constexpr uint32_t PATH_MTU_CACHE_ENTRIES = 8;        //  path MTUs learned from ICMP "fragmentation needed"
+    inline constexpr milliseconds PATH_MTU_LIFETIME{600000};     //  then the path may have grown again (RFC 1191 6.3)
     inline constexpr milliseconds ICMP_ERROR_INTERVAL{100};      //  the least time between two errors the stack sends
 
     //  DNS

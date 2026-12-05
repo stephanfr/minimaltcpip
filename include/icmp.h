@@ -37,6 +37,7 @@ namespace minimaltcpip
 
         static constexpr uint8_t CODE_PROTOCOL_UNREACHABLE = 2;
         static constexpr uint8_t CODE_PORT_UNREACHABLE = 3;
+        static constexpr uint8_t CODE_FRAGMENTATION_NEEDED = 4;
         static constexpr uint8_t CODE_REASSEMBLY_TIME_EXCEEDED = 1;
         static constexpr uint8_t MAX_REDIRECT_CODE = 3;     //  network, host, and each with a type of service
 
@@ -87,6 +88,13 @@ namespace minimaltcpip
         ipv4_address redirect_gateway() const noexcept
         {
             return ipv4_address((static_cast<uint32_t>(identifier_) << 16) | sequence_);
+        }
+
+        //  Meaningful for fragmentation needed only (RFC 1191 4): 0 from a router older than that.
+
+        uint16_t next_hop_mtu() const noexcept
+        {
+            return sequence_;
         }
 
         //  What follows the header: an echo's data, or the quote in an error.
@@ -171,6 +179,13 @@ namespace minimaltcpip
             return protocol_;
         }
 
+        //  The original datagram's, from its header.
+
+        uint16_t total_length() const noexcept
+        {
+            return total_length_;
+        }
+
         bool echo_request() const noexcept
         {
             return echo_request_;
@@ -204,6 +219,7 @@ namespace minimaltcpip
         ipv4_address source_;
         ipv4_address destination_;
         uint8_t protocol_ = 0;
+        uint16_t total_length_ = 0;
         bool echo_request_ = false;
         uint16_t identifier_ = 0;
         uint16_t sequence_ = 0;

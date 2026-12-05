@@ -161,9 +161,9 @@ namespace
             .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
     }
 
-    //  An ICMP error from 'source' quoting the datagram in 'original'.
+    //  An ICMP error from 'source' quoting the datagram in 'original'; for fragmentation needed, with the next hop's MTU.
 
-    ethernet_frame IcmpErrorFrame(ipv4_address source, uint8_t type, uint8_t code, const ethernet_frame &original)
+    ethernet_frame IcmpErrorFrame(ipv4_address source, uint8_t type, uint8_t code, const ethernet_frame &original, uint16_t next_hop_mtu = 0)
     {
         const byte_view quoted = original.payload().first(ipv4_header::SIZE + icmp_message::HEADER_SIZE);
         byte_buffer<icmp_message::HEADER_SIZE> header;
@@ -171,6 +171,7 @@ namespace
         header.append(type);
         header.append(code);
         header.append_zeros(icmp_message::HEADER_SIZE - 2);
+        header.put_be16(6, next_hop_mtu);
         header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
 
         return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = source, .destination_ = HOST}, 78,
@@ -2755,6 +2756,117 @@ namespace
         before = counter_snapshot(stack);
         CHECK_TRUE(socket.send({.ip_address_ = SILENT, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
         check_counter_changes(before, stack, counter_change{Counter::UDP_SENT}, counter_change{Counter::HELD_FRAMES_DROPPED});
+    }
+
+    TEST(NetworkStackTests, AfterFragmentationNeededALargerDatagramToThatHostIsTooLong)
+    {
+        constexpr uint16_t PATH_MTU = 1000;
+        constexpr size_t LARGEST_PAYLOAD = PATH_MTU - ipv4_header::SIZE - udp_datagram::HEADER_SIZE;
+
+        const minstd::array<uint8_t, 1400> payload = {};
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const udp_endpoint remote = {.ip_address_ = REMOTE, .port_ = udp_port(7)};
+
+        LearnPeer();
+
+        CHECK_TRUE(socket.send(remote, byte_view(payload), now).has_value());
+
+        const ethernet_frame sent = *nic.Take();
+
+        stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, sent, PATH_MTU), now);
+
+        const udp_socket::error_result error = socket.take_error();
+
+        CHECK_TRUE(error.has_value());
+        CHECK_EQUAL(icmp_message::CODE_FRAGMENTATION_NEEDED, error->code_);
+        CHECK_TRUE(error->path_mtu_ == uint32_t(PATH_MTU));
+
+        CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::TOO_LONG),
+                    static_cast<int>(socket.send(remote, byte_view(payload).first(LARGEST_PAYLOAD + 1), now).result_code()));
+        CHECK_EQUAL(0, nic.Pending());
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::TOO_LONG),
+                    static_cast<int>(stack.start_echo(REMOTE, {.sequence_ = 1, .payload_length_ = PATH_MTU}, ECHO_TIMEOUT, now).result_code()));
+
+        CHECK_TRUE(socket.send(remote, byte_view(payload).first(LARGEST_PAYLOAD), now).has_value());
+        CHECK_EQUAL(PATH_MTU, ipv4_header::parse(*nic.Take())->total_length());
+
+        //  Another host's path is its own.
+
+        CHECK_TRUE(socket.send({.ip_address_ = PEER, .port_ = udp_port(7)}, byte_view(payload), now).has_value());
+        CHECK_EQUAL(1, nic.Pending());
+    }
+
+    TEST(NetworkStackTests, ARouterThatGivesNoMtuLimitsThePathToThePlateauBelowTheDatagram)
+    {
+        const minstd::array<uint8_t, 1400> payload = {};
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const udp_endpoint remote = {.ip_address_ = REMOTE, .port_ = udp_port(7)};
+
+        LearnPeer();
+
+        CHECK_TRUE(socket.send(remote, byte_view(payload), now).has_value());
+
+        const ethernet_frame sent = *nic.Take();
+
+        stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, sent), now);
+
+        const udp_socket::error_result error = socket.take_error();
+
+        CHECK_TRUE(error.has_value());
+        CHECK_TRUE(error->path_mtu_ == 1006U);
+        CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::TOO_LONG),
+                    static_cast<int>(socket.send(remote, byte_view(payload).first(1006 - ipv4_header::SIZE - udp_datagram::HEADER_SIZE + 1), now).result_code()));
+    }
+
+    TEST(NetworkStackTests, OnlyAnErrorAboutWhatAnOwnerSentTeachesAPathMtu)
+    {
+        const minstd::array<uint8_t, 1400> payload = {};
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const udp_endpoint remote = {.ip_address_ = REMOTE, .port_ = udp_port(7)};
+
+        LearnPeer();
+
+        CHECK_TRUE(socket.send(remote, byte_view(payload), now).has_value());
+
+        const ethernet_frame sent = *nic.Take();
+
+        socket.close();
+        stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, sent, 1000), now);
+
+        udp_socket reopened = Started(stack.open_udp(udp_port(5000)));
+
+        CHECK_TRUE(reopened.send(remote, byte_view(payload), now).has_value());
+
+        //  Nor does another error about it.
+
+        stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PORT_UNREACHABLE, *nic.Take(), 1000), now);
+
+        const udp_socket::error_result error = reopened.take_error();
+
+        CHECK_TRUE(error.has_value());
+        CHECK_FALSE(error->path_mtu_.has_value());
+        CHECK_TRUE(reopened.send(remote, byte_view(payload), now).has_value());
+    }
+
+    TEST(NetworkStackTests, APathMtuIsForgottenAtTheEndOfItsLifetime)
+    {
+        const minstd::array<uint8_t, 1400> payload = {};
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const udp_endpoint remote = {.ip_address_ = REMOTE, .port_ = udp_port(7)};
+
+        LearnPeer();
+
+        CHECK_TRUE(socket.send(remote, byte_view(payload), now).has_value());
+
+        const ethernet_frame sent = *nic.Take();
+
+        stack.input(nic, IcmpErrorFrame(PEER, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, sent, 1000), now);
+
+        stack.poll(now + path_mtu_cache::LIFETIME - 1ms);
+        CHECK_FALSE(socket.send(remote, byte_view(payload), now + path_mtu_cache::LIFETIME - 1ms).has_value());
+
+        stack.poll(now + path_mtu_cache::LIFETIME);
+        CHECK_TRUE(socket.send(remote, byte_view(payload), now + path_mtu_cache::LIFETIME).has_value());
     }
 
     TEST(NetworkStackTests, ASocketIsToldOfAnErrorAboutWhatItSentOnce)

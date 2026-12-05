@@ -151,7 +151,7 @@ namespace minimaltcpip
         return links_[way.link()].config_.ip_address_;
     }
 
-    bool ipv4_output::over_mtu(const route_entry &way, size_t datagram_length) const noexcept
+    bool ipv4_output::over_mtu(const route_entry &way, ipv4_address destination, size_t datagram_length) const noexcept
     {
         const link_result bound = bound_link(way.link());
 
@@ -160,7 +160,7 @@ namespace minimaltcpip
             return false;
         }
 
-        return datagram_length > bound->mtu();
+        return datagram_length > mtu_to(way.link(), destination);
     }
 
     bool ipv4_output::hop_is_known(const route_entry &way, stack_time now) noexcept
@@ -189,7 +189,7 @@ namespace minimaltcpip
         const arp_cache::entry_use use = (owner == NO_OWNER) ? arp_cache::entry_use::OTHERS : arp_cache::entry_use::OURS;
         minstd::simple_result sent;
 
-        if (over_mtu(way, datagram.length()))
+        if (over_mtu(way, datagram.destination(), datagram.length()))
         {
             statistics_.increment(stack_counters::IP_OVER_MTU);
             return minstd::unexpected(send_result_code::TOO_LONG);
@@ -298,6 +298,19 @@ namespace minimaltcpip
         routes_.forget(link);
     }
 
+    ipv4_output::mtu_result ipv4_output::learn_path_mtu(uint32_t link, ipv4_address destination, const path_mtu_cache::report &reported,
+                                                        stack_time now) noexcept
+    {
+        if (!bound_link(link))
+        {
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        }
+
+        paths_.learn(link, destination, reported, now);
+
+        return mtu_to(link, destination);
+    }
+
     void ipv4_output::forget_link(uint32_t link)
     {
         if (link >= MAX_LINKS)
@@ -315,6 +328,7 @@ namespace minimaltcpip
 
         neighbours_[link].clear();
         routes_.forget(link);
+        paths_.forget(link);
     }
 
     ipv4_output::neighbours_result ipv4_output::neighbours(uint32_t link) const noexcept
@@ -352,6 +366,7 @@ namespace minimaltcpip
     void ipv4_output::poll(stack_time now)
     {
         routes_.poll(now);
+        paths_.poll(now);
 
         //  A datagram whose resolution was evicted from a full cache, rather than failed, ends here.
 
@@ -370,6 +385,8 @@ namespace minimaltcpip
 
         const auto consider = [&next](stack_time deadline)
         { next = (deadline < next) ? deadline : next; };
+
+        consider(paths_.next_deadline());
 
         for (uint32_t i = 0; i < MAX_LINKS; i++)
         {
@@ -398,6 +415,14 @@ namespace minimaltcpip
         }
 
         return links_[link];
+    }
+
+    uint32_t ipv4_output::mtu_to(uint32_t link, ipv4_address destination) const noexcept
+    {
+        const uint32_t link_mtu = links_[link].mtu();
+        const path_mtu_cache::mtu_result path = paths_.mtu_for(link, destination);
+
+        return (path && (*path < link_mtu)) ? *path : link_mtu;
     }
 
     ipv4_address ipv4_output::gateway_for(uint32_t link, ipv4_address destination) const noexcept

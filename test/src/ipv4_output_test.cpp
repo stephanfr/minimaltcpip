@@ -470,6 +470,35 @@ namespace
         CHECK_EQUAL(0, Count(Counter::ARP_REQUESTS_SENT));
     }
 
+    TEST(Ipv4OutputSendTests, ALearnedPathMtuLimitsOnlyItsDestination)
+    {
+        Learn(NEAR_GATEWAY);
+
+        const ipv4_output::route_entry way = Route(REMOTE);
+        const ipv4_datagram datagram = Datagram(REMOTE, 1000);
+        const uint32_t path_mtu = static_cast<uint32_t>(datagram.length()) - 1;
+
+        CHECK_EQUAL(path_mtu, *output.learn_path_mtu(NEAR, REMOTE, {.next_hop_mtu_ = path_mtu, .refused_length_ = 1500}, NOW));
+        CHECK_TRUE(output.over_mtu(way, REMOTE, datagram.length()));
+        CheckSent(SendCode::TOO_LONG, output.send(way, datagram, NOW, OWNER).result_code());
+        CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
+
+        CHECK_FALSE(output.over_mtu(way, OTHER_REMOTE, datagram.length()));
+        CheckSent(SendCode::SUCCESS, output.send(way, Datagram(OTHER_REMOTE, 1000), NOW, OWNER).result_code());
+
+        //  Never more than the link carries, whatever the path.
+
+        near_nic.mtu_ = path_mtu - 100;
+        CHECK_EQUAL(path_mtu - 100, *output.learn_path_mtu(NEAR, REMOTE, {.next_hop_mtu_ = path_mtu - 50, .refused_length_ = path_mtu}, NOW));
+
+        //  Forgotten with the link, and nothing is learned for a link with no interface.
+
+        near_nic.mtu_ = 1500;
+        output.forget_link(NEAR);
+        CHECK_FALSE(output.over_mtu(way, REMOTE, datagram.length()));
+        CHECK_FALSE(output.learn_path_mtu(UNBOUND, REMOTE, {.next_hop_mtu_ = 600, .refused_length_ = 1500}, NOW).has_value());
+    }
+
     TEST(Ipv4OutputSendTests, ADatagramOverTheMtuIsRefused)
     {
         Learn(NEAR_PEER);
@@ -478,22 +507,22 @@ namespace
         const ipv4_datagram datagram = Datagram(NEAR_PEER, 100);
 
         near_nic.mtu_ = static_cast<uint32_t>(datagram.length()) - 1;
-        CHECK_TRUE(output.over_mtu(way, datagram.length()));
+        CHECK_TRUE(output.over_mtu(way, NEAR_PEER, datagram.length()));
         CheckSent(SendCode::TOO_LONG, output.send(way, datagram, NOW, OWNER).result_code());
         CHECK_EQUAL(0, near_nic.count_);
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
 
         near_nic.mtu_ = static_cast<uint32_t>(datagram.length());
-        CHECK_FALSE(output.over_mtu(way, datagram.length()));
+        CHECK_FALSE(output.over_mtu(way, NEAR_PEER, datagram.length()));
         CheckSent(SendCode::SUCCESS, output.send(way, datagram, NOW, OWNER).result_code());
 
         //  Not known yet: what every host takes (RFC 1122 3.3.3).
 
         near_nic.mtu_ = minstd::nullopt;
-        CHECK_FALSE(output.over_mtu(way, datagram.length()));
+        CHECK_FALSE(output.over_mtu(way, NEAR_PEER, datagram.length()));
         CheckSent(SendCode::SUCCESS, output.send(way, datagram, NOW, OWNER).result_code());
-        CHECK_FALSE(output.over_mtu(way, 576));
-        CHECK_TRUE(output.over_mtu(way, 577));
+        CHECK_FALSE(output.over_mtu(way, NEAR_PEER, 576));
+        CHECK_TRUE(output.over_mtu(way, NEAR_PEER, 577));
 
         CHECK_EQUAL(1, Count(Counter::IP_OVER_MTU));
         CHECK_EQUAL(0, listener.count_);
@@ -835,6 +864,9 @@ namespace
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
         CHECK_EQUAL(NOW + route_cache::LIFETIME, output.next_deadline());
 
+        CHECK_TRUE(output.learn_path_mtu(NEAR, REMOTE, {.next_hop_mtu_ = 1000, .refused_length_ = 1500}, NOW - 5ms).has_value());
+        CHECK_EQUAL(NOW - 5ms + path_mtu_cache::LIFETIME, output.next_deadline());
+
         output.resolve_hop(Route(FAR_PEER), NOW + 10ms);
         CHECK_EQUAL(NOW + 10ms + arp_cache::RETRY_INTERVAL, output.next_deadline());
 
@@ -916,7 +948,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.send(known, Datagram(NEAR_PEER), NOW, OWNER).result_code()));
         CHECK_EQUAL(static_cast<int>(SendCode::NO_ROUTE), static_cast<int>(output.send(another, Datagram(FIRST_NEWER), NOW, OWNER).result_code()));
-        CHECK_FALSE(output.over_mtu(known, 2000));
+        CHECK_FALSE(output.over_mtu(known, NEAR_PEER, 2000));
         output.resolve_hop(another, NOW);
         output.poll_neighbours(NEAR, NOW + arp_cache::RETRY_INTERVAL);
 

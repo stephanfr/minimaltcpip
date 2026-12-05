@@ -196,7 +196,14 @@ namespace minimaltcpip
             return bytes_.length();
         }
 
+        ipv4_address destination() const noexcept
+        {
+            return ipv4_address(bytes_.view().be32(DESTINATION_OFFSET));
+        }
+
     private:
+        static constexpr size_t DESTINATION_OFFSET = 16;
+
         byte_buffer<CAPACITY> bytes_;
     };
 } // namespace minimaltcpip

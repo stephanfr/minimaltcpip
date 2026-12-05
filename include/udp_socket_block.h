@@ -35,6 +35,8 @@ namespace minimaltcpip
         ipv4_address        reporter_;
         uint8_t             type_ = 0;
         uint8_t             code_ = 0;
+        minstd::optional<uint32_t> path_mtu_;                 //  for fragmentation needed: the largest datagram the stack
+                                                              //      now sends to destination_
     };
 
     enum class receive_udp_result_code : uint32_t

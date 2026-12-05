@@ -508,6 +508,12 @@ namespace minimaltcpip
                                                const classification&        decided,
                                                stack_time                   now );
 
+		//  From an ICMP error: the path MTU now in use for the datagram's destination, if the error was fragmentation needed.
+
+		minstd::optional<uint32_t>   learn_path_mtu( uint32_t                     binding,
+                                                     const classification&        decided,
+                                                     stack_time                   now );
+
 		//  Gives a control block what 'decided' found for it: an ICMP error, or what 'input_from' makes of the packet.
 
 		template <typename TABLE, typename INPUT_FROM>

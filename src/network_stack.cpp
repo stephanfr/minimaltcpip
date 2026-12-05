@@ -54,7 +54,7 @@ namespace minimaltcpip
                     .now_ = now};
         }
 
-        icmp_report icmp_report_from(const classification &decided, stack_time now)
+        icmp_report icmp_report_from(const classification &decided, minstd::optional<uint32_t> path_mtu, stack_time now)
         {
             const icmp_quote &quote = *decided.parsed().quote_;
 
@@ -63,6 +63,7 @@ namespace minimaltcpip
                     .type_ = decided.parsed().icmp_->type(),
                     .code_ = decided.parsed().icmp_->code(),
                     .sequence_ = quote.sequence(),
+                    .path_mtu_ = path_mtu,
                     .now_ = now};
         }
 
@@ -580,7 +581,7 @@ namespace minimaltcpip
         {
             if (decided.event() == dispatch_event::ERROR)
             {
-                apply_step(owner, found->on_icmp_error(icmp_report_from(decided, now)));
+                apply_step(owner, found->on_icmp_error(icmp_report_from(decided, learn_path_mtu(index, decided, now), now)));
             }
             else
             {
@@ -589,6 +590,24 @@ namespace minimaltcpip
                 apply_step(owner, found->on_input(input_from(decided, now), sender), index, decided, now);
             }
         }
+    }
+
+    //  Only from an error a control block owns, so about what one of ours sent to that host (RFC 5927 4.1).
+
+    minstd::optional<uint32_t> network_stack::learn_path_mtu(uint32_t index, const classification &decided, stack_time now)
+    {
+        const icmp_message &error = *decided.parsed().icmp_;
+
+        if ((error.type() != icmp_message::DESTINATION_UNREACHABLE) || (error.code() != icmp_message::CODE_FRAGMENTATION_NEEDED))
+        {
+            return minstd::nullopt;
+        }
+
+        const icmp_quote &quote = *decided.parsed().quote_;
+        const ipv4_output::mtu_result learned =
+            output_.learn_path_mtu(index, quote.destination(), {.next_hop_mtu_ = error.next_hop_mtu(), .refused_length_ = quote.total_length()}, now);
+
+        return learned ? minstd::optional<uint32_t>(*learned) : minstd::nullopt;
     }
 
     void network_stack::dispatch(uint32_t index, const classification &decided, stack_time now)
@@ -923,7 +942,7 @@ namespace minimaltcpip
 
         //  Checked before it is built, which would cut a payload that is too long.
 
-        if (stack_.output_.over_mtu(*way, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
+        if (stack_.output_.over_mtu(*way, destination.ip_address_, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
         {
             stack_.increment(counter::IP_OVER_MTU);
             return minstd::unexpected(send_result_code::TOO_LONG);

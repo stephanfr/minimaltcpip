@@ -954,6 +954,7 @@ namespace
         CHECK_EQUAL(ipv4_address(192, 0, 2, 1).value(), quote->destination().value());
         CHECK_EQUAL(0x5E03, quote->identifier());
         CHECK_EQUAL(42, quote->sequence());
+        CHECK_EQUAL(original.length(), quote->total_length());
 
         CHECK_PARSE_ERROR(icmp_quote::parse_result_code::TOO_SHORT, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted).first(sizeof(quoted) - 1))));
 

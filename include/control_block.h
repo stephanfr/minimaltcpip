@@ -82,7 +82,8 @@ namespace minimaltcpip
 
     struct udp_input
     {
-        uint32_t                 binding_ = 0;
+        control_block_id         binding_;                  //  it came in on
+        ipv4_address             destination_;              //  ours, or a broadcast
         udp_endpoint             source_{};
         byte_view                payload_;
         stack_time               now_;

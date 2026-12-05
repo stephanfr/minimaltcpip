@@ -135,6 +135,13 @@ namespace minimaltcpip
                                                   byte_view                 payload,
                                                   stack_time                now );
 
+        //  To the request's source, from the address it was sent to, out of the binding it came in on, whatever the
+        //      routes say.  NO_ROUTE once that binding is closed or has lost that address, or has no way to the source.
+
+        send_result                         reply( const received_datagram  &request,
+                                                   byte_view                payload,
+                                                   stack_time               now );
+
         //  The oldest datagram.  A read that leaves some behind reports RECEIVED again, so one read per RECEIVED reads
         //      them all.
 

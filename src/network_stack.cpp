@@ -34,11 +34,12 @@ namespace minimaltcpip
 
         //  What a classification tells its owner.
 
-        udp_input udp_input_from(const classification &decided, stack_time now)
+        udp_input udp_input_from(const classification &decided, control_block_id binding, stack_time now)
         {
             const udp_datagram &datagram = *decided.parsed().udp_;
 
-            return {.binding_ = *decided.key().binding_,
+            return {.binding_ = binding,
+                    .destination_ = decided.parsed().ip_->destination(),
                     .source_ = {.ip_address_ = decided.parsed().ip_->source(), .port_ = datagram.source_port()},
                     .payload_ = datagram.payload(),
                     .now_ = now};
@@ -88,6 +89,37 @@ namespace minimaltcpip
             }
 
             return network_stack::start_echo_result_code::NOT_SENT;
+        }
+
+        udp_socket::send_result udp_send_result(control_block_sender::send_result_code code)
+        {
+            switch (code)
+            {
+            case control_block_sender::send_result_code::BAD_DESTINATION:
+                return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
+
+            case control_block_sender::send_result_code::NO_ROUTE:
+                return minstd::unexpected(send_udp_result_code::NO_ROUTE);
+
+            case control_block_sender::send_result_code::TOO_LONG:
+                return minstd::unexpected(send_udp_result_code::TOO_LONG);
+
+            case control_block_sender::send_result_code::NOT_SENT:
+                return minstd::unexpected(send_udp_result_code::NOT_SENT);
+
+            case control_block_sender::send_result_code::SUCCESS:
+                break;
+            }
+
+            return {};
+        }
+
+        //  Whether a binding can answer from the address a datagram was sent to: its own, or a broadcast it hears, which
+        //      is answered from its own.
+
+        bool answers_as(const interface_configuration &ours, ipv4_address asked) noexcept
+        {
+            return (asked == ours.ip_address_) || asked.is_broadcast() || asked.is_subnet_broadcast_of(ours.ip_address_, ours.prefix_length_);
         }
     } // namespace
 
@@ -613,6 +645,8 @@ namespace minimaltcpip
     void network_stack::dispatch(uint32_t index, const classification &decided, stack_time now)
     {
         const frame_dispatcher::find_result owner = dispatcher_.find(decided.key());
+        const auto udp_input_for = [this, index](const classification &datagram, stack_time at)
+        { return udp_input_from(datagram, binding_id(index), at); };
 
         switch (owner ? owner->kind_ : control_block_kind::NONE)
         {
@@ -621,11 +655,11 @@ namespace minimaltcpip
             break;
 
         case control_block_kind::LOOKUP:
-            deliver(lookups_, *owner, udp_input_from, index, decided, now);
+            deliver(lookups_, *owner, udp_input_for, index, decided, now);
             break;
 
         case control_block_kind::UDP_SOCKET:
-            deliver(sockets_, *owner, udp_input_from, index, decided, now);
+            deliver(sockets_, *owner, udp_input_for, index, decided, now);
             break;
 
         case control_block_kind::BINDING:
@@ -634,7 +668,7 @@ namespace minimaltcpip
 
             if (decided.event() == dispatch_event::DATA)
             {
-                apply_step(*owner, deliver_dhcp(index, udp_input_from(decided, now)), index, decided, now);
+                apply_step(*owner, deliver_dhcp(index, udp_input_for(decided, now)), index, decided, now);
             }
             break;
 
@@ -940,20 +974,7 @@ namespace minimaltcpip
             return minstd::unexpected(way.result_code());
         }
 
-        //  Checked before it is built, which would cut a payload that is too long.
-
-        if (stack_.output_.over_mtu(*way, destination.ip_address_, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
-        {
-            stack_.increment(counter::IP_OVER_MTU);
-            return minstd::unexpected(send_result_code::TOO_LONG);
-        }
-
-        const ipv4_datagram datagram = udp_datagram_for({.source_ = stack_.output_.source_for(*way), .destination_ = destination.ip_address_},
-                                                        stack_.output_.next_identification(), {.source_ = source_port, .destination_ = destination.port_}, payload);
-
-        stack_.increment(counter::UDP_SENT);
-
-        return stack_.output_.send(*way, datagram, now_, owner_);
+        return stack_.send_udp_by(*way, source_port, destination, payload, owner_, now_);
     }
 
     control_block_sender::send_result network_stack::owner_sender::send_echo_request(ipv4_address destination, const icmp_echo_fields &fields,
@@ -1305,13 +1326,11 @@ namespace minimaltcpip
         owners_--;
     }
 
-    udp_socket::send_result network_stack::send_udp(control_block_id which, const udp_endpoint &destination, byte_view payload, stack_time now)
+    network_stack::port_result network_stack::sending_port(control_block_id socket, const udp_endpoint &destination, byte_view payload) const
     {
-        recheck_links(now);
+        const auto open = sockets_.find(socket);
 
-        const auto socket = sockets_.find(which);
-
-        if (!socket)
+        if (!open)
         {
             return minstd::unexpected(send_udp_result_code::CLOSED);
         }
@@ -1326,27 +1345,72 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::TOO_LONG);
         }
 
-        owner_sender sender(*this, which, now);
+        return open->port();
+    }
 
-        switch (sender.send_udp(socket->port(), destination, payload).result_code())
+    control_block_sender::send_result network_stack::send_udp_by(const ipv4_output::route_entry &way, udp_port source_port, const udp_endpoint &destination,
+                                                                 byte_view payload, control_block_id owner, stack_time now)
+    {
+        //  Checked before it is built, which would cut a payload that is too long.
+
+        if (output_.over_mtu(way, destination.ip_address_, ipv4_header::SIZE + udp_datagram::HEADER_SIZE + payload.length()))
         {
-        case control_block_sender::send_result_code::BAD_DESTINATION:
-            return minstd::unexpected(send_udp_result_code::BAD_DESTINATION);
-
-        case control_block_sender::send_result_code::NO_ROUTE:
-            return minstd::unexpected(send_udp_result_code::NO_ROUTE);
-
-        case control_block_sender::send_result_code::TOO_LONG:
-            return minstd::unexpected(send_udp_result_code::TOO_LONG);
-
-        case control_block_sender::send_result_code::NOT_SENT:
-            return minstd::unexpected(send_udp_result_code::NOT_SENT);
-
-        case control_block_sender::send_result_code::SUCCESS:
-            break;
+            increment(counter::IP_OVER_MTU);
+            return minstd::unexpected(send_result_code::TOO_LONG);
         }
 
-        return {};
+        const ipv4_datagram datagram = udp_datagram_for({.source_ = output_.source_for(way), .destination_ = destination.ip_address_},
+                                                        output_.next_identification(), {.source_ = source_port, .destination_ = destination.port_}, payload);
+
+        increment(counter::UDP_SENT);
+
+        return output_.send(way, datagram, now, owner);
+    }
+
+    udp_socket::send_result network_stack::send_udp(control_block_id which, const udp_endpoint &destination, byte_view payload, stack_time now)
+    {
+        recheck_links(now);
+
+        const port_result port = sending_port(which, destination, payload);
+
+        if (!port)
+        {
+            return minstd::unexpected(port.result_code());
+        }
+
+        owner_sender sender(*this, which, now);
+
+        return udp_send_result(sender.send_udp(*port, destination, payload).result_code());
+    }
+
+    udp_socket::send_result network_stack::reply_udp(control_block_id which, const received_datagram &request, byte_view payload, stack_time now)
+    {
+        recheck_links(now);
+
+        const port_result port = sending_port(which, request.source_, payload);
+
+        if (!port)
+        {
+            return minstd::unexpected(port.result_code());
+        }
+
+        const binding_index_result index = find(request.binding_);
+
+        if (!index || !answers_as(links_[*index].config_, request.destination_))
+        {
+            increment(counter::IP_NO_ROUTE);
+            return minstd::unexpected(send_udp_result_code::NO_ROUTE);
+        }
+
+        const route_result way = output_.route_from(*index, request.source_.ip_address_);
+
+        if (!way)
+        {
+            increment(counter::IP_NO_ROUTE);
+            return udp_send_result(way.result_code());
+        }
+
+        return udp_send_result(send_udp_by(*way, *port, request.source_, payload, which, now).result_code());
     }
 
     udp_socket::receive_result network_stack::receive_udp(control_block_id which)

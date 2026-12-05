@@ -21,9 +21,14 @@
 
 namespace minimaltcpip
 {
+    //  A datagram, with the address it was sent to and the binding it came in on (RFC 1122 4.1.3.5): udp_socket::reply()
+    //      answers it from the one, out of the other.
+
     struct received_datagram
     {
         udp_endpoint                                source_;
+        ipv4_address                                destination_;   //  ours, or a broadcast
+        control_block_id                            binding_;
         byte_buffer<udp_datagram::MAX_PAYLOAD>      payload_;
     };
 

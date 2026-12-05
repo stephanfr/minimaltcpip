@@ -65,6 +65,16 @@ namespace minimaltcpip
         return stack_->get().send_udp(id_, destination, payload, now);
     }
 
+    udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload, stack_time now)
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(send_udp_result_code::CLOSED);
+        }
+
+        return stack_->get().reply_udp(id_, request, payload, now);
+    }
+
     udp_socket::receive_result udp_socket::receive()
     {
         if (!stack_)

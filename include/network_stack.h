@@ -444,6 +444,11 @@ namespace minimaltcpip
                                                byte_view                  payload,
                                                stack_time                 now );
 
+		udp_socket::send_result      reply_udp( control_block_id               socket,
+                                                const received_datagram&       request,
+                                                byte_view                      payload,
+                                                stack_time                     now );
+
 		udp_socket::receive_result   receive_udp( control_block_id        socket );
 
 		udp_socket::error_result     take_udp_error( control_block_id        socket );
@@ -550,6 +555,23 @@ namespace minimaltcpip
 		void                         unclaimed( uint32_t                     binding,
                                                 const classification&        decided,
                                                 stack_time                   now );
+
+		using port_result = minstd::value_result<send_udp_result_code, udp_port>;
+
+		//  An open socket's port, unless the datagram is refused before it is routed: CLOSED, BAD_PORT or TOO_LONG.
+
+		port_result                  sending_port( control_block_id           socket,
+                                                   const udp_endpoint&        destination,
+                                                   byte_view                  payload ) const;
+
+		//  From the way's address, checked against the MTU first.
+
+		control_block_sender::send_result send_udp_by( const ipv4_output::route_entry&   way,
+                                                       udp_port                          source_port,
+                                                       const udp_endpoint&               destination,
+                                                       byte_view                         payload,
+                                                       control_block_id                  owner,
+                                                       stack_time                        now );
 
 		//  A datagram to the DHCP client's port, on a binding whose client is running.
 

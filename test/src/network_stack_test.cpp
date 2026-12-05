@@ -2355,6 +2355,69 @@ namespace
                                           {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 5, .sequence_ = sequence}, byte_view())
                 .to_frame({.source_ = SECOND_GATEWAY_MAC, .destination_ = SECOND_MAC});
         }
+
+        //  To port 5000, through the second interface's gateway.
+
+        ethernet_frame UdpFrom(ipv4_address source, ipv4_address destination)
+        {
+            const minstd::array<uint8_t, 4> request = {1, 2, 3, 4};
+
+            return udp_datagram_for({.source_ = source, .destination_ = destination}, 78, {.source_ = udp_port(6000), .destination_ = udp_port(5000)},
+                                    byte_view(request))
+                .to_frame({.source_ = SECOND_GATEWAY_MAC, .destination_ = destination.is_broadcast() ? ETHERNET_BROADCAST : SECOND_MAC});
+        }
+
+        void LearnSecondGateway()
+        {
+            stack.input(second, ArpFrame(arp_packet_test_access::REQUEST, {.sender_mac_address_ = SECOND_GATEWAY_MAC,
+                                                               .sender_ip_address_ = SECOND_GATEWAY,
+                                                               .target_mac_address_ = mac_address(),
+                                                               .target_ip_address_ = SECOND_ADDRESS}),
+                        now);
+            CHECK_TRUE(second.Take().has_value());
+        }
+
+        //  What 'socket' received through the second interface.
+
+        received_datagram Received(udp_socket &socket, ipv4_address source, ipv4_address destination)
+        {
+            stack.input(second, UdpFrom(source, destination), now);
+
+            const udp_socket::receive_result received = socket.receive();
+
+            CHECK_TRUE(received.has_value());
+
+            return received ? *received : received_datagram();
+        }
+
+        void CheckReply(ipv4_address source, ipv4_address destination)
+        {
+            CHECK_EQUAL(0, first.Pending());
+            CHECK_EQUAL(1, second.Pending());
+
+            const FakeInterface::take_result sent = second.Take();
+
+            CHECK_TRUE(sent.has_value());
+
+            if (sent)
+            {
+                const ipv4_header::parse_result header = ipv4_header::parse(*sent);
+                const udp_datagram::parse_result datagram = udp_datagram::parse(*header);
+
+                CHECK_TRUE(ethernet_header::parse(*sent)->destination() == SECOND_GATEWAY_MAC);
+                CHECK_TRUE(header->source() == source);
+                CHECK_TRUE(header->destination() == destination);
+                CHECK_EQUAL(udp_port(5000), datagram->source_port());
+                CHECK_EQUAL(udp_port(6000), datagram->destination_port());
+            }
+        }
+
+        void CheckReplyRefused(network_stack::send_udp_result_code expected, const udp_socket::send_result &result)
+        {
+            CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(result.result_code()));
+            CHECK_EQUAL(0, first.Pending());
+            CHECK_EQUAL(0, second.Pending());
+        }
     };
 #pragma GCC diagnostic pop
 
@@ -2382,6 +2445,119 @@ namespace
         CHECK_TRUE(header->source() == SECOND_ADDRESS);
         CHECK_TRUE(header->destination() == FAR_HOST);
         CHECK_EQUAL(icmp_message::ECHO_REPLY, icmp_message::parse(*header)->type());
+    }
+
+    TEST(NetworkStackMultihomedTests, ADatagramSaysWhereItWasSentAndWhichBindingItCameIn)
+    {
+        BindBoth(SECOND_GATEWAY);
+
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+
+        const received_datagram to_us = Received(socket, FAR_HOST, SECOND_ADDRESS);
+
+        CHECK_TRUE(to_us.source_.ip_address_ == FAR_HOST);
+        CHECK_TRUE(to_us.destination_ == SECOND_ADDRESS);
+        CHECK_TRUE(to_us.binding_ == second_binding->id());
+
+        const received_datagram broadcast = Received(socket, SECOND_GATEWAY, ipv4_address::broadcast());
+
+        CHECK_TRUE(broadcast.destination_ == ipv4_address::broadcast());
+        CHECK_TRUE(broadcast.binding_ == second_binding->id());
+    }
+
+    TEST(NetworkStackMultihomedTests, AReplyLeavesFromTheAddressAskedAndOutOfTheInterfaceItCameIn)
+    {
+        const minstd::array<uint8_t, 4> answer = {5, 6, 7, 8};
+
+        BindBoth(SECOND_GATEWAY);
+        LearnSecondGateway();
+
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const received_datagram request = Received(socket, FAR_HOST, SECOND_ADDRESS);
+
+        CHECK_TRUE(socket.reply(request, byte_view(answer), now).has_value());
+        CheckReply(SECOND_ADDRESS, FAR_HOST);
+    }
+
+    TEST(NetworkStackMultihomedTests, AReplyToABroadcastComesFromTheAddressOfTheBindingItCameIn)
+    {
+        const minstd::array<uint8_t, 4> answer = {5, 6, 7, 8};
+
+        BindBoth(SECOND_GATEWAY);
+        LearnSecondGateway();
+
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+
+        for (const ipv4_address &broadcast : {ipv4_address::broadcast(), SECOND_ADDRESS.subnet_broadcast(24)})
+        {
+            const received_datagram request = Received(socket, SECOND_GATEWAY, broadcast);
+
+            CHECK_TRUE(socket.reply(request, byte_view(answer), now).has_value());
+            CheckReply(SECOND_ADDRESS, SECOND_GATEWAY);
+        }
+    }
+
+    TEST(NetworkStackMultihomedTests, AReplyNeedsItsBindingAndTheAddressAsked)
+    {
+        const minstd::array<uint8_t, 4> answer = {5, 6, 7, 8};
+
+        BindBoth(SECOND_GATEWAY);
+        LearnSecondGateway();
+
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const received_datagram request = Received(socket, FAR_HOST, SECOND_ADDRESS);
+
+        //  An address of ours, but not this binding's.
+
+        received_datagram elsewhere = request;
+
+        elsewhere.destination_ = HOST;
+        CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, socket.reply(elsewhere, byte_view(answer), now));
+
+        //  Closed, and then bound again, which is another binding.
+
+        network_stack::configuration configuration = *second_binding->configuration();
+
+        second_binding.reset();
+        CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, socket.reply(request, byte_view(answer), now));
+
+        second_binding.emplace(Started(stack.bind(second, configuration, now)));
+        now = Checked(stack, second, *second_binding);
+        LearnSecondGateway();
+        second.taken = second.count;
+
+        CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, socket.reply(request, byte_view(answer), now));
+    }
+
+    TEST(NetworkStackMultihomedTests, AReplyIsRefusedForWhatASendWouldBe)
+    {
+        const minstd::array<uint8_t, network_stack::MAX_UDP_PAYLOAD + 1> too_long = {};
+        const minstd::array<uint8_t, 4> answer = {5, 6, 7, 8};
+
+        BindBoth(SECOND_GATEWAY);
+        LearnSecondGateway();
+
+        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        const received_datagram request = Received(socket, FAR_HOST, SECOND_ADDRESS);
+
+        CheckReplyRefused(network_stack::send_udp_result_code::TOO_LONG, socket.reply(request, byte_view(too_long), now));
+
+        second.mtu_value = 100;
+        CheckReplyRefused(network_stack::send_udp_result_code::TOO_LONG, socket.reply(request, byte_view(too_long).first(100), now));
+        second.mtu_value = 1500;
+
+        received_datagram no_port = request;
+
+        no_port.source_.port_ = udp_port();
+        CheckReplyRefused(network_stack::send_udp_result_code::BAD_PORT, socket.reply(no_port, byte_view(answer), now));
+
+        received_datagram from_broadcast = request;
+
+        from_broadcast.source_.ip_address_ = ipv4_address::broadcast();
+        CheckReplyRefused(network_stack::send_udp_result_code::BAD_DESTINATION, socket.reply(from_broadcast, byte_view(answer), now));
+
+        socket.close();
+        CheckReplyRefused(network_stack::send_udp_result_code::CLOSED, socket.reply(request, byte_view(answer), now));
     }
 
     TEST(NetworkStackMultihomedTests, AnEchoWithNoWayBackOnItsInterfaceIsNotSentByAnother)

@@ -17,6 +17,8 @@ namespace minimaltcpip
         }
 
         queued->source_ = input.source_;
+        queued->destination_ = input.destination_;
+        queued->binding_ = input.binding_;
         queued->payload_.clear();
         queued->payload_.append(input.payload_);
 

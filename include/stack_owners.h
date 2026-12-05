@@ -10,9 +10,12 @@
 #include <optional>
 #include <result>
 
+#include "arp.h"
 #include "control_block.h"
+#include "dhcp.h"
 #include "dns_lookup.h"
 #include "icmp_echo.h"
+#include "interface_configuration.h"
 #include "net_bytes.h"
 #include "stack_time.h"
 #include "udp.h"
@@ -36,6 +39,30 @@ namespace minimaltcpip
         BAD_DESTINATION,            //  one no host can have, other than a broadcast, or one of our addresses or networks
         NO_ROUTE,
         NOT_SENT,                   //  the interface refused it
+    };
+
+    enum class address_state : uint32_t
+    {
+        NONE = 0,                   //  DHCP has no address to check yet
+        CHECKING,                   //  confirming it with ARP, or a lease with a DHCP server: the address isn't used yet
+        IN_USE,
+        CONFLICT,                   //  another host has the static address: unused until bound again
+    };
+
+    struct dhcp_status
+    {
+        dhcp_client::client_state        state_ = dhcp_client::client_state::STOPPED;
+        dhcp_client::lease               lease_;
+        dhcp_client::statistics          statistics_;
+    };
+
+    enum class binding_result_code : uint32_t
+    {
+        SUCCESS = 0,
+        UNBOUND,                    //  the interface isn't bound through it: it was closed, moved from or released
+        NO_ADDRESS,                 //  none in use: still being checked, taken by another host, or no lease yet
+        NOT_DHCP,                   //  a static binding
+        RELEASING,
     };
 
     //  What every owner shares: its stack and its control block, which it frees when closed or destroyed.  That calls
@@ -169,6 +196,52 @@ namespace minimaltcpip
         friend class network_stack;
 
         echo( network_stack &stack, control_block_id id ) noexcept
+            : control_block_owner(stack, id)
+        {
+        }
+    };
+
+    //  An interface bound to the stack, from network_stack::bind() or start_dhcp().  The stack keeps a reference to the
+    //      interface while it is bound, so the interface must outlive the binding.  Closing it unbinds the interface at
+    //      once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
+    //
+    //      const binding::configuration_result in_use = bound->configuration();      //  NO_ADDRESS until checked
+
+    class [[nodiscard]] binding : public control_block_owner
+    {
+    public:
+        using configuration_result = minstd::value_result<binding_result_code, interface_configuration>;
+        using address_status_result = minstd::value_result<binding_result_code, address_state>;
+        using dhcp_status_result = minstd::value_result<binding_result_code, dhcp_status>;
+        using neighbours_result = minstd::reference_result<binding_result_code, const arp_cache>;
+        using begin_release_result = minstd::status_result<binding_result_code>;
+
+        binding( binding && ) noexcept = default;
+        binding &operator=( binding && ) noexcept = default;
+
+        //  The configuration in use.
+
+        configuration_result                configuration() const;
+
+        address_status_result               address_status() const;
+
+        dhcp_status_result                  dhcp() const;
+
+        //  Valid until the next call into the stack.
+
+        neighbours_result                   neighbours() const;
+
+        //  Gives a DHCP lease back, then unbinds the interface and completes RELEASED.  A RELEASE is unicast (RFC 2131
+        //      4.4.4), so it waits up to network_stack::MAX_RELEASE_WAIT for ARP to find the server, and isn't sent when
+        //      there is no lease, no route to the server, the link is down, or ARP never answers.  Until then the binding
+        //      reads as before.
+
+        begin_release_result                begin_release( stack_time        now );
+
+    private:
+        friend class network_stack;
+
+        binding( network_stack &stack, control_block_id id ) noexcept
             : control_block_owner(stack, id)
         {
         }

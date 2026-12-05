@@ -104,4 +104,54 @@ namespace minimaltcpip
 
         return stack_->get().echo_status_for(id_);
     }
+
+    binding::configuration_result binding::configuration() const
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return stack_->get().configuration_for(id_);
+    }
+
+    binding::address_status_result binding::address_status() const
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return stack_->get().address_status_for(id_);
+    }
+
+    binding::dhcp_status_result binding::dhcp() const
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return stack_->get().dhcp_status_for(id_);
+    }
+
+    binding::neighbours_result binding::neighbours() const
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return stack_->get().neighbours_for(id_);
+    }
+
+    binding::begin_release_result binding::begin_release(stack_time now)
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return stack_->get().begin_release_for(id_, now);
+    }
 } // namespace minimaltcpip

@@ -90,11 +90,13 @@ namespace minimaltcpip
 			dhcp_client                    dhcp_;
 			uint32_t                       link_ups_ = 0;		   //  the interface's count when last seen
 			uint32_t                       generation_ = 0;		   //  advances each time an interface is bound or unbound
+			minstd::optional<stack_time>   release_by_;			   //  while a release waits for ARP
 		};
 
 		using route_result = ipv4_output::route_result;
 		using send_result_code = ipv4_output::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
+		using binding_index_result = minstd::value_result<minimaltcpip::binding_result_code, uint32_t>;
 
 		//  What a binding's DHCP client or address claim sends goes out on that binding.
 
@@ -181,20 +183,8 @@ namespace minimaltcpip
 		using lookup_state = minimaltcpip::lookup_state;
 		using lookup_status = minimaltcpip::lookup_status;
 
-		enum class address_state : uint32_t
-		{
-			NONE = 0,		 //  DHCP has no address to check yet
-			CHECKING,		 //  confirming it with ARP, or a lease with a DHCP server: the address isn't used yet
-			IN_USE,
-			CONFLICT,		 //  another host has the static address: unused until bound again
-		};
-
-		struct dhcp_status
-		{
-			dhcp_client::client_state        state_ = dhcp_client::client_state::STOPPED;
-			dhcp_client::lease               lease_;
-			dhcp_client::statistics          statistics_;
-		};
+		using address_state = minimaltcpip::address_state;
+		using dhcp_status = minimaltcpip::dhcp_status;
 
 		using received_datagram = minimaltcpip::received_datagram;
 		using udp_error = minimaltcpip::udp_error;
@@ -204,6 +194,21 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			OUT_OF_MEMORY,
 		};
+
+		//  bind() checks the configuration before the interface: ALREADY_BOUND and TABLE_FULL mean it was valid.
+
+		enum class bind_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			BAD_PREFIX,				//  outside 1-32
+			BAD_ADDRESS,			//  no host can have it, or it is the subnet's own address or broadcast
+			BAD_GATEWAY,			//  not another host on the subnet, or any other host for a /32
+			BAD_DNS_SERVER,			//  not another host
+			ALREADY_BOUND,			//  through another binding: close that first
+			TABLE_FULL,
+		};
+
+		using binding_result_code = minimaltcpip::binding_result_code;
 
 		enum class start_echo_result_code : uint32_t
 		{
@@ -232,17 +237,9 @@ namespace minimaltcpip
 		using send_udp_result_code = minimaltcpip::send_udp_result_code;
 		using receive_udp_result_code = minimaltcpip::receive_udp_result_code;
 
-		//  Each fails only for an interface that isn't bound.
-
-		using configuration_result = minstd::value_result<minstd::simple_success_or_failure, configuration>;
-		using address_status_result = minstd::value_result<minstd::simple_success_or_failure, address_state>;
-		using dhcp_status_result = minstd::value_result<minstd::simple_success_or_failure, dhcp_status>;
-
-		using interface_result = minstd::reference_result<minstd::simple_success_or_failure, network_interface>;
-		using neighbours_result = minstd::reference_result<minstd::simple_success_or_failure, const arp_cache>;
-
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
+		using bind_result = minstd::value_result<bind_result_code, binding>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
@@ -251,14 +248,14 @@ namespace minimaltcpip
 		using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
 
 		//  A stack in memory from 'resource', its only allocation.  'resource' must outlive the stack, and the stack every
-		//      reference to it.  A success always holds one.  Destroying the stack sends nothing: unbind() an interface
-		//      first to release its DHCP lease.  Each stack needs a key of its own.
+		//      reference to it.  A success always holds one.  Destroying the stack sends nothing: begin_release() a binding
+		//      first to give its DHCP lease back.  Each stack needs a key of its own.
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
                                              const stack_key&                     key );
 
-		//  Every socket, lookup and echo it gave out must be closed first: destroying it with one open is a contract
-		//      violation.
+		//  Every binding, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
+		//      contract violation.
 
 		~network_stack();
 
@@ -266,54 +263,23 @@ namespace minimaltcpip
 
 		network_stack&               operator=( const network_stack& ) = delete;
 
-		//  Configures an interface, or reconfigures it with an empty ARP cache, stopping any DHCP client on it.  The
-		//      address is used only once ARP finds no other host on it (RFC 5227), up to address_claim::MAX_CHECK_TIME
-		//      later; address_status() tells when.  False for a full table, an address no host can have or the subnet's
-		//      own address or broadcast, a prefix outside 1-32, a gateway that isn't another host on the subnet (any
-		//      other host for a /32), or a DNS server that isn't another host.  The stack keeps a reference to the
-		//      interface: it must outlive the binding, so unbind() it before destroying it.
+		//  Configures an interface with an empty ARP cache.  The address is used only once ARP finds no other host on it
+		//      (RFC 5227), up to address_claim::MAX_CHECK_TIME later; the binding's address_status() tells when.
 
-		bool                         bind( network_interface&          interface,
+		bind_result                  bind( network_interface&          interface,
                                            const configuration&        configuration,
                                            stack_time                  now );
 
-		//  Binds the interface with no address and starts its DHCP client; the configuration follows the lease.  The
-		//      interface must outlive the binding, as for bind().
+		//  Binds the interface with no address and starts its DHCP client; the configuration follows the lease.
 
-		bool                         start_dhcp( network_interface&        interface,
+		bind_result                  start_dhcp( network_interface&        interface,
                                                  stack_time                now );
-
-		//  Whether unbind() can send its RELEASE now.  False while ARP looks for the next hop to the lease's server: poll()
-		//      the stack and ask again, for up to MAX_RELEASE_WAIT.  True when there is nothing to wait for: no lease,
-		//      no route to the server, or the link down.
-
-		bool                         prepare_release( network_interface&        interface,
-                                                      stack_time                now );
-
-		//  Releases a DHCP lease, then forgets the interface.  A RELEASE is unicast (RFC 2131 4.4.4), so with the next
-		//      hop's hardware address unknown none goes out and the server holds the lease until it expires.
-
-		bool                         unbind( network_interface&        interface,
-                                             stack_time                now );
-
-		//  An interface whose address is still being checked, or taken by another host, or whose DHCP client has no
-		//      lease yet, is bound with an unspecified address.
-
-		configuration_result         configured( const network_interface&        interface ) const;
-
-		address_status_result        address_status( const network_interface&        interface ) const;
-
-		dhcp_status_result           dhcp( const network_interface&        interface ) const;
-
-		interface_result             bound_interface( uint32_t        index ) const;
-
-		neighbours_result            neighbours( const network_interface&        interface ) const;
 
 		void                         input( network_interface&           interface,
                                             const ethernet_frame&        frame,
                                             stack_time                   now );
 
-		//  Timers: ARP retries and expiry, held datagrams, address checks, DHCP and DNS retries and leases.
+		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases.
 
 		void                         poll( stack_time        now );
 
@@ -357,6 +323,10 @@ namespace minimaltcpip
 
 		static minstd::string_view   to_string( address_state        state ) noexcept;
 
+		static minstd::string_view   to_string( bind_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( binding_result_code        code ) noexcept;
+
 		static minstd::string_view   to_string( echo_state        state ) noexcept;
 
 		static minstd::string_view   to_string( lookup_state        state ) noexcept;
@@ -389,6 +359,7 @@ namespace minimaltcpip
 		friend class network_stack_test_access;
 #endif
 
+		friend class binding;
 		friend class control_block_owner;
 		friend class echo;
 		friend class lookup;
@@ -413,7 +384,7 @@ namespace minimaltcpip
 		completion_queue<network_stack_limits::COMPLETION_CAPACITY>        completion_queue_;
 
 		uint32_t          completions_ = 0;
-		uint32_t          owners_ = 0;		   //  open sockets, lookups and echoes
+		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups and echoes
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
@@ -441,7 +412,17 @@ namespace minimaltcpip
 
 		index_result                 find( const network_interface&        interface ) const;
 
-		index_result                 claim( network_interface&        interface );
+		//  UNBOUND for an id that no longer names a binding.
+
+		binding_index_result         find( control_block_id        binding ) const;
+
+		using claim_result = minstd::value_result<bind_result_code, uint32_t>;
+
+		claim_result                 claim( network_interface&        interface );
+
+		//  Stops what runs on the binding and frees it, sending nothing.
+
+		void                         forget_binding( uint32_t        index );
 
 		//  Every binding's configuration in use.
 
@@ -470,6 +451,31 @@ namespace minimaltcpip
 		lookup_status                lookup_status_for( control_block_id        which ) const;
 
 		echo_status                  echo_status_for( control_block_id        which ) const;
+
+		binding::configuration_result  configuration_for( control_block_id        binding ) const;
+
+		binding::address_status_result address_status_for( control_block_id        binding ) const;
+
+		binding::dhcp_status_result    dhcp_status_for( control_block_id        binding ) const;
+
+		binding::neighbours_result     neighbours_for( control_block_id        binding ) const;
+
+		binding::begin_release_result  begin_release_for( control_block_id        binding,
+                                                          stack_time              now );
+
+		//  Whether a release must wait for ARP: there is a lease, a route to its server over a link that is up, and the
+		//      next hop's hardware address isn't known yet.
+
+		bool                         release_waits( uint32_t        binding,
+                                                    stack_time      now );
+
+		bool                         release_due( uint32_t        binding,
+                                                  stack_time      now );
+
+		//  Sends the RELEASE if the next hop is known, then unbinds and completes RELEASED.
+
+		void                         finish_release( uint32_t        binding,
+                                                     stack_time      now );
 
 		//  Where a lookup started now would get its answer.
 

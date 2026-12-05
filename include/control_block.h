@@ -49,6 +49,7 @@ namespace minimaltcpip
         RECEIVED,                   //  a socket has datagrams to read: one reached its empty queue, or a read left some
         ERROR_REPORTED,
         ADDRESS_CHANGED,            //  a binding's address came into or went out of use
+        RELEASED,                   //  a binding's release was sent or given up, and the interface unbound
     };
 
     struct completion

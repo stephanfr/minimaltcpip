@@ -119,7 +119,7 @@ namespace minimaltcpip
     {
         if (owners_ != 0)
         {
-            minstd::contract_violation("network_stack destroyed with a socket, lookup or echo still open", __FILE__, __LINE__);
+            minstd::contract_violation("network_stack destroyed with a binding, socket, lookup or echo still open", __FILE__, __LINE__);
         }
     }
 
@@ -136,12 +136,27 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    //  The interface's binding, or a free one for it, emptied of what it held.
-    //      This fails if the table is full.
-
-    network_stack::index_result network_stack::claim(network_interface &interface)
+    network_stack::binding_index_result network_stack::find(control_block_id binding) const
     {
-        index_result index = find(interface);
+        if ((binding.kind_ != control_block_kind::BINDING) || (binding.slot_ >= MAX_BINDINGS) || !links_[binding.slot_].bound() ||
+            (binding.generation_ != bindings_[binding.slot_].generation_))
+        {
+            return minstd::unexpected(binding_result_code::UNBOUND);
+        }
+
+        return binding.slot_;
+    }
+
+    //  A free binding for the interface, emptied of what it held.
+
+    network_stack::claim_result network_stack::claim(network_interface &interface)
+    {
+        if (find(interface))
+        {
+            return minstd::unexpected(bind_result_code::ALREADY_BOUND);
+        }
+
+        claim_result index = minstd::unexpected(bind_result_code::TABLE_FULL);
 
         for (uint32_t i = 0; !index && (i < MAX_BINDINGS); i++)
         {
@@ -171,40 +186,53 @@ namespace minimaltcpip
         return index;
     }
 
-    bool network_stack::bind(network_interface &interface, const configuration &configuration, stack_time now)
+    network_stack::bind_result network_stack::bind(network_interface &interface, const configuration &configuration, stack_time now)
     {
-        if (!configuration.ip_address_.is_assignable_host() || (configuration.prefix_length_ < MIN_PREFIX) || (configuration.prefix_length_ > MAX_PREFIX) ||
-            configuration.ip_address_.is_network_or_broadcast_of(configuration.ip_address_, configuration.prefix_length_) ||
-            (!configuration.gateway_ip_address_.is_unspecified() &&
-             !configuration.gateway_ip_address_.is_gateway_for(configuration.ip_address_, configuration.prefix_length_)) ||
-            (!configuration.dns_server_ip_address_.is_unspecified() &&
-             !configuration.dns_server_ip_address_.is_another_host_from(configuration.ip_address_, configuration.prefix_length_)))
+        const ipv4_address address = configuration.ip_address_;
+        const uint32_t prefix = configuration.prefix_length_;
+
+        if ((prefix < MIN_PREFIX) || (prefix > MAX_PREFIX))
         {
-            return false;
+            return minstd::unexpected(bind_result_code::BAD_PREFIX);
         }
 
-        const index_result index = claim(interface);
+        if (!address.is_assignable_host() || address.is_network_or_broadcast_of(address, prefix))
+        {
+            return minstd::unexpected(bind_result_code::BAD_ADDRESS);
+        }
+
+        if (!configuration.gateway_ip_address_.is_unspecified() && !configuration.gateway_ip_address_.is_gateway_for(address, prefix))
+        {
+            return minstd::unexpected(bind_result_code::BAD_GATEWAY);
+        }
+
+        if (!configuration.dns_server_ip_address_.is_unspecified() && !configuration.dns_server_ip_address_.is_another_host_from(address, prefix))
+        {
+            return minstd::unexpected(bind_result_code::BAD_DNS_SERVER);
+        }
+
+        const claim_result index = claim(interface);
 
         if (!index)
         {
-            return false;
+            return minstd::unexpected(index.result_code());
         }
 
         binding_record &binding = bindings_[*index];
 
         binding.requested_ = configuration;
-        binding.claim_.start(interface.address(), configuration.ip_address_, local_network_random_(), now);
+        binding.claim_.start(interface.address(), address, local_network_random_(), now);
 
-        return true;
+        return minimaltcpip::binding(*this, binding_id(*index));
     }
 
-    bool network_stack::start_dhcp(network_interface &interface, stack_time now)
+    network_stack::bind_result network_stack::start_dhcp(network_interface &interface, stack_time now)
     {
-        const index_result index = claim(interface);
+        const claim_result index = claim(interface);
 
         if (!index)
         {
-            return false;
+            return minstd::unexpected(index.result_code());
         }
 
         binding_sender sender(*this, *index, now);
@@ -212,60 +240,14 @@ namespace minimaltcpip
         bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now, sender);
         (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));     //  can't fail: claim() freed it
 
-        return true;
+        return minimaltcpip::binding(*this, binding_id(*index));
     }
 
-    bool network_stack::prepare_release(network_interface &interface, stack_time now)
+    void network_stack::forget_binding(uint32_t index)
     {
-        recheck_links(now);
-
-        const index_result found = find(interface);
-
-        if (!found || !bindings_[*found].dhcp_.has_lease())
-        {
-            return true;
-        }
-
-        const route_result way = output_.route_from(*found, bindings_[*found].dhcp_.current_lease().server_);
-
-        if (!way || !links_[*found].nic().link_up() || output_.hop_is_known(*way, now))
-        {
-            return true;
-        }
-
-        output_.resolve_hop(*way, now);
-
-        return false;
-    }
-
-    bool network_stack::unbind(network_interface &interface, stack_time now)
-    {
-        recheck_links(now);
-
-        const index_result found = find(interface);
-
-        if (!found)
-        {
-            return false;
-        }
-
-        const uint32_t index = *found;
         binding_record &binding = bindings_[index];
-        const route_result way = output_.route_from(index, binding.dhcp_.current_lease().server_);
 
-        //  The RELEASE goes out while the binding still has its address.
-
-        if (binding.dhcp_.has_lease() && way && output_.hop_is_known(*way, now))
-        {
-            binding_sender sender(*this, index, now);
-
-            binding.dhcp_.release(sender);
-        }
-        else
-        {
-            binding.dhcp_.stop();
-        }
-
+        binding.dhcp_.stop();
         forget_link_state(index);
         dispatcher_.unbind(binding_id(index));
 
@@ -273,29 +255,33 @@ namespace minimaltcpip
         binding.requested_ = configuration();
         binding.claim_.stop();
         binding.generation_ = next_generation(binding.generation_);
-
-        return true;
+        binding.release_by_.reset();
     }
 
-    network_stack::configuration_result network_stack::configured(const network_interface &interface) const
+    binding::configuration_result network_stack::configuration_for(control_block_id binding) const
     {
-        const index_result index = find(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(index.result_code());
+        }
+
+        if (!links_[*index].has_address())
+        {
+            return minstd::unexpected(binding_result_code::NO_ADDRESS);
         }
 
         return links_[*index].config_;
     }
 
-    network_stack::address_status_result network_stack::address_status(const network_interface &interface) const
+    binding::address_status_result network_stack::address_status_for(control_block_id binding) const
     {
-        const index_result index = find(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(index.result_code());
         }
 
         if (links_[*index].has_address())
@@ -303,51 +289,118 @@ namespace minimaltcpip
             return address_state::IN_USE;
         }
 
-        const binding_record &binding = bindings_[*index];
+        const binding_record &record = bindings_[*index];
 
-        if ((binding.claim_.state() == address_claim::claim_state::PROBING) || (binding.dhcp_.state() == dhcp_client::client_state::CHECKING) ||
-            (binding.dhcp_.state() == dhcp_client::client_state::REBOOTING))
+        if ((record.claim_.state() == address_claim::claim_state::PROBING) || (record.dhcp_.state() == dhcp_client::client_state::CHECKING) ||
+            (record.dhcp_.state() == dhcp_client::client_state::REBOOTING))
         {
             return address_state::CHECKING;
         }
 
-        return (binding.dhcp_.state() == dhcp_client::client_state::STOPPED) ? address_state::CONFLICT : address_state::NONE;
+        return (record.dhcp_.state() == dhcp_client::client_state::STOPPED) ? address_state::CONFLICT : address_state::NONE;
     }
 
-    network_stack::dhcp_status_result network_stack::dhcp(const network_interface &interface) const
+    //  A static binding's client is always STOPPED, and a DHCP binding's never is.
+
+    binding::dhcp_status_result network_stack::dhcp_status_for(control_block_id binding) const
     {
-        const index_result index = find(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(index.result_code());
         }
 
         const dhcp_client &client = bindings_[*index].dhcp_;
 
+        if (client.state() == dhcp_client::client_state::STOPPED)
+        {
+            return minstd::unexpected(binding_result_code::NOT_DHCP);
+        }
+
         return dhcp_status{client.state(), client.current_lease(), client.counts()};
     }
 
-    network_stack::interface_result network_stack::bound_interface(uint32_t index) const
+    binding::neighbours_result network_stack::neighbours_for(control_block_id binding) const
     {
-        if ((index >= MAX_BINDINGS) || !links_[index].bound())
-        {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-        }
-
-        return links_[index].nic();
-    }
-
-    network_stack::neighbours_result network_stack::neighbours(const network_interface &interface) const
-    {
-        const index_result index = find(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            return minstd::unexpected(index.result_code());
         }
 
-        return output_.neighbours(*index);
+        return *output_.neighbours(*index);         //  can't fail: the link is bound
+    }
+
+    binding::begin_release_result network_stack::begin_release_for(control_block_id binding, stack_time now)
+    {
+        recheck_links(now);
+
+        const binding_index_result index = find(binding);
+
+        if (!index)
+        {
+            return minstd::unexpected(index.result_code());
+        }
+
+        binding_record &record = bindings_[*index];
+
+        if (record.release_by_)
+        {
+            return minstd::unexpected(binding_result_code::RELEASING);
+        }
+
+        if (!release_waits(*index, now))
+        {
+            finish_release(*index, now);
+            return {};
+        }
+
+        record.release_by_ = now + MAX_RELEASE_WAIT;
+        output_.resolve_hop(*output_.route_from(*index, record.dhcp_.current_lease().server_), now);      //  can't fail: release_waits() found it
+
+        return {};
+    }
+
+    bool network_stack::release_waits(uint32_t binding, stack_time now)
+    {
+        const dhcp_client &client = bindings_[binding].dhcp_;
+
+        if (!client.has_lease() || !links_[binding].nic().link_up())
+        {
+            return false;
+        }
+
+        const route_result way = output_.route_from(binding, client.current_lease().server_);
+
+        return way && !output_.hop_is_known(*way, now);
+    }
+
+    bool network_stack::release_due(uint32_t binding, stack_time now)
+    {
+        const minstd::optional<stack_time> release_by = bindings_[binding].release_by_;
+
+        return release_by && ((now >= *release_by) || !release_waits(binding, now));
+    }
+
+    void network_stack::finish_release(uint32_t binding, stack_time now)
+    {
+        binding_record &record = bindings_[binding];
+        const control_block_id id = binding_id(binding);
+        const route_result way = output_.route_from(binding, record.dhcp_.current_lease().server_);
+
+        //  The RELEASE goes out while the binding still has its address.
+
+        if (record.dhcp_.has_lease() && way && output_.hop_is_known(*way, now))
+        {
+            binding_sender sender(*this, binding, now);
+
+            record.dhcp_.release(sender);
+        }
+
+        forget_binding(binding);
+        complete({.which_ = id, .event_ = completion_event::RELEASED});
     }
 
     interface_configurations network_stack::configurations() const
@@ -386,6 +439,13 @@ namespace minimaltcpip
         if (found)
         {
             execute(*found, frame_classifier::classify(context_for(*found), frame), now);
+
+            //  The frame may have been ARP's answer for a release.
+
+            if (release_due(*found, now))
+            {
+                finish_release(*found, now);
+            }
         }
     }
 
@@ -961,6 +1021,12 @@ namespace minimaltcpip
                 continue;
             }
 
+            if (release_due(index, now))
+            {
+                finish_release(index, now);
+                continue;
+            }
+
             output_.poll_neighbours(index, now);
 
             binding_sender sender(*this, index, now);
@@ -1001,6 +1067,11 @@ namespace minimaltcpip
             {
                 consider(bindings_[i].dhcp_.next_deadline());
                 consider(bindings_[i].claim_.next_deadline());
+
+                if (bindings_[i].release_by_)
+                {
+                    consider(*bindings_[i].release_by_);
+                }
             }
         }
 
@@ -1201,8 +1272,14 @@ namespace minimaltcpip
             sockets_.release(owner);
             break;
 
-        case control_block_kind::NONE:
         case control_block_kind::BINDING:
+            if (const binding_index_result index = find(owner))
+            {
+                forget_binding(*index);
+            }
+            break;
+
+        case control_block_kind::NONE:
             break;
         }
 
@@ -1403,6 +1480,48 @@ namespace minimaltcpip
             return "in use";
         case address_state::CONFLICT:
             return "conflict";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(bind_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case bind_result_code::SUCCESS:
+            return "bound";
+        case bind_result_code::BAD_PREFIX:
+            return "bad prefix";
+        case bind_result_code::BAD_ADDRESS:
+            return "bad address";
+        case bind_result_code::BAD_GATEWAY:
+            return "bad gateway";
+        case bind_result_code::BAD_DNS_SERVER:
+            return "bad DNS server";
+        case bind_result_code::ALREADY_BOUND:
+            return "already bound";
+        case bind_result_code::TABLE_FULL:
+            return "no free binding";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(binding_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case binding_result_code::SUCCESS:
+            return "success";
+        case binding_result_code::UNBOUND:
+            return "unbound";
+        case binding_result_code::NO_ADDRESS:
+            return "no address in use";
+        case binding_result_code::NOT_DHCP:
+            return "not DHCP";
+        case binding_result_code::RELEASING:
+            return "release under way";
         }
 
         return "unknown";

@@ -26,6 +26,8 @@ namespace
     using LookupState = network_stack::lookup_state;
     using SendCode = network_stack::send_udp_result_code;
     using OpenCode = network_stack::open_udp_result_code;
+    using BindCode = network_stack::bind_result_code;
+    using BindingCode = network_stack::binding_result_code;
 
     //  Long enough that no echo times out unless a test means it to.
 
@@ -2498,6 +2500,7 @@ namespace
         FakeInterface nic;
         ethernet_frame frame;
         SentDatagram sent;
+        minstd::optional<binding> nic_binding;
 
         void teardown() override
         {
@@ -2536,7 +2539,7 @@ namespace
             {
                 stack.poll(at);
 
-                if (stack.configured(nic)->ip_address_ == HOST)
+                if (HasAddress() && (Configured().ip_address_ == HOST))
                 {
                     return at;
                 }
@@ -2546,12 +2549,51 @@ namespace
             return At(0);
         }
 
+        void StartDhcp(stack_time now)
+        {
+            nic_binding.reset();
+            nic_binding.emplace(Started(stack.start_dhcp(nic, now)));
+        }
+
+        void Bind(const network_stack::configuration &configuration, stack_time now)
+        {
+            nic_binding.reset();
+            nic_binding.emplace(Started(stack.bind(nic, configuration, now)));
+        }
+
+        bool HasAddress()
+        {
+            const binding::configuration_result in_use = nic_binding->configuration();
+
+            CHECK_TRUE(in_use || (in_use.result_code() == BindingCode::NO_ADDRESS));
+
+            return in_use.has_value();
+        }
+
+        network_stack::configuration Configured()
+        {
+            const binding::configuration_result in_use = nic_binding->configuration();
+
+            CHECK_TRUE(in_use.has_value());
+
+            return in_use ? *in_use : network_stack::configuration();
+        }
+
+        network_stack::dhcp_status Dhcp()
+        {
+            const binding::dhcp_status_result status = nic_binding->dhcp();
+
+            CHECK_TRUE(status.has_value());
+
+            return status ? *status : network_stack::dhcp_status();
+        }
+
         //  DISCOVER, OFFER and REQUEST, then the ACK at 'now'.
 
         void Acknowledged(stack_time now, uint32_t seconds = 3600)
         {
             nic.taken = nic.count = 0;
-            CHECK_TRUE(stack.start_dhcp(nic, now));
+            StartDhcp(now);
             CHECK_TRUE(NextDatagram());
             const dhcp_message::parse_result message = dhcp_message::parse(sent.udp_->payload());
 
@@ -2575,6 +2617,35 @@ namespace
             nic.taken = nic.count;
 
             return bound;
+        }
+
+        //  A lease whose server's ARP entry has then expired, with the interface and the completions emptied; the time it
+        //      expired.
+
+        stack_time LeaseThenForgetTheServer()
+        {
+            const stack_time forgotten = Lease(At(0)) + arp_cache_test_access::LIFETIME + address_claim_test_access::ANNOUNCE_INTERVAL + 1ms;
+
+            stack.poll(forgotten);
+            nic.taken = nic.count;
+            take_completions(stack);
+
+            return forgotten;
+        }
+
+        ethernet_frame ServerAnswersArp()
+        {
+            return arp_packet{arp_packet_test_access::REPLY, {.sender_mac_address_ = SERVER_MAC,
+                                                              .sender_ip_address_ = SERVER,
+                                                              .target_mac_address_ = HOST_MAC,
+                                                              .target_ip_address_ = HOST}}
+                .to_frame();
+        }
+
+        void CheckReleased(control_block_id id)
+        {
+            check_only_completion(stack, id, completion_event::RELEASED);
+            CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(nic_binding->configuration().result_code()));
         }
 
         //  Whether a lookup of peer.tnic started now is answered from the cache.  Empties the interface.
@@ -2615,7 +2686,7 @@ namespace
             configuration.gateway_ip_address_ = SERVER;
             configuration.dns_server_ip_address_ = SERVER;
 
-            CHECK_TRUE(stack.bind(nic, configuration, At(0)));
+            Bind(configuration, At(0));
             stack.poll(Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL);
             nic.taken = nic.count = 0;
             Feed(ArpRequestFrame(SERVER), At(0));
@@ -2626,12 +2697,8 @@ namespace
 
     TEST(NetworkStackAddressingTests, DhcpBroadcastsFromNoAddressThenConfiguresTheLease)
     {
-        network_stack::configuration configuration;
-
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
-        CHECK_TRUE(stack.configured(nic).has_value());
-        configuration = stack.configured(nic).value();
-        CHECK_TRUE(configuration.ip_address_.is_unspecified());
+        StartDhcp(At(0));
+        CHECK_FALSE(HasAddress());
 
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(sent.destination_mac_ == ETHERNET_BROADCAST);
@@ -2650,7 +2717,7 @@ namespace
         take_completions(stack);
 
         Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, message->xid_), ipv4_address::broadcast()), At(20));
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+        CHECK_FALSE(HasAddress());
         check_no_completions(stack);
 
         const stack_time bound = Checked(At(20));
@@ -2676,20 +2743,15 @@ namespace
             CHECK_TRUE(arp->sender_address() == ((i < address_claim_test_access::PROBE_NUM) ? ipv4_address() : HOST));
         }
 
-        CHECK_TRUE(stack.configured(nic).has_value());
-        configuration = stack.configured(nic).value();
+        const network_stack::configuration configuration = Configured();
+
         CHECK_TRUE(configuration.ip_address_ == HOST);
         CHECK_EQUAL(24, configuration.prefix_length_);
         CHECK_TRUE(configuration.gateway_ip_address_ == SERVER);
         CHECK_TRUE(configuration.dns_server_ip_address_ == SERVER);
-        check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
+        check_only_completion(stack, nic_binding->id(), completion_event::ADDRESS_CHANGED);
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES));
-
-        network_stack::dhcp_status status;
-
-        CHECK_TRUE(stack.dhcp(nic).has_value());
-        status = stack.dhcp(nic).value();
-        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(status.state_));
+        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(Dhcp().state_));
         CHECK_EQUAL(bound + address_claim_test_access::ANNOUNCE_INTERVAL, stack.next_deadline());
         stack.poll(bound + address_claim_test_access::ANNOUNCE_INTERVAL);
         CHECK_EQUAL(address_claim_test_access::ANNOUNCE_NUM, stack.count(Counter::ARP_ANNOUNCEMENTS_SENT));
@@ -2717,16 +2779,16 @@ namespace
         CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::DECLINE), static_cast<int>(decline->type_));
         CHECK_TRUE(sent.source_.is_unspecified());
         CHECK_TRUE(sent.destination_.is_broadcast());
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+        CHECK_FALSE(HasAddress());
         check_no_completions(stack);
-        CHECK_EQUAL(1, stack.dhcp(nic)->statistics_.declines_);
+        CHECK_EQUAL(1, Dhcp().statistics_.declines_);
 
         for (stack_time at = At(1500); at < At(1500) + address_claim_test_access::MAX_CHECK_TIME; at += 100ms)
         {
             stack.poll(at);
         }
 
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+        CHECK_FALSE(HasAddress());
         CHECK_EQUAL(0, stack.count(Counter::ARP_ANNOUNCEMENTS_SENT));
         CHECK_EQUAL(0, stack.count(Counter::DHCP_LEASES));
     }
@@ -2745,7 +2807,7 @@ namespace
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED},
                               counter_change{Counter::ARP_ANNOUNCEMENTS_SENT}, counter_change{Counter::ARP_REPLIES_SENT});
         CHECK_EQUAL(announced + 1, stack.count(Counter::ARP_ANNOUNCEMENTS_SENT));
-        CHECK_TRUE(stack.configured(nic)->ip_address_ == HOST);
+        CHECK_TRUE(Configured().ip_address_ == HOST);
 
         //  DHCP gives the address up before the stack decides whether to reply, so only the DECLINE is sent.
 
@@ -2755,9 +2817,9 @@ namespace
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::ARP_RECEIVED},
                               counter_change{Counter::UDP_SENT}, counter_change{Counter::IP_SENT},
                               counter_change{Counter::DHCP_LEASES_LOST});
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+        CHECK_FALSE(HasAddress());
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES_LOST));
-        CHECK_EQUAL(1, stack.dhcp(nic)->statistics_.declines_);
+        CHECK_EQUAL(1, Dhcp().statistics_.declines_);
 
         CHECK_EQUAL(1, nic.Pending());
         CHECK_TRUE(NextDatagram());
@@ -2776,8 +2838,8 @@ namespace
         nic.link_up_count++;
         stack.poll(up);
 
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
-        CHECK_EQUAL(static_cast<int>(network_stack::address_state::CHECKING), static_cast<int>(*stack.address_status(nic)));
+        CHECK_FALSE(HasAddress());
+        CHECK_EQUAL(static_cast<int>(network_stack::address_state::CHECKING), static_cast<int>(*nic_binding->address_status()));
         CHECK_EQUAL(1, stack.count(Counter::ADDRESS_RECHECKS));
 
         //  The lease is confirmed with a broadcast REQUEST from no address, then its address checked.
@@ -2790,11 +2852,11 @@ namespace
 
         CHECK_TRUE(request.has_value());
         CHECK_TRUE(request->requested_ip_address_ == HOST);
-        CHECK_EQUAL(static_cast<int>(State::REBOOTING), static_cast<int>(stack.dhcp(nic)->state_));
+        CHECK_EQUAL(static_cast<int>(State::REBOOTING), static_cast<int>(Dhcp().state_));
 
         Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, request->xid_), ipv4_address::broadcast()), up);
         Checked(up);
-        CHECK_EQUAL(static_cast<int>(network_stack::address_state::IN_USE), static_cast<int>(*stack.address_status(nic)));
+        CHECK_EQUAL(static_cast<int>(network_stack::address_state::IN_USE), static_cast<int>(*nic_binding->address_status()));
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES));
         CHECK_EQUAL(0, stack.count(Counter::DHCP_LEASES_LOST));
         CHECK_EQUAL(2 * address_claim_test_access::PROBE_NUM, stack.count(Counter::ARP_PROBES_SENT));
@@ -2805,13 +2867,16 @@ namespace
         const stack_time bound = Lease(At(0));
 
         nic.link_up_count++;
-        CHECK_TRUE(stack.prepare_release(nic, bound + 60000ms));
-        CHECK_TRUE(stack.configured(nic)->ip_address_.is_unspecified());
+        stack.poll(bound + 60000ms);
+        CHECK_FALSE(HasAddress());
 
         const stack_time again = Lease(bound + 120000ms);
 
         nic.link_up_count++;
-        CHECK_TRUE(stack.unbind(nic, again + 60000ms));
+        stack.poll(again + 60000ms);
+        take_completions(stack);
+        CHECK_TRUE(nic_binding->begin_release(again + 60000ms).has_value());
+        CheckReleased(nic_binding->id());
 
         //  Only the REQUEST that asks to keep the lease, from no address.
 
@@ -2824,7 +2889,7 @@ namespace
     {
         auto check_address_changed = [&]()
         {
-            check_only_completion(stack, network_stack_test_access::binding_id(stack, 0), completion_event::ADDRESS_CHANGED);
+            check_only_completion(stack, nic_binding->id(), completion_event::ADDRESS_CHANGED);
         };
 
         //  LEASED.
@@ -2856,7 +2921,7 @@ namespace
 
         //  RENEWED at T1, with the server's MAC learned first so the request goes out.
 
-        const stack_time renewal = stack.dhcp(nic)->lease_.renew_;
+        const stack_time renewal = Dhcp().lease_.renew_;
 
         Feed(ArpRequestFrame(SERVER), renewal - 1ms);
         nic.taken = nic.count;
@@ -2884,7 +2949,7 @@ namespace
 
     TEST(NetworkStackAddressingTests, WithoutAnAddressOnlyBroadcastsAreTaken)
     {
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
         nic.taken = nic.count;
 
         const minstd::array<uint8_t, 4> payload = {1, 2, 3, 4};
@@ -2906,7 +2971,7 @@ namespace
         CHECK_EQUAL(0, stack.count(Counter::DHCP_LEASES));
     }
 
-    TEST(NetworkStackAddressingTests, LostLeaseUnconfiguresAndUnbindReleases)
+    TEST(NetworkStackAddressingTests, LostLeaseUnconfiguresAndReleasingSendsARelease)
     {
         Lease(At(0), 100);
 
@@ -2921,22 +2986,17 @@ namespace
         CHECK_TRUE(request.has_value());
         Feed(DhcpFrame(Reply(dhcp_message::message_type::NAK, request->xid_), ipv4_address::broadcast()), At(50010));
 
-        network_stack::configuration configuration;
-
-        CHECK_TRUE(stack.configured(nic).has_value());
-        configuration = stack.configured(nic).value();
-        CHECK_TRUE(configuration.ip_address_.is_unspecified());
+        CHECK_FALSE(HasAddress());
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES_LOST));
         uint32_t neighbours = 0;
 
-        stack.neighbours(nic)->for_each([&](const arp_cache::entry &) { neighbours++; });
+        nic_binding->neighbours()->for_each([&](const arp_cache::entry &) { neighbours++; });
         CHECK_EQUAL(0U, neighbours);
 
         const stack_time leased = Lease(At(60000));
 
-        CHECK_TRUE(stack.prepare_release(nic, leased + address_claim_test_access::ANNOUNCE_INTERVAL));
-        CHECK_EQUAL(0, nic.Pending());
-        CHECK_TRUE(stack.unbind(nic, leased + address_claim_test_access::ANNOUNCE_INTERVAL));
+        take_completions(stack);
+        CHECK_TRUE(nic_binding->begin_release(leased + address_claim_test_access::ANNOUNCE_INTERVAL).has_value());
         CHECK_TRUE(NextDatagram());
 
         const dhcp_message::parse_result release = dhcp_message::parse(sent.udp_->payload());
@@ -2944,7 +3004,7 @@ namespace
         CHECK_TRUE(release.has_value());
         CHECK_EQUAL(static_cast<int>(dhcp_message::message_type::RELEASE), static_cast<int>(release->type_));
         CHECK_TRUE(sent.destination_ == SERVER);
-        CHECK_FALSE(stack.configured(nic).has_value());
+        CheckReleased(nic_binding->id());
     }
 
     TEST(NetworkStackAddressingTests, AClientsUnicastsLeaveByItsOwnInterfaceToAServerOffTheSubnet)
@@ -2956,18 +3016,18 @@ namespace
         configuration.ip_address_ = ipv4_address(192, 168, 1, 50);
         configuration.prefix_length_ = 24;
         configuration.gateway_ip_address_ = ipv4_address(192, 168, 1, 1);
-        CHECK_TRUE(stack.bind(first_bound, configuration, At(0)));
+        const binding first_binding = Started(stack.bind(first_bound, configuration, At(0)));
 
         for (stack_time at = At(0); at <= At(0) + address_claim_test_access::MAX_CHECK_TIME + address_claim_test_access::ANNOUNCE_INTERVAL; at += 10ms)
         {
             stack.poll(at);
         }
 
-        CHECK_TRUE(stack.configured(first_bound)->ip_address_ == configuration.ip_address_);
+        CHECK_TRUE(first_binding.configuration()->ip_address_ == configuration.ip_address_);
 
         const stack_time start = At(10) + address_claim_test_access::MAX_CHECK_TIME + address_claim_test_access::ANNOUNCE_INTERVAL;
 
-        CHECK_TRUE(stack.start_dhcp(nic, start));
+        StartDhcp(start);
         CHECK_TRUE(NextDatagram());
 
         const dhcp_message::parse_result discover = dhcp_message::parse(sent.udp_->payload());
@@ -3014,8 +3074,7 @@ namespace
         CHECK_TRUE(sent.destination_ == far_server);
         CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
 
-        CHECK_TRUE(stack.prepare_release(nic, renewal));
-        CHECK_TRUE(stack.unbind(nic, renewal));
+        CHECK_TRUE(nic_binding->begin_release(renewal).has_value());
         CHECK_EQUAL(0, first_bound.Pending());
         CHECK_TRUE(NextDatagram());
 
@@ -3028,7 +3087,7 @@ namespace
 
     TEST(NetworkStackAddressingTests, ADhcpMessageWithNoRouteIsNotCountedAsSent)
     {
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
         CHECK_TRUE(NextDatagram());
         CHECK_EQUAL(1, stack.count(Counter::UDP_SENT));
 
@@ -3049,34 +3108,25 @@ namespace
 
         const counter_values before = counter_snapshot(stack);
 
-        stack.poll(stack.dhcp(nic)->lease_.renew_);
+        stack.poll(Dhcp().lease_.renew_);
         check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE});
     }
 
     TEST(NetworkStackAddressingTests, AReleaseFindsTheServerWithArpBeforeGoingOut)
     {
-        const stack_time forgotten = Lease(At(0)) + arp_cache_test_access::LIFETIME + address_claim_test_access::ANNOUNCE_INTERVAL + 1ms;
-
-        stack.poll(forgotten);
-        nic.taken = nic.count;
-
+        const stack_time forgotten = LeaseThenForgetTheServer();
         const uint64_t requests = stack.count(Counter::ARP_REQUESTS_SENT);
 
-        CHECK_FALSE(stack.prepare_release(nic, forgotten));
-        CHECK_FALSE(stack.prepare_release(nic, forgotten + 10ms));
+        CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
+        stack.poll(forgotten + 10ms);
         CHECK_EQUAL(requests + 1, stack.count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(1, nic.Pending());
+        CHECK_TRUE(Configured().ip_address_ == HOST);
+        check_no_completions(stack);
         nic.taken = nic.count;
 
-        Feed(arp_packet{arp_packet_test_access::REPLY, {.sender_mac_address_ = SERVER_MAC,
-                                            .sender_ip_address_ = SERVER,
-                                            .target_mac_address_ = HOST_MAC,
-                                            .target_ip_address_ = HOST}}
-                 .to_frame(),
-             forgotten + 20ms);
-
-        CHECK_TRUE(stack.prepare_release(nic, forgotten + 20ms));
-        CHECK_TRUE(stack.unbind(nic, forgotten + 20ms));
+        Feed(ServerAnswersArp(), forgotten + 20ms);
+        CheckReleased(nic_binding->id());
         CHECK_TRUE(NextDatagram());
 
         const dhcp_message::parse_result release = dhcp_message::parse(sent.udp_->payload());
@@ -3090,15 +3140,11 @@ namespace
 
     TEST(NetworkStackAddressingTests, AServerNobodyCanFindGetsNoReleaseAndTheInterfaceIsStillForgotten)
     {
-        const stack_time forgotten = Lease(At(0)) + arp_cache_test_access::LIFETIME + address_claim_test_access::ANNOUNCE_INTERVAL + 1ms;
-
-        stack.poll(forgotten);
-        nic.taken = nic.count;
-
+        const stack_time forgotten = LeaseThenForgetTheServer();
         const uint64_t requests = stack.count(Counter::ARP_REQUESTS_SENT);
         const uint64_t dropped = stack.count(Counter::HELD_FRAMES_DROPPED);
 
-        CHECK_FALSE(stack.prepare_release(nic, forgotten));
+        CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
 
         for (stack_time at = forgotten; at < forgotten + network_stack::MAX_RELEASE_WAIT; at += 10ms)
         {
@@ -3106,42 +3152,104 @@ namespace
         }
 
         CHECK_EQUAL(requests + arp_cache_test_access::MAX_REQUESTS, stack.count(Counter::ARP_REQUESTS_SENT));
+        check_no_completions(stack);
         nic.taken = nic.count;
 
-        CHECK_TRUE(stack.unbind(nic, forgotten + network_stack::MAX_RELEASE_WAIT));
+        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        CheckReleased(nic_binding->id());
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(dropped, stack.count(Counter::HELD_FRAMES_DROPPED));
-        CHECK_FALSE(stack.configured(nic).has_value());
     }
 
-    TEST(NetworkStackAddressingTests, AReleaseWithNothingToWaitForIsReadyAtOnce)
+    //  ARP was already looking for the server, so it gives up first.
+
+    TEST(NetworkStackAddressingTests, AReleaseWaitsItsWholeTimeEvenOnceArpGivesUp)
     {
-        CHECK_TRUE(stack.prepare_release(nic, At(0)));
+        const stack_time forgotten = LeaseThenForgetTheServer();
+        const stack_time released = forgotten + 500ms;
 
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        {
+            const echo unanswered = Started(stack.start_echo(SERVER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, forgotten));
+        }
+
+        CHECK_TRUE(nic_binding->begin_release(released).has_value());
+
+        for (stack_time at = released; at <= forgotten + network_stack::MAX_RELEASE_WAIT; at += 10ms)
+        {
+            stack.poll(at);
+        }
+
+        CHECK_EQUAL(1, stack.count(Counter::ARP_FAILURES));
+        check_no_completions(stack);
+        CHECK_EQUAL(released + network_stack::MAX_RELEASE_WAIT, stack.next_deadline());
+
+        stack.poll(released + network_stack::MAX_RELEASE_WAIT);
+        CheckReleased(nic_binding->id());
+    }
+
+    TEST(NetworkStackAddressingTests, AReleaseWithNothingToWaitForEndsAtOnce)
+    {
+        //  A static binding, and one still asking for a lease.
+
+        Configure();
+        take_completions(stack);
+        CHECK_TRUE(nic_binding->begin_release(At(0)).has_value());
+        CheckReleased(nic_binding->id());
+
+        StartDhcp(At(0));
         nic.taken = nic.count;
-        CHECK_TRUE(stack.prepare_release(nic, At(0)));
+        CHECK_TRUE(nic_binding->begin_release(At(0)).has_value());
+        CheckReleased(nic_binding->id());
         CHECK_EQUAL(0, nic.Pending());
 
-        const stack_time forgotten = Lease(At(0)) + arp_cache_test_access::LIFETIME + address_claim_test_access::ANNOUNCE_INTERVAL + 1ms;
+        //  A lease on a link that went down.
 
-        stack.poll(forgotten);
-        nic.taken = nic.count;
+        const stack_time forgotten = LeaseThenForgetTheServer();
+
         nic.link_is_up = false;
-        CHECK_TRUE(stack.prepare_release(nic, forgotten));
+        CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
+        CheckReleased(nic_binding->id());
         CHECK_EQUAL(0, nic.Pending());
+    }
+
+    TEST(NetworkStackAddressingTests, OnlyOneReleaseRunsAtOnce)
+    {
+        const stack_time forgotten = LeaseThenForgetTheServer();
+        const uint64_t requests = stack.count(Counter::ARP_REQUESTS_SENT);
+
+        CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
+        CHECK_EQUAL(static_cast<int>(BindingCode::RELEASING), static_cast<int>(nic_binding->begin_release(forgotten + 10ms).result_code()));
+        CHECK_EQUAL(requests + 1, stack.count(Counter::ARP_REQUESTS_SENT));
+        CHECK_TRUE(HasAddress());
+        check_no_completions(stack);
+    }
+
+    TEST(NetworkStackAddressingTests, ClosingABindingDuringItsReleaseSendsNothing)
+    {
+        const stack_time forgotten = LeaseThenForgetTheServer();
+
+        CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
+        nic.taken = nic.count;
+        nic_binding->close();
+
+        Feed(ServerAnswersArp(), forgotten + 20ms);
+        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        CHECK_EQUAL(0, nic.Pending());
+        check_no_completions(stack);
+
+        //  The interface bound again has no release.
+
+        StartDhcp(forgotten + network_stack::MAX_RELEASE_WAIT);
+        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        CHECK_TRUE(nic_binding->dhcp().has_value());
     }
 
     TEST(NetworkStackAddressingTests, StaticConfigurationStopsDhcp)
     {
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
         Configure();
 
-        network_stack::dhcp_status status;
-
-        CHECK_TRUE(stack.dhcp(nic).has_value());
-        status = stack.dhcp(nic).value();
-        CHECK_EQUAL(static_cast<int>(State::STOPPED), static_cast<int>(status.state_));
+        CHECK_EQUAL(static_cast<int>(BindingCode::NOT_DHCP), static_cast<int>(nic_binding->dhcp().result_code()));
         CHECK_EQUAL(At(0) + arp_cache_test_access::LIFETIME, stack.next_deadline());       //  the server's ARP entry, and no DHCP timer
 
         network_stack::configuration bad;
@@ -3149,7 +3257,7 @@ namespace
         bad.ip_address_ = HOST;
         bad.prefix_length_ = 24;
         bad.dns_server_ip_address_ = ipv4_address::broadcast();
-        CHECK_FALSE(stack.bind(nic, bad, At(0)));
+        CHECK_EQUAL(static_cast<int>(BindCode::BAD_DNS_SERVER), static_cast<int>(stack.bind(nic, bad, At(0)).result_code()));
     }
 
     TEST(NetworkStackAddressingTests, LookupQueriesTheServerThenAnswersFromTheCache)
@@ -3215,11 +3323,11 @@ namespace
         configuration.ip_address_ = ipv4_address(192, 168, 1, 50);
         configuration.prefix_length_ = 24;
         configuration.dns_server_ip_address_ = ipv4_address(192, 168, 1, 1);
-        CHECK_TRUE(stack.bind(second, configuration, up));
+        binding second_binding = Started(stack.bind(second, configuration, up));
 
         stack_time now = up;
 
-        while (stack.configured(second)->ip_address_.is_unspecified())
+        while (!second_binding.configuration())
         {
             now = stack.next_deadline();
             stack.poll(now);
@@ -3245,14 +3353,14 @@ namespace
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(before.status().state_));
         CHECK_FALSE(Started(stack.start_lookup("other.tnic", now)).status().cached_);
 
-        CHECK_TRUE(stack.unbind(second, now));
+        second_binding.close();
     }
 
     TEST(NetworkStackAddressingTests, ARenewalThatMovesUsForgetsCachedAnswers)
     {
         Lease(At(0));
 
-        const stack_time renewal = stack.dhcp(nic)->lease_.renew_;
+        const stack_time renewal = Dhcp().lease_.renew_;
 
         Feed(ArpRequestFrame(SERVER), renewal - 1ms);
         nic.taken = nic.count = 0;
@@ -3266,15 +3374,15 @@ namespace
 
         stack_time now = renewal;
 
-        while (stack.configured(nic)->ip_address_ == HOST)
+        while (!HasAddress() || (Configured().ip_address_ == HOST))
         {
             CHECK_TRUE(now <= renewal + address_claim_test_access::MAX_CHECK_TIME);
             now = stack.next_deadline();
             stack.poll(now);
         }
 
-        CHECK_TRUE(stack.configured(nic)->ip_address_ == OTHER);
-        CHECK_TRUE(stack.configured(nic)->dns_server_ip_address_ == SERVER);
+        CHECK_TRUE(Configured().ip_address_ == OTHER);
+        CHECK_TRUE(Configured().dns_server_ip_address_ == SERVER);
         CHECK_FALSE(IsCached(now));
     }
 
@@ -3305,7 +3413,7 @@ namespace
         network_stack::create_result owner = create_test_stack(key);
         FakeInterface nic;
 
-        CHECK_TRUE((*owner)->start_dhcp(nic, At(0)));
+        const binding bound = Started((*owner)->start_dhcp(nic, At(0)));
 
         return dhcp_message::parse(ParseSentUdp(*nic.Take())->udp_->payload())->xid_;
     }
@@ -3331,11 +3439,11 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
         configuration.dns_server_ip_address_ = SERVER;
-        CHECK_TRUE(stack.bind(nic, configuration, At(0)));
+        const binding bound = Started(stack.bind(nic, configuration, At(0)));
 
         stack_time now = At(0);
 
-        while (stack.configured(nic)->ip_address_.is_unspecified())
+        while (!bound.configuration())
         {
             now = stack.next_deadline();
             stack.poll(now);
@@ -3343,7 +3451,7 @@ namespace
 
         for (uint32_t i = 0; i < restarts; i++)
         {
-            CHECK_TRUE(stack.start_dhcp(other, now));
+            const binding restarted = Started(stack.start_dhcp(other, now));
         }
 
         stack.input(nic, ArpRequestFrame(SERVER), now);
@@ -3394,12 +3502,12 @@ namespace
 
     TEST(NetworkStackAddressingTests, EachStartOfDhcpHasNewTransactionIds)
     {
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
         CHECK_TRUE(NextDatagram());
 
         const uint32_t first = dhcp_message::parse(sent.udp_->payload())->xid_;
 
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(dhcp_message::parse(sent.udp_->payload())->xid_ != first);
     }
@@ -3446,7 +3554,7 @@ namespace
 
         //  Just before T1, so the redirect is still within its lifetime at the renewal.
 
-        const stack_time renewal = stack.dhcp(nic)->lease_.renew_;
+        const stack_time renewal = Dhcp().lease_.renew_;
 
         CHECK(announced < renewal);
         Feed(ipv4_datagram(ipv4_header::PROTOCOL_ICMP, SERVER_TO_HOST, 3, {.header_ = header.view(), .data_ = quoted.bytes()})
@@ -3464,7 +3572,7 @@ namespace
 
         ack.router_ip_address_ = new_router;
         Feed(DhcpFrame(ack, HOST), renewal);
-        CHECK_TRUE(stack.configured(nic)->gateway_ip_address_ == new_router);
+        CHECK_TRUE(Configured().gateway_ip_address_ == new_router);
         nic.taken = nic.count;
 
         const echo pinged = Started(stack.start_echo(far_host, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, renewal));
@@ -3491,7 +3599,6 @@ namespace
         CHECK_EQUAL(0, stack.count(Counter::ICMP_ERRORS_SENT));
         CHECK_EQUAL(0, nic.Pending());
 
-        CHECK_TRUE(stack.unbind(nic, bound + address_claim_test_access::ANNOUNCE_INTERVAL));
         Configure();
 
         before = counter_snapshot(stack);
@@ -3516,8 +3623,8 @@ namespace
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DHCP_SERVER_PORT, .destination_ = DHCP_CLIENT_PORT}, byte_view(payload)), announced);
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
                               counter_change{Counter::UDP_RECEIVED}, counter_change{Counter::DHCP_MALFORMED});
-        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(stack.dhcp(nic)->state_));
-        CHECK_TRUE(stack.configured(nic)->ip_address_ == HOST);
+        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(Dhcp().state_));
+        CHECK_TRUE(Configured().ip_address_ == HOST);
         CHECK_EQUAL(0, nic.Pending());
         check_no_completions(stack);
     }
@@ -3692,22 +3799,23 @@ namespace
         const ethernet_frame error = icmp_error_datagram_for({.source_ = SERVER, .destination_ = HOST}, 2, refused, request.bytes())
                                          .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC});
 
-        auto feed_error = [&](State state, stack_time at)
+        auto feed_error = [&](stack_time at)
         {
-            const network_stack::configuration configured = *stack.configured(nic);
+            const network_stack::configuration configured = Configured();
+            const binding::dhcp_status_result client = nic_binding->dhcp();
             const counter_values before = counter_snapshot(stack);
 
             take_completions(stack);
-
-            CHECK_EQUAL(static_cast<int>(state), static_cast<int>(stack.dhcp(nic)->state_));
 
             Feed(error, at);
             check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
                                   counter_change{Counter::ICMP_RECEIVED}, counter_change{Counter::ICMP_ERRORS_RECEIVED});
 
-            const network_stack::configuration after = *stack.configured(nic);
+            const network_stack::configuration after = Configured();
+            const binding::dhcp_status_result client_after = nic_binding->dhcp();
 
-            CHECK_EQUAL(static_cast<int>(state), static_cast<int>(stack.dhcp(nic)->state_));
+            CHECK_EQUAL(static_cast<int>(client.result_code()), static_cast<int>(client_after.result_code()));
+            CHECK_TRUE(!client || (client->state_ == client_after->state_));
             CHECK_TRUE(after.ip_address_ == HOST);
             CHECK_TRUE(after.ip_address_ == configured.ip_address_);
             CHECK_EQUAL(configured.prefix_length_, after.prefix_length_);
@@ -3719,11 +3827,12 @@ namespace
 
         const stack_time announced = Lease(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL;
 
-        feed_error(State::BOUND, announced);
+        CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(Dhcp().state_));
+        feed_error(announced);
 
-        CHECK_TRUE(stack.unbind(nic, announced));
         Configure();
-        feed_error(State::STOPPED, announced);
+        CHECK_EQUAL(static_cast<int>(BindingCode::NOT_DHCP), static_cast<int>(nic_binding->dhcp().result_code()));
+        feed_error(announced);
     }
 
     TEST(NetworkStackAddressingTests, AHeldQueryThatIsDroppedLeavesItsLookupWaiting)
@@ -3736,7 +3845,7 @@ namespace
         configuration.prefix_length_ = 24;
         configuration.dns_server_ip_address_ = OTHER;
 
-        CHECK_TRUE(stack.bind(nic, configuration, At(0)));
+        Bind(configuration, At(0));
 
         const stack_time start = Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL;
         const stack_time arp_gives_up = start + arp_cache_test_access::MAX_REQUESTS * arp_cache_test_access::RETRY_INTERVAL;
@@ -4031,8 +4140,7 @@ namespace
 
         CHECK_TRUE(slot.status().state_ != LookupState::CLOSED);
 
-        stack.unbind(nic, At(0));
-        CHECK_TRUE(stack.start_dhcp(nic, At(0)));
+        StartDhcp(At(0));
 
         nic.taken = nic.count - 1;
         CHECK_TRUE(NextDatagram());

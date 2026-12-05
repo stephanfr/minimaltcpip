@@ -20,11 +20,6 @@ namespace minimaltcpip
         static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
         static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
 
-        static control_block_id binding_id(const network_stack &stack, uint32_t binding)
-        {
-            return stack.binding_id(binding);
-        }
-
         static uint32_t owners(const network_stack &stack)
         {
             return stack.owners_;

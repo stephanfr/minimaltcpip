@@ -9,8 +9,8 @@
 #include <concepts>
 
 #include "network_stack.h"
+#include "port_number.h"
 #include "stack_time.h"
-#include "udp_port.h"
 
 namespace
 {
@@ -35,6 +35,12 @@ namespace
     static_assert(!minstd::convertible_to<int, udp_port>);
     static_assert(udp_port(65535).value() == 65535);
     static_assert(udp_port().value() == 0);
+
+    //  A UDP port and a TCP port are different types, so one can't be given for the other.
+
+    static_assert(!minstd::same_as<udp_port, tcp_port>);
+    static_assert(!minstd::convertible_to<udp_port, tcp_port> && !minstd::convertible_to<tcp_port, udp_port>);
+    static_assert(!minstd::constructible_from<tcp_port, udp_port>);
 
     //  A time is made from a duration on purpose; a number, an interval or a finer duration doesn't become one.
 

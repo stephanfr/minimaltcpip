@@ -16,7 +16,7 @@
 #include "ethernet.h"
 #include "ipv4.h"
 #include "network_stack_limits.h"
-#include "udp_port.h"
+#include "port_number.h"
 
 namespace minimaltcpip
 {

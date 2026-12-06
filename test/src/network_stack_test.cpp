@@ -48,6 +48,8 @@ namespace
     const mac_address PEER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
     const mac_address INTRUDER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x09);
 
+    constexpr uint8_t UNKNOWN_PROTOCOL = 253;                   //  reserved for experiments (RFC 3692)
+
     //  Records what the stack transmits.  A link device is all the stack needs.
 
     class FakeInterface : public link_device
@@ -1646,7 +1648,7 @@ namespace
         CHECK_EQUAL(1U, stack.count(Counter::IP_FRAGMENTS_DROPPED));
 
         frame_for_us();
-        edited.set(IP + 9, 6); //  TCP
+        edited.set(IP + 9, UNKNOWN_PROTOCOL);
         edited.reseal_ipv4();
         stack.input(nic, edited.frame(), At(0));
         CHECK_EQUAL(1U, stack.count(Counter::IP_UNKNOWN_PROTOCOLS));
@@ -2742,7 +2744,7 @@ namespace
 
         const counter_values before = counter_snapshot(stack);
 
-        stack.input(nic, ipv4_datagram(6, {.source_ = PEER, .destination_ = HOST}, 1, {.data_ = byte_view(data)}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
+        stack.input(nic, ipv4_datagram(UNKNOWN_PROTOCOL, {.source_ = PEER, .destination_ = HOST}, 1, {.data_ = byte_view(data)}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
                               counter_change{Counter::IP_UNKNOWN_PROTOCOLS}, counter_change{Counter::ICMP_ERRORS_SENT},
                               counter_change{Counter::IP_SENT});
@@ -2753,6 +2755,57 @@ namespace
         CHECK_TRUE(message.has_value());
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, message->type());
         CHECK_EQUAL(icmp_message::CODE_PROTOCOL_UNREACHABLE, message->code());
+    }
+
+    TEST(NetworkStackTests, ASegmentForNoConnectionIsAnsweredWithAReset)
+    {
+        const tcp_ports ports = {.source_ = tcp_port(40000), .destination_ = tcp_port(80)};
+        const link_addresses to_us = {.source_ = PEER_MAC, .destination_ = HOST_MAC};
+
+        LearnPeer();
+
+        //  From a host on the subnet, and from one beyond the gateway, which the RST goes back through.
+
+        for (const ipv4_address from : {PEER, REMOTE})
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            stack.input(nic, tcp_segment_for({.source_ = from, .destination_ = HOST}, 1, {.ports_ = ports, .sequence_ = tcp_sequence(1000), .control_ = {.syn_ = true}}, {})
+                                 .to_frame(to_us),
+                        now);
+            check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                                  counter_change{Counter::TCP_RECEIVED}, counter_change{Counter::TCP_RESETS_SENT}, counter_change{Counter::IP_SENT});
+
+            const FakeInterface::take_result sent = nic.Take();
+
+            CHECK_TRUE(sent.has_value());
+            CHECK_TRUE(ethernet_header::parse(sent->bytes())->destination() == PEER_MAC);
+
+            const ipv4_header::parse_result packet = ipv4_header::parse(*sent);
+            const tcp_segment::parse_result reset = tcp_segment::parse(*packet);
+
+            CHECK_TRUE(reset.has_value());
+            CHECK_TRUE(packet->source() == HOST);
+            CHECK_TRUE(packet->destination() == from);
+            CHECK_EQUAL(tcp_port(80), reset->source_port());
+            CHECK_EQUAL(tcp_port(40000), reset->destination_port());
+            CHECK_EQUAL(0U, reset->sequence().value());
+            CHECK_EQUAL(1001U, reset->acknowledgment().value());
+            CHECK_TRUE(reset->control() == (tcp_control{.ack_ = true, .rst_ = true}));
+            CHECK_EQUAL(0U, nic.Pending());
+        }
+    }
+
+    TEST(NetworkStackTests, NoResetGoesToANextHopNotYetKnown)
+    {
+        const counter_values before = counter_snapshot(stack);
+
+        stack.input(nic, tcp_segment_for({.source_ = PEER, .destination_ = HOST}, 1, {.ports_ = {.source_ = tcp_port(40000), .destination_ = tcp_port(80)}, .control_ = {.syn_ = true}}, {})
+                             .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}),
+                    now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::TCP_RECEIVED});
+        CHECK_EQUAL(0U, nic.Pending());
     }
 
     TEST(NetworkStackTests, NoErrorAnswersABroadcastAnErrorOrASourceThatIsNotOneHost)

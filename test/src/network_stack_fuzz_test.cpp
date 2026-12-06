@@ -13,7 +13,7 @@
 #include <array>
 #include <optional>
 
-//  Damaged frames for a stack with a static address and a DHCP lease, a socket, lookups and echoes.  Each frame answers
+//  Damaged frames for a stack with a static address and a DHCP lease, a socket, lookups and echoes, and TCP segments.  Each frame answers
 //      what the stack last sent, or quotes it, and is damaged before its checksums are computed, so it gets past the
 //      first checks and into every protocol.  The stack must not crash, read out of bounds or hang, and what it sends
 //      must stay well formed; the counters at the end show what was reached.
@@ -44,7 +44,7 @@ namespace
 
     //  Each counter that shows a protocol was reached, past its checksums, by what the fuzzer sends.
 
-    constexpr minstd::array<Counter, 29> REACHED = {{
+    constexpr minstd::array<Counter, 32> REACHED = {{
         Counter::UNKNOWN_ETHERTYPES,      Counter::ARP_RECEIVED,           Counter::ARP_MALFORMED,
         Counter::ARP_REPLIES_SENT,        Counter::ADDRESS_CONFLICTS,      Counter::ADDRESS_RECHECKS,
         Counter::IP_MALFORMED,            Counter::IP_FRAGMENTS_DROPPED,   Counter::IP_REASSEMBLED,
@@ -54,7 +54,8 @@ namespace
         Counter::ICMP_REDIRECTS_ACCEPTED, Counter::ICMP_REDIRECTS_IGNORED, Counter::UDP_RECEIVED,
         Counter::UDP_MALFORMED,           Counter::UDP_NO_PORT,            Counter::DHCP_MALFORMED,
         Counter::DHCP_LEASES,             Counter::DHCP_RENEWALS,          Counter::DNS_RESPONSES,
-        Counter::DNS_RESPONSES_IGNORED,   Counter::DNS_CACHE_HITS,
+        Counter::DNS_RESPONSES_IGNORED,   Counter::DNS_CACHE_HITS,         Counter::TCP_RECEIVED,
+        Counter::TCP_MALFORMED,           Counter::TCP_RESETS_SENT,
     }};
 
     //  xorshift64 from a fixed seed: the same frames on every run.
@@ -307,6 +308,47 @@ namespace
 
             FeedLan(udp_datagram_for(endpoints, 1, ports, payload.bytes())
                         .to_frame({.source_ = PEER_MAC, .destination_ = destination == HOST ? HOST_MAC : ETHERNET_BROADCAST}));
+        }
+
+        //  A segment of any kind, sometimes from a forged source or to a broadcast.  Nothing listens, so each that parses
+        //      is answered with a RST unless it is one.
+
+        void Tcp()
+        {
+            byte_editor<ipv4_datagram::MAX_CONTENTS> segment;
+            const size_t options = dice_.OneIn(4) ? 4 * (1 + dice_.Below(10)) : 0;
+            const size_t header_length = tcp_segment::HEADER_SIZE + options;
+            const size_t length = dice_.OneIn(8) ? dice_.Below(tcp_segment::MAX_PAYLOAD - options + 1) : dice_.Below(200);
+            constexpr uint8_t CONTROLS[] = {0x02, 0x10, 0x04, 0x11, 0x12, 0x18};      //  SYN, ACK, RST, FIN+ACK, SYN+ACK, PSH+ACK
+
+            FillRandom(segment, 0, header_length + length);
+            segment.set(12, static_cast<uint8_t>((header_length / 4) << 4));
+            segment.set(13, dice_.OneIn(4) ? dice_.Byte() : CONTROLS[dice_.Below(sizeof(CONTROLS))]);
+
+            //  Half the options are an MSS padded with no-operations; the rest are random.
+
+            if ((options > 0) && dice_.OneIn(2))
+            {
+                segment.set(tcp_segment::HEADER_SIZE, 2);
+                segment.set(tcp_segment::HEADER_SIZE + 1, 4);
+
+                for (size_t at = tcp_segment::HEADER_SIZE + 4; at < header_length; at++)
+                {
+                    segment.set(at, 1);
+                }
+            }
+
+            segment.set_length(header_length + length);
+            Damage(segment);
+
+            const bool broadcast = dice_.OneIn(8);
+            const ipv4_endpoints endpoints = {.source_ = dice_.OneIn(8) ? Anywhere() : PEER, .destination_ = broadcast ? HOST.subnet_broadcast(24) : HOST};
+
+            segment.set_be16(16, 0);
+            segment.set_be16(16, checksum_finish(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_TCP, segment.length()), segment.bytes())));
+
+            FeedLan(ipv4_datagram(ipv4_header::PROTOCOL_TCP, endpoints, 5, {.header_ = segment.bytes()})
+                        .to_frame({.source_ = PEER_MAC, .destination_ = broadcast ? ETHERNET_BROADCAST : HOST_MAC}));
         }
 
         //  The stack's latest query, answered with records of any kind.
@@ -751,6 +793,16 @@ namespace
                 return;
             }
 
+            if (ip->protocol() == ipv4_header::PROTOCOL_TCP)
+            {
+                const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+
+                CHECK_TRUE(segment.has_value());
+                CHECK_TRUE(segment->control().rst_);
+                CHECK_TRUE(segment->payload().empty());
+                return;
+            }
+
             CHECK_EQUAL(ipv4_header::PROTOCOL_UDP, ip->protocol());
 
             const udp_datagram::parse_result datagram = udp_datagram::parse(*ip);
@@ -819,7 +871,7 @@ namespace
 
         void Round()
         {
-            switch (dice_.Below(8))
+            switch (dice_.Below(9))
             {
             case 0:
                 Udp();
@@ -839,6 +891,9 @@ namespace
                 break;
             case 6:
                 Arp();
+                break;
+            case 7:
+                Tcp();
                 break;
             default:
                 Raw();

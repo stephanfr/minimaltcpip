@@ -8,8 +8,8 @@
 
 #include <stdint.h>
 
+#include "port_number.h"
 #include "stack_time.h"
-#include "udp_port.h"
 
 //  Times and ports compare with CHECK_EQUAL, and a failure shows them.
 
@@ -23,7 +23,8 @@ inline SimpleString StringFrom(const minimaltcpip::stack_time &time)
     return StringFrom(time.time_since_epoch());
 }
 
-inline SimpleString StringFrom(const minimaltcpip::udp_port &port)
+template <uint8_t PROTOCOL>
+inline SimpleString StringFrom(const minimaltcpip::port_number<PROTOCOL> &port)
 {
     return StringFrom(static_cast<unsigned>(port.value()));
 }

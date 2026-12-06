@@ -496,6 +496,13 @@ namespace minimaltcpip
                                                  const immediate_reply&        reply,
                                                  stack_time                    now );
 
+		//  Only to a next hop whose hardware address is known, as for an ICMP error: a forged source must not cost an
+		//      ARP exchange.
+
+		void                         send_tcp_reset( uint32_t                      binding,
+                                                     const immediate_reply&        reset,
+                                                     stack_time                    now );
+
 		void                         observe_arp( uint32_t                 binding,
                                                   const arp_packet&        packet,
                                                   stack_time               now );

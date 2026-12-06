@@ -12,7 +12,8 @@
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
-#include "udp_port.h"
+#include "port_number.h"
+#include "tcp.h"
 
 namespace minimaltcpip
 {
@@ -142,8 +143,8 @@ namespace minimaltcpip
     ipv4_datagram icmp_error_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_error_fields &error,
                                           byte_view quote) noexcept;
 
-    //  What an error message quotes: the original datagram's addresses and, for an echo, its identifier and sequence, or
-    //      for UDP, its ports.
+    //  What an error message quotes: the original datagram's addresses and, for an echo, its identifier and sequence, for
+    //      UDP, its ports, or for TCP, its ports and sequence number.
 
     class icmp_quote
     {
@@ -203,6 +204,23 @@ namespace minimaltcpip
             return destination_port_;
         }
 
+        //  Port 0 and sequence 0 unless the datagram was TCP.
+
+        tcp_port tcp_source_port() const noexcept
+        {
+            return tcp_source_port_;
+        }
+
+        tcp_port tcp_destination_port() const noexcept
+        {
+            return tcp_destination_port_;
+        }
+
+        tcp_sequence tcp_sequence_number() const noexcept
+        {
+            return tcp_sequence_number_;
+        }
+
         uint16_t identifier() const noexcept
         {
             return identifier_;
@@ -225,5 +243,8 @@ namespace minimaltcpip
         uint16_t sequence_ = 0;
         udp_port source_port_;
         udp_port destination_port_;
+        tcp_port tcp_source_port_;
+        tcp_port tcp_destination_port_;
+        tcp_sequence tcp_sequence_number_;
     };
 } // namespace minimaltcpip

@@ -18,6 +18,7 @@
 #include "ipv4.h"
 #include "network_stack_limits.h"
 #include "stack_counters.h"
+#include "tcp.h"
 #include "udp.h"
 
 namespace minimaltcpip
@@ -72,6 +73,7 @@ namespace minimaltcpip
             ECHO_REPLY = 0,
             ICMP_ERROR,
             ARP_REPLY,
+            TCP_RESET,
         };
 
         static immediate_reply      echo_reply( const ipv4_header           &packet,
@@ -84,12 +86,18 @@ namespace minimaltcpip
 
         static immediate_reply      arp_reply( const arp_packet             &request ) noexcept;
 
+        //  The RST RFC 9293 3.10.7.1 answers a segment with when no connection takes it.  Not for a RST, which is never
+        //      answered.
+
+        static immediate_reply      tcp_reset( const ipv4_header            &packet,
+                                               const tcp_segment            &segment ) noexcept;
+
         reply_kind kind() const noexcept
         {
             return kind_;
         }
 
-        //  ECHO_REPLY
+        //  ECHO_REPLY and TCP_RESET
 
         const ipv4_endpoints &addresses() const noexcept
         {
@@ -131,6 +139,13 @@ namespace minimaltcpip
             return target_;
         }
 
+        //  TCP_RESET
+
+        const tcp_segment_fields &segment() const noexcept
+        {
+            return segment_;
+        }
+
     private:
 
         reply_kind               kind_;
@@ -140,6 +155,7 @@ namespace minimaltcpip
         byte_view                data_;
         mac_address              target_hardware_;
         ipv4_address             target_;
+        tcp_segment_fields       segment_{};
 
         explicit immediate_reply( reply_kind kind ) noexcept
             : kind_(kind)
@@ -329,6 +345,10 @@ namespace minimaltcpip
                                                          counter_set                counts ) noexcept;
 
         static classification       classify_udp( const classify_context            &context,
+                                                  const ipv4_header                 &packet,
+                                                  counter_set                       counts ) noexcept;
+
+        static classification       classify_tcp( const classify_context            &context,
                                                   const ipv4_header                 &packet,
                                                   counter_set                       counts ) noexcept;
 

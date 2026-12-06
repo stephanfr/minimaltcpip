@@ -13,6 +13,7 @@
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
+#include "tcp.h"
 #include "udp.h"
 
 #include <array>
@@ -969,5 +970,40 @@ namespace
         CHECK_PARSE_ERROR(icmp_quote::parse_result_code::NOT_IPV4, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
         quoted[0] = 0x44;
         CHECK_PARSE_ERROR(icmp_quote::parse_result_code::BAD_HEADER_LENGTH, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
+    }
+
+    TEST(IcmpTests, QuoteNamesTheTcpSegmentThatFailed)
+    {
+        ethernet_frame error;
+        const ipv4_datagram original = tcp_segment_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                       {.ports_ = {.source_ = tcp_port(49152), .destination_ = tcp_port(443)},
+                                                        .sequence_ = tcp_sequence(0xDEADBEEF),
+                                                        .control_ = {.syn_ = true}},
+                                                       {});
+
+        //  Only the 8 bytes a router must quote.
+
+        const icmp_quote::parse_result quote = icmp_quote::parse(ErrorQuoting(error, original.bytes().first(ipv4_header::SIZE + 8)));
+
+        CHECK_TRUE(quote.has_value());
+        CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, quote->protocol());
+        CHECK_EQUAL(tcp_port(49152), quote->tcp_source_port());
+        CHECK_EQUAL(tcp_port(443), quote->tcp_destination_port());
+        CHECK_EQUAL(0xDEADBEEFU, quote->tcp_sequence_number().value());
+        CHECK_EQUAL(udp_port(), quote->source_port());
+        CHECK_EQUAL(udp_port(), quote->destination_port());
+        CHECK_FALSE(quote->echo_request());
+
+        //  And none of it for UDP.
+
+        const ipv4_datagram datagram = udp_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                        {.source_ = udp_port(49152), .destination_ = udp_port(53)}, {});
+        const icmp_quote::parse_result udp_quote = icmp_quote::parse(ErrorQuoting(error, datagram.bytes().first(ipv4_header::SIZE + 8)));
+
+        CHECK_TRUE(udp_quote.has_value());
+        CHECK_EQUAL(udp_port(49152), udp_quote->source_port());
+        CHECK_EQUAL(tcp_port(), udp_quote->tcp_source_port());
+        CHECK_EQUAL(tcp_port(), udp_quote->tcp_destination_port());
+        CHECK_EQUAL(0U, udp_quote->tcp_sequence_number().value());
     }
 } // namespace

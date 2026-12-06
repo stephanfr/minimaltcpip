@@ -17,9 +17,9 @@
 #include "icmp_echo.h"
 #include "interface_configuration.h"
 #include "net_bytes.h"
+#include "port_number.h"
 #include "stack_time.h"
 #include "udp.h"
-#include "udp_port.h"
 #include "udp_socket_block.h"
 
 namespace minimaltcpip

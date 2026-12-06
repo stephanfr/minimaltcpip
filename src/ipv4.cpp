@@ -97,6 +97,19 @@ namespace minimaltcpip
         bytes_.append(data);
     }
 
+    uint32_t ipv4_pseudo_header_sum(const ipv4_endpoints &endpoints, uint8_t protocol, size_t length) noexcept
+    {
+        byte_buffer<12> pseudo;
+
+        pseudo.append_be32(endpoints.source_.value());
+        pseudo.append_be32(endpoints.destination_.value());
+        pseudo.append(0);
+        pseudo.append(protocol);
+        pseudo.append_be16(static_cast<uint16_t>(length));
+
+        return checksum_add(0, pseudo.view());
+    }
+
     ethernet_frame ipv4_datagram::to_frame(const link_addresses &link) const noexcept
     {
         return ethernet_frame(link, ethernet_header::ETHERTYPE_IPV4, bytes());

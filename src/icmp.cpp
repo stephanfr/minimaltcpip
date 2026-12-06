@@ -136,6 +136,15 @@ namespace minimaltcpip
         quote.source_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? udp_port(carried.be16(0)) : udp_port();
         quote.destination_port_ = (quote.protocol_ == ipv4_header::PROTOCOL_UDP) ? udp_port(carried.be16(2)) : udp_port();
 
+        //  The 8 bytes a quote must carry hold TCP's ports and sequence number, but not its acknowledgment number.
+
+        if (quote.protocol_ == ipv4_header::PROTOCOL_TCP)
+        {
+            quote.tcp_source_port_ = tcp_port(carried.be16(0));
+            quote.tcp_destination_port_ = tcp_port(carried.be16(2));
+            quote.tcp_sequence_number_ = tcp_sequence(carried.be32(4));
+        }
+
         return quote;
     }
 

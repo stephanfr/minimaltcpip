@@ -537,7 +537,31 @@ namespace minimaltcpip
         case immediate_reply::reply_kind::ARP_REPLY:
             output_.send_arp_reply(index, reply.target_hardware(), reply.target());
             break;
+
+        case immediate_reply::reply_kind::TCP_RESET:
+            send_tcp_reset(index, reply, now);
+            break;
         }
+    }
+
+    void network_stack::send_tcp_reset(uint32_t index, const immediate_reply &reset, stack_time now)
+    {
+        const route_result way = output_.route_from(index, reset.addresses().destination_);
+
+        if (!way)
+        {
+            increment(counter::IP_NO_ROUTE);
+            return;
+        }
+
+        if (!output_.hop_is_known(*way, now))
+        {
+            return;
+        }
+
+        increment(counter::TCP_RESETS_SENT);
+        (void)output_.send(*way, tcp_segment_for(reset.addresses(), output_.next_identification(), reset.segment(), byte_view()), now,
+                           ipv4_output::NO_OWNER);      //  the peer tries again, or gives up
     }
 
     //  The DHCP client and the address claim see the packet first.  Either can give up the address, which is why

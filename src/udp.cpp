@@ -8,24 +8,6 @@
 
 namespace minimaltcpip
 {
-    namespace
-    {
-        //  The sum of the pseudo-header: addresses, protocol and UDP length.
-
-        uint32_t pseudo_header_sum(ipv4_address source, ipv4_address destination, size_t udp_length)
-        {
-            byte_buffer<12> pseudo;
-
-            pseudo.append_be32(source.value());
-            pseudo.append_be32(destination.value());
-            pseudo.append(0);
-            pseudo.append(ipv4_header::PROTOCOL_UDP);
-            pseudo.append_be16(static_cast<uint16_t>(udp_length));
-
-            return checksum_add(0, pseudo.view());
-        }
-    } // namespace
-
     udp_datagram::parse_result udp_datagram::parse(const ipv4_header &packet) noexcept
     {
         const byte_view data = packet.payload();
@@ -50,7 +32,9 @@ namespace minimaltcpip
         //  A zero checksum means the sender computed none.
 
         if ((data.be16(6) != 0) &&
-            (checksum_finish(checksum_add(pseudo_header_sum(packet.source(), packet.destination(), udp_length), data.first(udp_length))) != 0))
+            (checksum_finish(checksum_add(ipv4_pseudo_header_sum({.source_ = packet.source(), .destination_ = packet.destination()},
+                                                                 ipv4_header::PROTOCOL_UDP, udp_length),
+                                          data.first(udp_length))) != 0))
         {
             return minstd::unexpected(parse_result_code::BAD_CHECKSUM);
         }
@@ -97,7 +81,7 @@ namespace minimaltcpip
 
         //  The header is of even length, so the payload's sum carries on from it.
 
-        const uint32_t sum = checksum_add(checksum_add(pseudo_header_sum(endpoints.source_, endpoints.destination_, udp_length), header.view()), payload);
+        const uint32_t sum = checksum_add(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_UDP, udp_length), header.view()), payload);
         const uint16_t checksum = checksum_finish(sum);
 
         //  A computed 0 goes out as all ones: 0 would say there is no checksum.

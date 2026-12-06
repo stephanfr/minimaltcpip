@@ -26,6 +26,7 @@ namespace minimaltcpip
         static constexpr size_t MAX_SIZE = 60;
 
         static constexpr uint8_t PROTOCOL_ICMP = 1;
+        static constexpr uint8_t PROTOCOL_TCP = 6;
         static constexpr uint8_t PROTOCOL_UDP = 17;
 
         static constexpr uint8_t DEFAULT_TTL = network_stack_limits::IPV4_DEFAULT_TTL;
@@ -154,6 +155,11 @@ namespace minimaltcpip
         ipv4_address source_;
         ipv4_address destination_;
     };
+
+    //  The checksum sum of the pseudo-header UDP and TCP checksums cover: the addresses, the protocol, and the length of
+    //      what the protocol carries, its header included.
+
+    uint32_t ipv4_pseudo_header_sum(const ipv4_endpoints &endpoints, uint8_t protocol, size_t length) noexcept;
 
     //  What a datagram carries after its IPv4 header: a transport header built apart from its data, then the data.
     //      Either may be empty.

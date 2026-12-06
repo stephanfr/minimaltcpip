@@ -25,7 +25,7 @@
 #include "ipv4_address.h"
 #include "mac_address.h"
 #include "net_bytes.h"
-#include "udp_port.h"
+#include "port_number.h"
 
 //  What the stack's calls take, return and report
 
@@ -44,4 +44,5 @@
 #include "ethernet.h"
 #include "icmp.h"
 #include "ipv4.h"
+#include "tcp.h"
 #include "udp.h"

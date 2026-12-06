@@ -38,6 +38,8 @@ namespace
 
     constexpr minstd::array<uint8_t, 12> DATA = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
+    constexpr uint8_t UNKNOWN_PROTOCOL = 253;                   //  reserved for experiments (RFC 3692)
+
     interface_configurations Configurations()
     {
         interface_configurations configurations;
@@ -108,6 +110,35 @@ namespace
         return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, PEER_TO_HOST, 7, {.header_ = header.view(), .data_ = data}).to_frame(TO_US);
     }
 
+    const tcp_ports TO_PORT_80 = {.source_ = tcp_port(40000), .destination_ = tcp_port(80)};
+
+    ethernet_frame TcpFrame(const tcp_segment_fields &fields, byte_view data = {}, const ipv4_endpoints &endpoints = PEER_TO_HOST,
+                            const link_addresses &link = TO_US)
+    {
+        return tcp_segment_for(endpoints, 7, fields, data).to_frame(link);
+    }
+
+    //  A copy of the RST a segment was answered with, from HOST to PEER and from port 80 to port 40000.
+
+    tcp_segment_fields CheckReset(const classification &decided)
+    {
+        CheckDisposition(disposition::REPLY, decided);
+        CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED);
+        CHECK_TRUE(decided.reply_now().has_value());
+        CHECK_EQUAL(static_cast<int>(ReplyKind::TCP_RESET), static_cast<int>(decided.reply_now()->kind()));
+        CHECK_TRUE(decided.reply_now()->addresses().source_ == HOST);
+        CHECK_TRUE(decided.reply_now()->addresses().destination_ == PEER);
+
+        const tcp_segment_fields &reset = decided.reply_now()->segment();
+
+        CHECK_EQUAL(tcp_port(80), reset.ports_.source_);
+        CHECK_EQUAL(tcp_port(40000), reset.ports_.destination_);
+        CHECK_EQUAL(0, reset.window_);
+        CHECK_FALSE(reset.mss_.has_value());
+
+        return reset;
+    }
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(FrameClassifierLinkTests)
@@ -143,6 +174,11 @@ namespace
     };
 
     TEST_GROUP(FrameClassifierUdpTests)
+    {
+        const classify_context context = ContextWithMtu(MTU);
+    };
+
+    TEST_GROUP(FrameClassifierTcpTests)
     {
         const classify_context context = ContextWithMtu(MTU);
     };
@@ -411,7 +447,7 @@ namespace
 
     TEST(FrameClassifierIpv4Tests, AnUnknownProtocolIsAnsweredWithProtocolUnreachable)
     {
-        const ipv4_datagram datagram(6, PEER_TO_HOST, 7, {.data_ = byte_view(DATA)});
+        const ipv4_datagram datagram(UNKNOWN_PROTOCOL, PEER_TO_HOST, 7, {.data_ = byte_view(DATA)});
         const ethernet_frame frame = datagram.to_frame(TO_US);
         const classification decided = frame_classifier::classify_ipv4(context, frame, false);
 
@@ -633,6 +669,94 @@ namespace
 
         CheckDisposition(disposition::DISPATCH, decided);
         CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), OTHER_BINDING));
+    }
+
+    TEST(FrameClassifierTcpTests, AMalformedSegmentIsDropped)
+    {
+        frame_editor edited(TcpFrame({.ports_ = TO_PORT_80, .control_ = {.syn_ = true}}));
+
+        edited.flip(frame_editor::IP + ipv4_header::SIZE + 4, 0x01);         //  the sequence number the checksum covers
+
+        const classification decided = frame_classifier::classify_ipv4(context, edited.frame(), false);
+
+        CheckDropped(decided);
+        CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED, Counter::TCP_MALFORMED);
+    }
+
+    TEST(FrameClassifierTcpTests, ASegmentWithAnAckIsResetAtTheNumberItAcknowledged)
+    {
+        const ethernet_frame frame =
+            TcpFrame({.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(500), .acknowledgment_ = tcp_sequence(0xFFFFFFFF), .control_ = {.ack_ = true, .fin_ = true}},
+                     byte_view(DATA));
+        const tcp_segment_fields reset = CheckReset(frame_classifier::classify_ipv4(context, frame, false));
+
+        CHECK_EQUAL(0xFFFFFFFFU, reset.sequence_.value());
+        CHECK_TRUE(reset.control_ == tcp_control{.rst_ = true});
+    }
+
+    TEST(FrameClassifierTcpTests, ASegmentWithoutAnAckIsAcknowledgedWhole)
+    {
+        //  SEG.LEN counts the data, and one each for SYN and FIN, and the acknowledgment wraps.
+
+        const struct
+        {
+            tcp_segment_fields fields_;
+            byte_view data_;
+            uint32_t acknowledged_;
+        } cases[] = {
+            {{.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(1000), .control_ = {.syn_ = true}, .mss_ = 1460}, {}, 1001},
+            {{.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(5000)}, byte_view(DATA), 5000 + DATA.size()},
+            {{.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(5000), .control_ = {.fin_ = true}}, byte_view(DATA), 5000 + DATA.size() + 1},
+            {{.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(0xFFFFFFFF), .control_ = {.syn_ = true, .fin_ = true}}, {}, 1},
+            {{.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(77)}, {}, 77},
+        };
+
+        for (const auto &segment : cases)
+        {
+            const tcp_segment_fields reset = CheckReset(frame_classifier::classify_ipv4(context, TcpFrame(segment.fields_, segment.data_), false));
+
+            CHECK_EQUAL(0U, reset.sequence_.value());
+            CHECK_EQUAL(segment.acknowledged_, reset.acknowledgment_.value());
+            CHECK_TRUE(reset.control_ == (tcp_control{.ack_ = true, .rst_ = true}));
+        }
+    }
+
+    TEST(FrameClassifierTcpTests, AResetIsNeverAnswered)
+    {
+        for (const tcp_control control : {tcp_control{.rst_ = true}, tcp_control{.ack_ = true, .rst_ = true}, tcp_control{.rst_ = true, .syn_ = true}})
+        {
+            const classification decided = frame_classifier::classify_ipv4(context, TcpFrame({.ports_ = TO_PORT_80, .control_ = control}), false);
+
+            CheckDropped(decided);
+            CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED);
+        }
+    }
+
+    TEST(FrameClassifierTcpTests, ASegmentSentToABroadcastIsDropped)
+    {
+        const tcp_segment_fields syn = {.ports_ = TO_PORT_80, .control_ = {.syn_ = true}};
+
+        for (const ipv4_address broadcast : {HOST_SUBNET_BROADCAST, ipv4_address::broadcast()})
+        {
+            const classification decided =
+                frame_classifier::classify_ipv4(context, TcpFrame(syn, {}, {.source_ = PEER, .destination_ = broadcast}, TO_ALL), true);
+
+            CheckDropped(decided);
+            CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED);
+        }
+    }
+
+    TEST(FrameClassifierTcpTests, AnAcceptedDatagramIsClassifiedWithoutCountingItAgain)
+    {
+        const ethernet_frame frame = TcpFrame({.ports_ = TO_PORT_80, .control_ = {.syn_ = true}});
+        const ipv4_header::parse_result header = ipv4_header::parse(frame);
+
+        CHECK_TRUE(header.has_value());
+
+        const classification decided = frame_classifier::classify_datagram(context, *header);
+
+        CheckDisposition(disposition::REPLY, decided);
+        CheckCounts(decided.counts(), Counter::TCP_RECEIVED);
     }
 
     TEST(FrameClassifierPurityTests, TheSameFrameIsAlwaysClassifiedTheSame)

@@ -47,6 +47,27 @@ namespace minimaltcpip
         return reply;
     }
 
+    //  It takes the segment's acknowledgment number if it has one, else acknowledges all of it.
+
+    immediate_reply immediate_reply::tcp_reset(const ipv4_header &packet, const tcp_segment &segment) noexcept
+    {
+        immediate_reply reply(reply_kind::TCP_RESET);
+        const tcp_ports ports = {.source_ = segment.destination_port(), .destination_ = segment.source_port()};
+
+        reply.addresses_ = {.source_ = packet.destination(), .destination_ = packet.source()};
+
+        if (segment.control().ack_)
+        {
+            reply.segment_ = {.ports_ = ports, .sequence_ = segment.acknowledgment(), .control_ = {.rst_ = true}};
+        }
+        else
+        {
+            reply.segment_ = {.ports_ = ports, .acknowledgment_ = segment.sequence() + segment.length(), .control_ = {.ack_ = true, .rst_ = true}};
+        }
+
+        return reply;
+    }
+
     //
     //  Factories for creating immutable classifications for different conditions follow:
     //
@@ -208,6 +229,9 @@ namespace minimaltcpip
         case ipv4_header::PROTOCOL_UDP:
             return classify_udp(context, packet, counts);
 
+        case ipv4_header::PROTOCOL_TCP:
+            return classify_tcp(context, packet, counts);
+
         default:
             return classification::reply(counts.add(stack_counters::IP_UNKNOWN_PROTOCOLS),
                                          unreachable(packet, icmp_message::CODE_PROTOCOL_UNREACHABLE));
@@ -308,6 +332,29 @@ namespace minimaltcpip
 
         return classification::dispatch_udp(counts, context.binding_, packet, *datagram,
                                             unreachable(packet, icmp_message::CODE_PORT_UNREACHABLE));
+    }
+
+    //  No connection takes a segment, so each is answered as RFC 9293 3.10.7.1 says for the CLOSED state.
+
+    classification frame_classifier::classify_tcp(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
+    {
+        const tcp_segment::parse_result segment = tcp_segment::parse(packet);
+
+        counts.add(stack_counters::TCP_RECEIVED);
+
+        if (!segment)
+        {
+            return classification::drop(counts.add(stack_counters::TCP_MALFORMED));
+        }
+
+        //  A segment sent to a broadcast is dropped (RFC 9293 MUST-57), and a RST is never answered.
+
+        if ((packet.destination() != context.ours().ip_address_) || segment->control().rst_)
+        {
+            return classification::drop(counts);
+        }
+
+        return classification::reply(counts, immediate_reply::tcp_reset(packet, *segment));
     }
 
     //

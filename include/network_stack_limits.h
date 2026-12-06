@@ -56,6 +56,15 @@ namespace minimaltcpip::network_stack_limits
     //  TCP
 
     inline constexpr size_t   MAX_TCP_READ = 2048;               //  the most one receive() returns
+    inline constexpr size_t   TCP_SEND_BUFFER = 16384;           //  each connection's
+    inline constexpr size_t   TCP_RECEIVE_BUFFER = 16384;        //  each connection's: the most window it offers
+    inline constexpr milliseconds TCP_CHALLENGE_ACK_INTERVAL{100};   //  the least time between a connection's challenge ACKs
+    inline constexpr milliseconds TCP_TIME_WAIT{60000};          //  2 MSL, with an MSL of 30 s
+    inline constexpr milliseconds TCP_MIN_RTO{1000};             //  RFC 6298 2.4
+    inline constexpr milliseconds TCP_MAX_RTO{60000};            //  RFC 6298 2.5
+    inline constexpr uint32_t TCP_R1 = 3;                        //  retransmissions of a segment before the application hears
+    inline constexpr milliseconds TCP_R2{100000};                //  a connection's default for giving up (RFC 9293 3.8.3)
+    inline constexpr milliseconds TCP_SYN_R2{180000};            //  the least for a SYN: RFC 9293 MUST-23
 
     //  DNS
 

@@ -1,0 +1,1611 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#include "cpputest_support.h"
+
+#include "control_block_test_support.h"
+#include "ipv4.h"
+#include "network_stack_limits.h"
+#include "tcp.h"
+#include "tcp_connection_block.h"
+
+namespace
+{
+    using namespace minimaltcpip;
+
+    using Counter = stack_counters;
+    using State = tcp_state;
+    using Ending = tcp_ending;
+    using sent_segment = recording_sender::sent_segment;
+    using Code = tcp_connection_result_code;
+
+    //  A at HOST connects to B at PEER, with RFC 9293's sequence numbers.
+
+    const ipv4_address HOST(10, 0, 2, 15);
+    const ipv4_address PEER(10, 0, 2, 2);
+    const tcp_port A_PORT(49152);
+    const tcp_port B_PORT(80);
+    constexpr uint16_t MSS = 1460;
+
+    const tcp_connection_setup A_SETUP = {.addresses_ = {.source_ = HOST, .destination_ = PEER},
+                                          .ports_ = {.source_ = A_PORT, .destination_ = B_PORT},
+                                          .initial_sequence_ = tcp_sequence(100),
+                                          .receive_mss_ = MSS,
+                                          .path_mss_ = MSS};
+
+    const tcp_connection_setup B_SETUP = {.addresses_ = {.source_ = PEER, .destination_ = HOST},
+                                          .ports_ = {.source_ = B_PORT, .destination_ = A_PORT},
+                                          .initial_sequence_ = tcp_sequence(300),
+                                          .receive_mss_ = MSS,
+                                          .path_mss_ = MSS};
+
+    const stack_time START = stack_time(milliseconds(1000));
+
+    //  Bytes whose value is their position modulo 251, so a byte out of place shows.
+
+    template <size_t CAPACITY = tcp_connection_block::SEND_BUFFER>
+    byte_buffer<CAPACITY> Stream(size_t position, size_t length)
+    {
+        byte_buffer<CAPACITY> bytes;
+
+        for (size_t i = 0; i < length; i++)
+        {
+            bytes.append(static_cast<uint8_t>((position + i) % 251));
+        }
+
+        return bytes;
+    }
+
+    //  A segment as the stack gives it to a connection: built into a datagram, then parsed back out of it.
+
+    class Arriving
+    {
+    public:
+        Arriving(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload = byte_view())
+            : datagram_(tcp_segment_for(addresses, 1, fields, payload)),
+              segment_(tcp_segment::parse(ipv4_header::parse(datagram_.bytes()).value()).value())
+        {
+        }
+
+        explicit Arriving(const sent_segment &sent)
+            : Arriving(sent.addresses_, sent.fields_, sent.payload_.view())
+        {
+        }
+
+        Arriving(const Arriving &) = delete;
+        Arriving &operator=(const Arriving &) = delete;
+
+        const tcp_segment &segment() const
+        {
+            return segment_;
+        }
+
+    private:
+        ipv4_datagram datagram_;
+        tcp_segment segment_;
+    };
+
+    //  A connection, and what it has sent that the test hasn't looked at yet.
+
+    class End
+    {
+    public:
+        explicit End(const tcp_connection_setup &setup)
+            : block_(setup),
+              setup_(setup)
+        {
+        }
+
+        tcp_connection_block &block()
+        {
+            return block_;
+        }
+
+        recording_sender &sender()
+        {
+            return sender_;
+        }
+
+        tcp_status status() const
+        {
+            return block_.status();
+        }
+
+        //  The oldest segment it sent that the test hasn't taken.
+
+        const sent_segment &Take()
+        {
+            CHECK_TRUE(taken_ < sender_.segments_sent_);
+
+            return sender_.segments_[taken_++];
+        }
+
+        bool Quiet() const
+        {
+            return taken_ == sender_.segments_sent_;
+        }
+
+        step Receive(const sent_segment &sent, stack_time now = START)
+        {
+            const Arriving arriving(sent);
+
+            return block_.on_input({.segment_ = arriving.segment(), .now_ = now}, sender_);
+        }
+
+        //  A segment from its peer that the test makes up.
+
+        step Receive(const tcp_segment_fields &fields, byte_view payload = byte_view(), stack_time now = START)
+        {
+            const Arriving arriving({.source_ = setup_.addresses_.destination_, .destination_ = setup_.addresses_.source_},
+                                    PeersFields(fields), payload);
+
+            return block_.on_input({.segment_ = arriving.segment(), .now_ = now}, sender_);
+        }
+
+        //  The same, carrying the stream's bytes from 'position'.
+
+        step ReceiveStream(const tcp_segment_fields &fields, size_t position, size_t length, stack_time now = START)
+        {
+            const byte_buffer<tcp_segment::MAX_PAYLOAD> text = Stream<tcp_segment::MAX_PAYLOAD>(position, length);
+
+            return Receive(fields, text.view(), now);
+        }
+
+        //  Queues the stream's bytes from 'position'.
+
+        tcp_connection_block::send_result Send(size_t position, size_t length, stack_time now = START)
+        {
+            const byte_buffer<tcp_connection_block::SEND_BUFFER> bytes = Stream(position, length);
+
+            return block_.send(bytes.view(), now, sender_);
+        }
+
+        step Accept(const sent_segment &syn, stack_time now = START)
+        {
+            const Arriving arriving(syn);
+
+            return block_.accept(arriving.segment(), now, sender_);
+        }
+
+    private:
+        tcp_connection_block block_;
+        tcp_connection_setup setup_;
+        recording_sender sender_;
+        size_t taken_ = 0;
+
+        tcp_segment_fields PeersFields(tcp_segment_fields fields) const
+        {
+            fields.ports_ = {.source_ = setup_.ports_.destination_, .destination_ = setup_.ports_.source_};
+
+            return fields;
+        }
+    };
+
+    void CheckSegment(const sent_segment &sent, uint32_t sequence, tcp_control control, uint32_t acknowledgment = 0)
+    {
+        CHECK_EQUAL(sequence, sent.fields_.sequence_.value());
+        CHECK_TRUE(sent.fields_.control_ == control);
+
+        if (control.ack_)
+        {
+            CHECK_EQUAL(acknowledgment, sent.fields_.acknowledgment_.value());
+        }
+    }
+
+    void CheckState(const End &end, State state, Ending ending = Ending::OPEN)
+    {
+        CHECK_EQUAL(static_cast<int>(state), static_cast<int>(end.status().state_));
+        CHECK_EQUAL(static_cast<int>(ending), static_cast<int>(end.status().ending_));
+    }
+
+    void CheckCode(Code expected, Code actual)
+    {
+        CHECK_EQUAL(static_cast<int>(expected), static_cast<int>(actual));
+    }
+
+    //  Gives every segment 'from' sent that the test hasn't taken to 'to'.
+
+    void Deliver(End &from, End &to, stack_time now = START)
+    {
+        while (!from.Quiet())
+        {
+            (void)to.Receive(from.Take(), now);
+        }
+    }
+
+    void Open(End &active, End &passive)
+    {
+        active.block().connect(START, active.sender());
+        passive.Accept(active.Take());
+        Deliver(passive, active);
+        Deliver(active, passive);
+    }
+
+    //  Opens 'end' to a peer the test makes up, which offers 'window'.
+
+    void OpenToAPeer(End &end, uint16_t window)
+    {
+        end.block().connect(START, end.sender());
+        end.Take();
+        end.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true},
+                     .window_ = window, .mss_ = MSS});
+        end.Take();
+    }
+
+    //  Reads everything 'end' has received, which must be the stream from 'position' for 'length' bytes.
+
+    void CheckRead(End &end, size_t position, size_t length)
+    {
+        size_t read = 0;
+
+        for (tcp_connection_block::receive_result bytes = end.block().receive(end.sender()); bytes.has_value();
+             bytes = end.block().receive(end.sender()))
+        {
+            const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position + read, bytes.value().length());
+
+            CHECK_TRUE(bytes.value().view() == expected.view());
+            read += bytes.value().length();
+        }
+
+        CHECK_EQUAL(length, read);
+    }
+
+    //  Runs the retransmission timer out.
+
+    step Expire(End &end)
+    {
+        return end.block().on_deadline(end.block().next_deadline(), end.sender());
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpOpeningTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpOpeningTests, TheThreeWayHandshake)
+    {
+        CheckState(a, State::CLOSED);
+
+        check_step(a.block().connect(START, a.sender()), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::SYN_SENT);
+
+        const sent_segment &syn = a.Take();
+
+        CheckSegment(syn, 100, {.syn_ = true});
+        CHECK_TRUE(syn.fields_.mss_ == MSS);
+        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, static_cast<size_t>(syn.fields_.window_));
+        CHECK_TRUE(syn.addresses_.source_ == HOST);
+        CHECK_TRUE(syn.addresses_.destination_ == PEER);
+        CHECK_EQUAL(A_PORT, syn.fields_.ports_.source_);
+        CHECK_EQUAL(B_PORT, syn.fields_.ports_.destination_);
+
+        check_step(b.Accept(syn), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(b, State::SYN_RECEIVED);
+        CHECK_TRUE(b.status().passive_);
+
+        const sent_segment &syn_ack = b.Take();
+
+        CheckSegment(syn_ack, 300, {.ack_ = true, .syn_ = true}, 101);
+        CHECK_TRUE(syn_ack.fields_.mss_ == MSS);
+
+        check_step(a.Receive(syn_ack), delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(a, State::ESTABLISHED);
+        CHECK_FALSE(a.status().passive_);
+
+        const sent_segment &ack = a.Take();
+
+        CheckSegment(ack, 101, {.ack_ = true}, 301);
+        CHECK_FALSE(ack.fields_.mss_.has_value());
+
+        check_step(b.Receive(ack), delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(b, State::ESTABLISHED);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpOpeningTests, SimultaneousOpen)
+    {
+        //  Each SYN-ACK repeats a SYN the other end already has, so each is answered with an ACK, which completes the
+        //      other end's handshake.
+
+        a.block().connect(START, a.sender());
+        b.block().connect(START, b.sender());
+
+        check_step(b.Receive(a.Take()), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(b, State::SYN_RECEIVED);
+        check_step(a.Receive(b.Take()), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::SYN_RECEIVED);
+
+        const sent_segment &a_syn_ack = a.Take();
+        const sent_segment &b_syn_ack = b.Take();
+
+        CheckSegment(a_syn_ack, 100, {.ack_ = true, .syn_ = true}, 301);
+        CheckSegment(b_syn_ack, 300, {.ack_ = true, .syn_ = true}, 101);
+
+        check_step(b.Receive(a_syn_ack), delivery::ACCEPTED, minstd::nullopt);
+        check_step(a.Receive(b_syn_ack), delivery::ACCEPTED, minstd::nullopt);
+
+        const sent_segment &a_ack = a.Take();
+        const sent_segment &b_ack = b.Take();
+
+        CheckSegment(a_ack, 101, {.ack_ = true}, 301);
+        CheckSegment(b_ack, 301, {.ack_ = true}, 101);
+
+        check_step(b.Receive(a_ack), delivery::ACCEPTED, completion_event::CONNECTED);
+        check_step(a.Receive(b_ack), delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(a, State::ESTABLISHED);
+        CheckState(b, State::ESTABLISHED);
+        CHECK_FALSE(a.status().passive_);
+        CHECK_FALSE(b.status().passive_);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpOpeningTests, RecoveryFromAnOldDuplicateSyn)
+    {
+        a.block().connect(START, a.sender());
+
+        const sent_segment &syn = a.Take();
+
+        //  An old SYN reaches B's listener first, and A resets the SYN-ACK that answers it.
+
+        const sent_segment old_syn = {.addresses_ = syn.addresses_,
+                                      .fields_ = {.ports_ = syn.fields_.ports_, .sequence_ = tcp_sequence(90), .control_ = {.syn_ = true}}};
+
+        b.Accept(old_syn);
+        CheckSegment(b.Take(), 300, {.ack_ = true, .syn_ = true}, 91);
+
+        check_step(a.Receive(b.sender().segments_[0]), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::SYN_SENT);
+
+        const sent_segment &reset = a.Take();
+
+        CheckSegment(reset, 91, {.rst_ = true});
+
+        //  B's half-open connection goes quietly, as if it had never been.
+
+        check_step(b.Receive(reset), delivery::ACCEPTED, completion_event::SETTLED, Counter::TCP_RESETS_RECEIVED);
+        CheckState(b, State::CLOSED, Ending::RESET);
+        CHECK_TRUE(b.Quiet());
+
+        //  A's own SYN reaches the listener next, which opens a new connection.
+
+        End fresh(B_SETUP);
+
+        fresh.Accept(syn);
+        check_step(a.Receive(fresh.Take()), delivery::ACCEPTED, completion_event::CONNECTED);
+        check_step(fresh.Receive(a.Take()), delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(a, State::ESTABLISHED);
+        CheckState(fresh, State::ESTABLISHED);
+    }
+
+    TEST(TcpOpeningTests, ARstThatAcknowledgesTheSynRefusesTheConnection)
+    {
+        a.block().connect(START, a.sender());
+        a.Take();
+
+        //  Without an ACK, or acknowledging something else, it could be from anyone, and is dropped unanswered.
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(0), .control_ = {.rst_ = true}}), delivery::ACCEPTED, minstd::nullopt);
+        check_step(a.Receive({.acknowledgment_ = tcp_sequence(100), .control_ = {.ack_ = true, .rst_ = true}}), delivery::ACCEPTED,
+                   minstd::nullopt);
+        check_step(a.Receive({.acknowledgment_ = tcp_sequence(102), .control_ = {.ack_ = true, .rst_ = true}}), delivery::ACCEPTED,
+                   minstd::nullopt);
+        CheckState(a, State::SYN_SENT);
+        CHECK_TRUE(a.Quiet());
+
+        check_step(a.Receive({.acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .rst_ = true}}), delivery::ACCEPTED,
+                   completion_event::SETTLED, Counter::TCP_RESETS_RECEIVED);
+        CheckState(a, State::CLOSED, Ending::REFUSED);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpOpeningTests, SynSentAnswersOnlyAnAckOfSomethingElse)
+    {
+        a.block().connect(START, a.sender());
+        a.Take();
+
+        //  An ACK of anything but the SYN is from an old connection, and is reset at the number it acknowledged.
+
+        for (const uint32_t acknowledged : {100U, 102U, 99U, 5000U})
+        {
+            check_step(a.Receive({.acknowledgment_ = tcp_sequence(acknowledged), .control_ = {.ack_ = true}}), delivery::ACCEPTED, minstd::nullopt);
+            CheckSegment(a.Take(), acknowledged, {.rst_ = true});
+        }
+
+        //  The right ACK without a SYN, or no control bits at all, are dropped.
+
+        check_step(a.Receive({.acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true}}), delivery::ACCEPTED, minstd::nullopt);
+        check_step(a.Receive({.sequence_ = tcp_sequence(300)}), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::SYN_SENT);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpOpeningTests, SynReceivedResetsAnAckOfSomethingElse)
+    {
+        a.block().connect(START, a.sender());
+        b.Accept(a.Take());
+        b.Take();
+
+        for (const uint32_t acknowledged : {300U, 302U, 5000U})
+        {
+            check_step(b.Receive({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(acknowledged), .control_ = {.ack_ = true}}),
+                       delivery::ACCEPTED, minstd::nullopt);
+            CheckSegment(b.Take(), acknowledged, {.rst_ = true});
+        }
+
+        CheckState(b, State::SYN_RECEIVED);
+    }
+
+    TEST(TcpOpeningTests, ARstInSynReceivedRefusesOnlyAnActiveOpen)
+    {
+        //  B opened passively, so its connection just goes; A opened actively, so its was refused (RFC 9293 MUST-11).
+
+        a.block().connect(START, a.sender());
+        b.Accept(a.Take());
+        b.Take();
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(101), .control_ = {.rst_ = true}}), delivery::ACCEPTED, completion_event::SETTLED,
+                   Counter::TCP_RESETS_RECEIVED);
+        CheckState(b, State::CLOSED, Ending::RESET);
+
+        End c(B_SETUP);
+
+        c.block().connect(START, c.sender());
+        c.Take();
+        c.Receive({.sequence_ = tcp_sequence(100), .control_ = {.syn_ = true}});
+        CheckState(c, State::SYN_RECEIVED);
+
+        check_step(c.Receive({.sequence_ = tcp_sequence(101), .control_ = {.rst_ = true}}), delivery::ACCEPTED, completion_event::SETTLED,
+                   Counter::TCP_RESETS_RECEIVED);
+        CheckState(c, State::CLOSED, Ending::REFUSED);
+    }
+
+    TEST(TcpOpeningTests, ANewSynInSynReceivedEndsAPassiveOpen)
+    {
+        a.block().connect(START, a.sender());
+        b.Accept(a.Take());
+        b.Take();
+
+        //  A new SYN in the window: the listener should answer it, so B's half-open connection goes.
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(101), .control_ = {.syn_ = true}}), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(b, State::CLOSED, Ending::RESET);
+        CHECK_TRUE(b.Quiet());
+
+        //  The same SYN again lies before the window, and is answered with an ACK.
+
+        End c(B_SETUP);
+
+        c.Accept(a.sender().segments_[0]);
+        c.Take();
+        check_step(c.Receive(a.sender().segments_[0]), delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(c.Take(), 301, {.ack_ = true}, 101);
+        CheckState(c, State::SYN_RECEIVED);
+    }
+
+    TEST(TcpOpeningTests, TheSendMssIsThePeersOfferWithinWhatThePathCarries)
+    {
+        struct
+        {
+            minstd::optional<uint16_t> offered_;
+            uint16_t path_mss_;
+            uint16_t expected_;
+        } cases[] = {
+            {1000, 1460, 1000},
+            {1460, 1200, 1200},
+            {minstd::nullopt, 1460, 536},       //  RFC 9293 MUST-15
+            {minstd::nullopt, 500, 500},
+            {10, 1460, 64},
+        };
+
+        for (const auto &mss : cases)
+        {
+            tcp_connection_setup setup = A_SETUP;
+
+            setup.path_mss_ = mss.path_mss_;
+
+            End active(setup);
+
+            active.block().connect(START, active.sender());
+            active.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true},
+                            .window_ = 1000, .mss_ = mss.offered_});
+            CHECK_EQUAL(mss.expected_, active.status().send_mss_);
+
+            End passive(setup);
+
+            passive.block().accept(Arriving({.source_ = PEER, .destination_ = HOST},
+                                            {.ports_ = {.source_ = B_PORT, .destination_ = A_PORT}, .sequence_ = tcp_sequence(300),
+                                             .control_ = {.syn_ = true}, .mss_ = mss.offered_})
+                                       .segment(),
+                                   START, passive.sender());
+            CHECK_EQUAL(mss.expected_, passive.status().send_mss_);
+        }
+    }
+
+    TEST(TcpOpeningTests, AClosedConnectionRefusesWhatArrives)
+    {
+        check_step(a.Receive({.sequence_ = tcp_sequence(300), .control_ = {.syn_ = true}}), delivery::REFUSED, minstd::nullopt);
+
+        a.block().connect(START, a.sender());
+        a.Take();
+        a.Receive({.acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .rst_ = true}});
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true}}),
+                   delivery::REFUSED, minstd::nullopt);
+        CHECK_TRUE(a.Quiet());
+    }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpDataTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpDataTests, DataFlowsEachWayAndIsAcknowledged)
+    {
+        Open(a, b);
+
+        const byte_buffer<16> hello = Stream<16>(0, 5);
+        const tcp_connection_block::send_result sent = a.block().send(hello.view(), START, a.sender());
+
+        CHECK_EQUAL(5U, sent.value());
+        CHECK_EQUAL(5U, a.status().queued_);
+
+        const sent_segment &data = a.Take();
+
+        CheckSegment(data, 101, {.ack_ = true}, 301);
+        CHECK_TRUE(data.payload_.view() == hello.view());
+
+        check_step(b.Receive(data), delivery::ACCEPTED, completion_event::RECEIVED);
+        CHECK_EQUAL(5U, b.status().readable_);
+
+        const sent_segment &ack = b.Take();
+
+        CheckSegment(ack, 301, {.ack_ = true}, 106);
+        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 5, static_cast<size_t>(ack.fields_.window_));
+
+        //  An ACK that carries nothing isn't answered.
+
+        check_step(a.Receive(ack), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_EQUAL(0U, a.status().queued_);
+        CHECK_TRUE(a.Quiet());
+
+        CheckRead(b, 0, 5);
+        CheckCode(Code::EMPTY, b.block().receive(b.sender()).result_code());
+        CHECK_EQUAL(0U, b.status().readable_);
+        CHECK_TRUE(b.Quiet());
+
+        CHECK_EQUAL(3U, b.Send(0, 3).value());
+        check_step(a.Receive(b.Take()), delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckSegment(a.Take(), 106, {.ack_ = true}, 304);
+        CheckRead(a, 0, 3);
+    }
+
+    TEST(TcpDataTests, SegmentsAreAtMostTheSendMss)
+    {
+        tcp_connection_setup setup = A_SETUP;
+
+        setup.path_mss_ = 1000;
+
+        End small(setup);
+
+        Open(small, b);
+        CHECK_EQUAL(2500U, small.Send(0, 2500).value());
+
+        const uint32_t sequences[] = {101, 1101, 2101};
+        const size_t lengths[] = {1000, 1000, 500};
+
+        for (size_t i = 0; i < 3; i++)
+        {
+            const sent_segment &data = small.Take();
+
+            CheckSegment(data, sequences[i], {.ack_ = true}, 301);
+            CHECK_EQUAL(lengths[i], data.payload_.length());
+
+            //  RECEIVED only when the first bytes become readable.
+
+            check_step(b.Receive(data), delivery::ACCEPTED, (i == 0) ? minstd::optional(completion_event::RECEIVED) : minstd::nullopt);
+            CheckSegment(b.Take(), 301, {.ack_ = true}, sequences[i] + lengths[i]);
+        }
+
+        CHECK_TRUE(small.Quiet());
+        CheckRead(b, 0, 2500);
+    }
+
+    TEST(TcpDataTests, TheSenderStaysWithinThePeersWindow)
+    {
+        OpenToAPeer(a, 1000);
+
+        CHECK_EQUAL(3000U, a.Send(0, 3000).value());
+        CheckSegment(a.Take(), 101, {.ack_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+
+        //  The window moves on with each ACK, and a closed one stops the sender.
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(601), .control_ = {.ack_ = true}, .window_ = 1000});
+        CHECK_EQUAL(500U, a.Take().payload_.length());
+        CHECK_TRUE(a.Quiet());
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1601), .control_ = {.ack_ = true}, .window_ = 0});
+        CHECK_TRUE(a.Quiet());
+        CHECK_EQUAL(1500U, a.status().queued_);
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1601), .control_ = {.ack_ = true}, .window_ = 5000});
+
+        const sent_segment &first = a.Take();
+        const sent_segment &second = a.Take();
+
+        CheckSegment(first, 1601, {.ack_ = true}, 301);
+        CHECK_EQUAL(1460U, first.payload_.length());
+        CheckSegment(second, 3061, {.ack_ = true}, 301);
+        CHECK_EQUAL(40U, second.payload_.length());
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpDataTests, AnOlderSegmentDoesNotChangeTheWindow)
+    {
+        OpenToAPeer(a, 1000);
+        CHECK_EQUAL(3000U, a.Send(0, 3000).value());
+        a.Take();
+
+        a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true}, .window_ = 1000}, 0, 10);
+        CheckSegment(a.Take(), 1101, {.ack_ = true}, 311);
+        a.ReceiveStream({.sequence_ = tcp_sequence(311), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true}, .window_ = 0}, 10, 10);
+        CheckSegment(a.Take(), 1101, {.ack_ = true}, 321);
+
+        //  This overlaps what has arrived, but was sent before the last: its text is new, its window old.
+
+        a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true}, .window_ = 4000}, 0, 30);
+        CheckSegment(a.Take(), 1101, {.ack_ = true}, 331);
+        CHECK_TRUE(a.Quiet());
+
+        a.Receive({.sequence_ = tcp_sequence(331), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true}, .window_ = 4000});
+        CHECK_EQUAL(1460U, a.Take().payload_.length());
+        CHECK_EQUAL(540U, a.Take().payload_.length());
+        CHECK_TRUE(a.Quiet());
+        CheckRead(a, 0, 30);
+    }
+
+    TEST(TcpDataTests, SendTakesWhatFitsInTheBuffer)
+    {
+        OpenToAPeer(a, 0);
+
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER - 10000, a.Send(0, 10000).value());
+        CheckCode(Code::FULL, a.Send(0, 1).result_code());
+        CHECK_EQUAL(0U, a.block().send(byte_view(), START, a.sender()).value());
+        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.status().queued_);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpDataTests, DataQueuedDuringTheHandshakeIsSentWithItsAck)
+    {
+        //  A's SYN and B's SYN-ACK carry nothing, and the ACK that completes A's handshake carries A's data.
+
+        a.block().connect(START, a.sender());
+        CHECK_EQUAL(100U, a.Send(0, 100).value());
+        CHECK_EQUAL(0U, a.Take().payload_.length());
+        CHECK_TRUE(a.Quiet());
+
+        b.Accept(a.sender().segments_[0]);
+        CHECK_EQUAL(50U, b.Send(0, 50).value());
+        CHECK_EQUAL(0U, b.sender().segments_[0].payload_.length());
+
+        check_step(a.Receive(b.Take()), delivery::ACCEPTED, completion_event::CONNECTED);
+
+        const sent_segment &data = a.Take();
+
+        CheckSegment(data, 101, {.ack_ = true}, 301);
+        CHECK_EQUAL(100U, data.payload_.length());
+        CHECK_TRUE(a.Quiet());
+
+        //  B reports CONNECTED with the data readable, and its own data acknowledges it.
+
+        check_step(b.Receive(data), delivery::ACCEPTED, completion_event::CONNECTED);
+        CHECK_EQUAL(100U, b.status().readable_);
+
+        const sent_segment &reply = b.Take();
+
+        CheckSegment(reply, 301, {.ack_ = true}, 201);
+        CHECK_EQUAL(50U, reply.payload_.length());
+        CHECK_TRUE(b.Quiet());
+        CheckRead(b, 0, 100);
+    }
+
+    TEST(TcpDataTests, OnlyNewTextIsTaken)
+    {
+        Open(a, b);
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        Deliver(a, b);
+        b.Take();
+
+        //  It repeats 4 bytes and brings 6.
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(107), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 6, 10),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 117);
+
+        //  Nothing new: it lies before the window, and is answered with an ACK.
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 10),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 117);
+        CHECK_TRUE(b.Quiet());
+        CheckRead(b, 0, 16);
+    }
+
+    TEST(TcpDataTests, TextPastAGapIsAcknowledgedAndDropped)
+    {
+        Open(a, b);
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(111), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 10, 10),
+                   delivery::ACCEPTED, minstd::nullopt, Counter::TCP_OUT_OF_ORDER);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CHECK_EQUAL(0U, b.status().readable_);
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpDataTests, AnOpenWindowTakesWhatOverlapsIt)
+    {
+        Open(a, b);
+
+        const uint32_t window_end = 101 + tcp_connection_block::RECEIVE_BUFFER;
+
+        //  An empty segment must start in the window, and isn't answered when it does.
+
+        for (const uint32_t sequence : {101U, window_end - 1})
+        {
+            check_step(b.Receive({.sequence_ = tcp_sequence(sequence), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}),
+                       delivery::ACCEPTED, minstd::nullopt);
+            CHECK_TRUE(b.Quiet());
+        }
+
+        for (const uint32_t sequence : {100U, window_end})
+        {
+            check_step(b.Receive({.sequence_ = tcp_sequence(sequence), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}),
+                       delivery::ACCEPTED, minstd::nullopt);
+            CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        }
+
+        //  Text must start or end in it.
+
+        b.ReceiveStream({.sequence_ = tcp_sequence(81), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 20);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CHECK_EQUAL(0U, b.status().readable_);
+
+        b.ReceiveStream({.sequence_ = tcp_sequence(81), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 21);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 102);
+        CHECK_EQUAL(1U, b.status().readable_);
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(window_end - 1), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 5),
+                   delivery::ACCEPTED, minstd::nullopt, Counter::TCP_OUT_OF_ORDER);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 102);
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpDataTests, AFullBufferClosesTheWindowUntilARead)
+    {
+        Open(a, b);
+        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.Send(0, tcp_connection_block::SEND_BUFFER).value());
+        Deliver(a, b);
+        Deliver(b, a);
+        CHECK_EQUAL(0U, a.status().queued_);
+        CHECK_EQUAL(0U, b.sender().segments_[b.sender().segments_sent_ - 1].fields_.window_);
+
+        //  With the window closed, only an empty segment at RCV.NXT is acceptable.
+
+        const tcp_sequence next = tcp_sequence(101 + tcp_connection_block::RECEIVE_BUFFER);
+
+        b.Receive({.sequence_ = next, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}});
+        CHECK_TRUE(b.Quiet());
+
+        b.Receive({.sequence_ = next + 1, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}});
+        CheckSegment(b.Take(), 301, {.ack_ = true}, next.value());
+
+        b.ReceiveStream({.sequence_ = next, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 1);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, next.value());
+        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+
+        //  The read that opens it tells A; the next doesn't need to.
+
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+
+        const sent_segment &update = b.Take();
+
+        CheckSegment(update, 301, {.ack_ = true}, next.value());
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, static_cast<size_t>(update.fields_.window_));
+
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpDataTests, AnAckOfWhatWasNotSentIsAnsweredAndItsSegmentDropped)
+    {
+        Open(a, b);
+
+        b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(302), .control_ = {.ack_ = true}}, 0, 10);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CHECK_EQUAL(0U, b.status().readable_);
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpDataTests, AnOlderAckChangesNothingButItsTextIsTaken)
+    {
+        OpenToAPeer(a, 1000);
+        CHECK_EQUAL(100U, a.Send(0, 100).value());
+        a.Take();
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(151), .control_ = {.ack_ = true}, .window_ = 1000});
+        CHECK_EQUAL(50U, a.status().queued_);
+
+        check_step(a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(121), .control_ = {.ack_ = true}, .window_ = 0}, 0, 10),
+                   delivery::ACCEPTED, completion_event::RECEIVED);
+        CHECK_EQUAL(50U, a.status().queued_);
+        CHECK_EQUAL(10U, a.status().readable_);
+        CheckSegment(a.Take(), 201, {.ack_ = true}, 311);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpDataTests, AConnectionThatFailedHasNothingToReadOrSend)
+    {
+        CheckCode(Code::CLOSED, a.Send(0, 10).result_code());
+        CheckCode(Code::EMPTY, a.block().receive(a.sender()).result_code());
+
+        Open(a, b);
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        Deliver(a, b);
+
+        b.Receive({.sequence_ = tcp_sequence(111), .control_ = {.rst_ = true}});
+        CHECK_EQUAL(10U, b.status().readable_);
+        CheckCode(Code::CLOSED, b.block().receive(b.sender()).result_code());
+        CheckCode(Code::CLOSED, b.Send(0, 10).result_code());
+    }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpRfc5961Tests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+
+        void setup() override
+        {
+            Open(a, b);
+        }
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpRfc5961Tests, ARstResetsOnlyAtRcvNxt)
+    {
+        //  In the window, but not at RCV.NXT: a peer that sent it answers the challenge ACK with a RST at RCV.NXT.
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(102), .control_ = {.rst_ = true}}), delivery::ACCEPTED, minstd::nullopt,
+                   Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CheckState(b, State::ESTABLISHED);
+
+        //  Outside the window, it is dropped unanswered.
+
+        for (const uint32_t sequence : {100U, static_cast<uint32_t>(101 + tcp_connection_block::RECEIVE_BUFFER)})
+        {
+            check_step(b.Receive({.sequence_ = tcp_sequence(sequence), .control_ = {.rst_ = true}}), delivery::ACCEPTED, minstd::nullopt);
+        }
+
+        CHECK_TRUE(b.Quiet());
+        CheckState(b, State::ESTABLISHED);
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(101), .control_ = {.rst_ = true}}), delivery::ACCEPTED, completion_event::SETTLED,
+                   Counter::TCP_RESETS_RECEIVED);
+        CheckState(b, State::CLOSED, Ending::RESET);
+    }
+
+    TEST(TcpRfc5961Tests, ASynInASynchronizedStateIsChallenged)
+    {
+        check_step(b.Receive({.sequence_ = tcp_sequence(201), .control_ = {.syn_ = true}}), delivery::ACCEPTED, minstd::nullopt,
+                   Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+
+        //  Outside the window, the acceptability test answers it.
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(50), .control_ = {.syn_ = true}}), delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CheckState(b, State::ESTABLISHED);
+
+        //  An active open in SYN-RECEIVED is synchronized too.
+
+        End c(A_SETUP);
+
+        c.block().connect(START, c.sender());
+        c.Take();
+        c.Receive({.sequence_ = tcp_sequence(300), .control_ = {.syn_ = true}});
+        c.Take();
+
+        check_step(c.Receive({.sequence_ = tcp_sequence(305), .control_ = {.syn_ = true}}), delivery::ACCEPTED, minstd::nullopt,
+                   Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(c.Take(), 101, {.ack_ = true}, 301);
+        CheckState(c, State::SYN_RECEIVED);
+    }
+
+    TEST(TcpRfc5961Tests, ChallengeAcksAreRateLimited)
+    {
+        const stack_time next = START + network_stack_limits::TCP_CHALLENGE_ACK_INTERVAL;
+
+        b.Receive({.sequence_ = tcp_sequence(102), .control_ = {.rst_ = true}}, byte_view(), START);
+        b.Take();
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(102), .control_ = {.syn_ = true}}, byte_view(), next - milliseconds(1)),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(b.Quiet());
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(103), .control_ = {.rst_ = true}}, byte_view(), next), delivery::ACCEPTED,
+                   minstd::nullopt, Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CheckState(b, State::ESTABLISHED);
+    }
+
+    TEST(TcpRfc5961Tests, AnAckOutOfRangeIsChallengedAndItsSegmentDropped)
+    {
+        //  B has sent nothing since its SYN.  A offered its whole buffer, then shrank its window: the range runs from the
+        //      most it offered.
+
+        b.Receive({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}, .window_ = 1000});
+        CHECK_TRUE(b.Quiet());
+
+        const uint32_t oldest = 301U - static_cast<uint32_t>(tcp_connection_block::RECEIVE_BUFFER);     //  before 0: sequence numbers wrap
+        const stack_time next = START + network_stack_limits::TCP_CHALLENGE_ACK_INTERVAL;
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(302), .control_ = {.ack_ = true}}, 0, 10),
+                   delivery::ACCEPTED, minstd::nullopt, Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(oldest - 1), .control_ = {.ack_ = true}},
+                                   0, 10, next),
+                   delivery::ACCEPTED, minstd::nullopt, Counter::TCP_CHALLENGE_ACKS);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CHECK_EQUAL(0U, b.status().readable_);
+
+        //  An old ACK within the range is a duplicate: the segment's text is still taken.
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(oldest), .control_ = {.ack_ = true}}, 0, 10,
+                                   next),
+                   delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 111);
+        CheckRead(b, 0, 10);
+    }
+
+    TEST(TcpRfc5961Tests, HalfOpenConnectionDiscovery)
+    {
+        //  A crashed with its connection to B open.  B has sent up to 300 and received up to 100.
+
+        tcp_connection_setup crashed = A_SETUP;
+        tcp_connection_setup peer = B_SETUP;
+
+        crashed.initial_sequence_ = tcp_sequence(99);
+        peer.initial_sequence_ = tcp_sequence(299);
+
+        End old_a(crashed);
+        End half_open(peer);
+
+        Open(old_a, half_open);
+
+        //  A restarts and connects again from the same port.  Its SYN lands in B's window, and is challenged.
+
+        tcp_connection_setup restarted = A_SETUP;
+
+        restarted.initial_sequence_ = tcp_sequence(400);
+
+        End new_a(restarted);
+
+        new_a.block().connect(START, new_a.sender());
+
+        const sent_segment &syn = new_a.Take();
+
+        CheckSegment(syn, 400, {.syn_ = true});
+        check_step(half_open.Receive(syn), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_CHALLENGE_ACKS);
+
+        const sent_segment &challenge = half_open.Take();
+
+        CheckSegment(challenge, 300, {.ack_ = true}, 100);
+
+        //  The challenge doesn't acknowledge A's SYN, so A resets it, exactly at B's RCV.NXT.
+
+        check_step(new_a.Receive(challenge), delivery::ACCEPTED, minstd::nullopt);
+
+        const sent_segment &reset = new_a.Take();
+
+        CheckSegment(reset, 100, {.rst_ = true});
+        check_step(half_open.Receive(reset), delivery::ACCEPTED, completion_event::SETTLED, Counter::TCP_RESETS_RECEIVED);
+        CheckState(half_open, State::CLOSED, Ending::RESET);
+        CheckState(new_a, State::SYN_SENT);
+    }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpClosingTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpClosingTests, NormalClose)
+    {
+        Open(a, b);
+
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckState(a, State::FIN_WAIT_1);
+
+        const sent_segment &a_fin = a.Take();
+
+        CheckSegment(a_fin, 101, {.ack_ = true, .fin_ = true}, 301);
+
+        //  B's application learns that A has finished, and can still send.
+
+        check_step(b.Receive(a_fin), delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckState(b, State::CLOSE_WAIT);
+        CheckCode(Code::END, b.block().receive(b.sender()).result_code());
+
+        const sent_segment &b_ack = b.Take();
+
+        CheckSegment(b_ack, 301, {.ack_ = true}, 102);
+        check_step(a.Receive(b_ack), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::FIN_WAIT_2);
+
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+        CheckState(b, State::LAST_ACK);
+
+        const sent_segment &b_fin = b.Take();
+
+        CheckSegment(b_fin, 301, {.ack_ = true, .fin_ = true}, 102);
+
+        //  A has ended, and waits in TIME-WAIT in case its ACK is lost.
+
+        const stack_time later = START + milliseconds(500);
+
+        check_step(a.Receive(b_fin, later), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+        CHECK_TRUE(a.block().next_deadline() == later + network_stack_limits::TCP_TIME_WAIT);
+
+        const sent_segment &a_ack = a.Take();
+
+        CheckSegment(a_ack, 102, {.ack_ = true}, 302);
+        check_step(b.Receive(a_ack), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(b, State::CLOSED, Ending::CLOSED);
+        CHECK_TRUE(b.block().next_deadline() == NO_DEADLINE);
+
+        check_step(a.block().on_deadline(a.block().next_deadline() - milliseconds(1), a.sender()), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+        check_step(a.block().on_deadline(a.block().next_deadline(), a.sender()), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::CLOSED, Ending::CLOSED);
+        CHECK_TRUE(a.block().next_deadline() == NO_DEADLINE);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpClosingTests, SimultaneousClose)
+    {
+        Open(a, b);
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+
+        const sent_segment &a_fin = a.Take();
+        const sent_segment &b_fin = b.Take();
+
+        CheckSegment(a_fin, 101, {.ack_ = true, .fin_ = true}, 301);
+        CheckSegment(b_fin, 301, {.ack_ = true, .fin_ = true}, 101);
+
+        //  Each FIN arrives before the ACK of the other.
+
+        check_step(b.Receive(a_fin), delivery::ACCEPTED, completion_event::RECEIVED);
+        check_step(a.Receive(b_fin), delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckState(a, State::CLOSING);
+        CheckState(b, State::CLOSING);
+
+        const sent_segment &a_ack = a.Take();
+        const sent_segment &b_ack = b.Take();
+
+        CheckSegment(a_ack, 102, {.ack_ = true}, 302);
+        CheckSegment(b_ack, 302, {.ack_ = true}, 102);
+
+        check_step(b.Receive(a_ack), delivery::ACCEPTED, completion_event::SETTLED);
+        check_step(a.Receive(b_ack), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+        CheckState(b, State::TIME_WAIT, Ending::CLOSED);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpClosingTests, TheFinFollowsWhatWasQueued)
+    {
+        OpenToAPeer(a, 1000);
+        CHECK_EQUAL(2500U, a.Send(0, 2500).value());
+        a.Take();
+
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckState(a, State::FIN_WAIT_1);
+        CHECK_TRUE(a.Quiet());
+        CheckCode(Code::CLOSING, a.Send(0, 10).result_code());
+        CheckCode(Code::CLOSING, a.block().shutdown(START, a.sender()).result_code());
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true}, .window_ = 1000});
+        CheckSegment(a.Take(), 1101, {.ack_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+
+        //  The last of the data, then the FIN, which waits for no window.
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(2101), .control_ = {.ack_ = true}, .window_ = 500});
+
+        const sent_segment &last = a.Take();
+
+        CheckSegment(last, 2101, {.ack_ = true}, 301);
+        CHECK_EQUAL(500U, last.payload_.length());
+        CheckSegment(a.Take(), 2601, {.ack_ = true, .fin_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(2601), .control_ = {.ack_ = true}, .window_ = 1000});
+        CheckState(a, State::FIN_WAIT_1);
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(2602), .control_ = {.ack_ = true}, .window_ = 1000});
+        CheckState(a, State::FIN_WAIT_2);
+        CHECK_EQUAL(0U, a.status().queued_);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpClosingTests, AHalfClosedConnectionStillReceives)
+    {
+        Open(a, b);
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        Deliver(a, b);
+        Deliver(b, a);
+        CheckState(a, State::FIN_WAIT_2);
+
+        CHECK_EQUAL(100U, b.Send(0, 100).value());
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+
+        //  B's data, then its FIN: A settles, and still has the data to read before the end.
+
+        check_step(a.Receive(b.Take()), delivery::ACCEPTED, completion_event::RECEIVED);
+        check_step(a.Receive(b.Take()), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+        CheckRead(a, 0, 100);
+        CheckCode(Code::END, a.block().receive(a.sender()).result_code());
+
+        Deliver(a, b);
+        CheckState(b, State::CLOSED, Ending::CLOSED);
+    }
+
+    TEST(TcpClosingTests, OnlyAFinThatFollowsEverythingBeforeItIsTaken)
+    {
+        Open(a, b);
+
+        //  Past a gap.
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(111), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true, .fin_ = true}}),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        CheckState(b, State::ESTABLISHED);
+
+        //  After text the window cut off.
+
+        const size_t room = tcp_connection_block::RECEIVE_BUFFER - 10;
+
+        CHECK_EQUAL(room, a.Send(0, room).value());
+        Deliver(a, b);
+        while (!b.Quiet())
+        {
+            b.Take();
+        }
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(static_cast<uint32_t>(101 + room)), .acknowledgment_ = tcp_sequence(301),
+                                    .control_ = {.ack_ = true, .fin_ = true}},
+                                   room, 20),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, static_cast<uint32_t>(111 + room));
+        CheckState(b, State::ESTABLISHED);
+
+        //  At RCV.NXT, once a read has opened the window: a closed one takes no FIN.
+
+        CHECK_TRUE(b.block().receive(b.sender()).has_value());
+        b.Take();
+        check_step(b.Receive({.sequence_ = tcp_sequence(static_cast<uint32_t>(111 + room)), .acknowledgment_ = tcp_sequence(301),
+                              .control_ = {.ack_ = true, .fin_ = true}}),
+                   delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, static_cast<uint32_t>(112 + room));
+        CheckState(b, State::CLOSE_WAIT);
+    }
+
+    TEST(TcpClosingTests, TimeWaitAnswersARepeatedFinAndClosesOnARst)
+    {
+        Open(a, b);
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        Deliver(a, b);
+        Deliver(b, a);
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+
+        const sent_segment &b_fin = b.Take();
+
+        a.Receive(b_fin);
+        a.Take();
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+
+        //  The ACK was lost: B sends its FIN again, and A answers it and starts its wait again.
+
+        const stack_time later = START + milliseconds(10000);
+
+        check_step(a.Receive(b_fin, later), delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(a.Take(), 102, {.ack_ = true}, 302);
+        CHECK_TRUE(a.block().next_deadline() == later + network_stack_limits::TCP_TIME_WAIT);
+
+        //  It has already settled, so a RST ends it quietly (RFC 9293 3.10.7.4).
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(302), .control_ = {.rst_ = true}}), delivery::ACCEPTED, minstd::nullopt,
+                   Counter::TCP_RESETS_RECEIVED);
+        CheckState(a, State::CLOSED, Ending::CLOSED);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpClosingTests, ShutdownBeforeTheHandshakeFinishes)
+    {
+        //  In SYN-SENT, the connection just ends.
+
+        a.block().connect(START, a.sender());
+        a.Take();
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckState(a, State::CLOSED, Ending::CLOSED);
+        CheckCode(Code::CLOSED, a.Send(0, 10).result_code());
+        CheckCode(Code::CLOSED, a.block().shutdown(START, a.sender()).result_code());
+        CHECK_TRUE(a.Quiet());
+
+        //  In SYN-RECEIVED, the FIN follows the handshake.
+
+        End active(A_SETUP);
+
+        active.block().connect(START, active.sender());
+        b.Accept(active.Take());
+        b.Take();
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+        CheckState(b, State::SYN_RECEIVED);
+        CHECK_TRUE(b.Quiet());
+
+        check_step(b.Receive({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}, .window_ = 1000}),
+                   delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(b, State::FIN_WAIT_1);
+        CheckSegment(b.Take(), 301, {.ack_ = true, .fin_ = true}, 101);
+    }
+
+    TEST(TcpClosingTests, ASynAckMayCarryAFin)
+    {
+        a.block().connect(START, a.sender());
+        a.Take();
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true, .fin_ = true},
+                              .window_ = 1000}),
+                   delivery::ACCEPTED, completion_event::CONNECTED);
+        CheckState(a, State::CLOSE_WAIT);
+        CheckSegment(a.Take(), 101, {.ack_ = true}, 302);
+        CheckCode(Code::END, a.block().receive(a.sender()).result_code());
+    }
+
+    TEST(TcpClosingTests, AbortSendsARstOnlyWhereThePeerExpectsOne)
+    {
+        //  Synchronized, with the peer still to hear from this end: a RST at SND.NXT.
+
+        Open(a, b);
+        a.block().abort(a.sender());
+        CheckSegment(a.Take(), 101, {.rst_ = true});
+        CheckState(a, State::CLOSED, Ending::ABORTED);
+        CheckCode(Code::CLOSED, a.block().receive(a.sender()).result_code());
+
+        //  In SYN-SENT, LAST-ACK and TIME-WAIT it just ends; TIME-WAIT had already ended CLOSED.
+
+        End connecting(A_SETUP);
+
+        connecting.block().connect(START, connecting.sender());
+        connecting.Take();
+        connecting.block().abort(connecting.sender());
+        CheckState(connecting, State::CLOSED, Ending::ABORTED);
+        CHECK_TRUE(connecting.Quiet());
+
+        End c(A_SETUP);
+        End d(B_SETUP);
+
+        Open(c, d);
+        CHECK_TRUE(c.block().shutdown(START, c.sender()).has_value());
+        Deliver(c, d);
+        Deliver(d, c);
+        CHECK_TRUE(d.block().shutdown(START, d.sender()).has_value());
+        CheckState(d, State::LAST_ACK);
+        Deliver(d, c);
+        CheckState(c, State::TIME_WAIT, Ending::CLOSED);
+        c.Take();
+
+        d.block().abort(d.sender());
+        CheckState(d, State::CLOSED, Ending::ABORTED);
+        c.block().abort(c.sender());
+        CheckState(c, State::CLOSED, Ending::CLOSED);
+        CHECK_TRUE(c.Quiet());
+        CHECK_TRUE(d.Quiet());
+
+        //  Once closed, nothing.
+
+        c.block().abort(c.sender());
+        CheckState(c, State::CLOSED, Ending::CLOSED);
+        CHECK_TRUE(c.Quiet());
+    }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpRetransmissionTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpRetransmissionTests, TheRtoStartsAtOneSecondAndDoublesUpToAMinute)
+    {
+        a.block().connect(START, a.sender());
+        a.Take();
+        CHECK_TRUE(a.block().next_deadline() == START + milliseconds(1000));
+
+        check_step(a.block().on_deadline(START + milliseconds(999), a.sender()), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(a.Quiet());
+
+        //  The application hears of it once, on the R1th retransmission.  The eighth would be past the SYN's R2.
+
+        milliseconds rto(1000);
+        stack_time now = START;
+
+        for (uint32_t retransmission = 1; retransmission <= 7; retransmission++)
+        {
+            now += rto;
+            rto = (2 * rto < milliseconds(60000)) ? 2 * rto : milliseconds(60000);
+
+            check_step(a.block().on_deadline(now, a.sender()), delivery::ACCEPTED,
+                       (retransmission == network_stack_limits::TCP_R1) ? minstd::optional(completion_event::ERROR_REPORTED) : minstd::nullopt,
+                       Counter::TCP_RETRANSMITTED);
+            CheckSegment(a.Take(), 100, {.syn_ = true});
+            CHECK_TRUE(a.Quiet());
+            CHECK_TRUE(a.block().next_deadline() == now + rto);
+        }
+
+        CHECK_TRUE(a.block().take_error().value().reason_ == tcp_error_reason::RETRANSMITTING);
+        CheckCode(Code::EMPTY, a.block().take_error().result_code());
+    }
+
+    TEST(TcpRetransmissionTests, ASynIsSentForThreeMinutesWhateverR2Is)
+    {
+        tcp_connection_setup impatient = A_SETUP;
+
+        impatient.give_up_after_ = milliseconds(10000);
+
+        End c(impatient);
+
+        c.block().connect(START, c.sender());
+
+        //  Retransmitted after 1, 3, 7, 15, 31, 63 and 123 seconds; at 183 it gives up.
+
+        uint32_t retransmissions = 0;
+
+        while (c.block().next_deadline() < START + network_stack_limits::TCP_SYN_R2)
+        {
+            check_step(Expire(c), delivery::ACCEPTED,
+                       (++retransmissions == network_stack_limits::TCP_R1) ? minstd::optional(completion_event::ERROR_REPORTED) : minstd::nullopt,
+                       Counter::TCP_RETRANSMITTED);
+        }
+
+        CHECK_EQUAL(7U, retransmissions);
+        CHECK_TRUE(c.block().next_deadline() == START + milliseconds(183000));
+        check_step(Expire(c), delivery::ACCEPTED, completion_event::SETTLED, Counter::TCP_TIMEOUTS);
+        CheckState(c, State::CLOSED, Ending::TIMED_OUT);
+        CHECK_TRUE(c.block().next_deadline() == NO_DEADLINE);
+    }
+
+    TEST(TcpRetransmissionTests, DataGivesUpAfterR2WithNothingNewAcknowledged)
+    {
+        for (const milliseconds r2 : {network_stack_limits::TCP_R2, milliseconds(20000)})
+        {
+            tcp_connection_setup setup = A_SETUP;
+
+            setup.give_up_after_ = r2;
+
+            End c(setup);
+            End d(B_SETUP);
+
+            Open(c, d);
+            CHECK_EQUAL(100U, c.Send(0, 100).value());
+
+            stack_time last = START;
+
+            while (c.block().next_deadline() < START + r2)
+            {
+                last = c.block().next_deadline();
+                Expire(c);
+            }
+
+            //  Sent at 0, then at 1, 3, 7, 15, 31 and 63 seconds for 100 s, and up to 15 for 20 s.
+
+            CHECK_TRUE(last == START + milliseconds((r2 == network_stack_limits::TCP_R2) ? 63000 : 15000));
+            check_step(Expire(c), delivery::ACCEPTED, completion_event::SETTLED, Counter::TCP_TIMEOUTS);
+            CheckState(c, State::CLOSED, Ending::TIMED_OUT);
+        }
+    }
+
+    TEST(TcpRetransmissionTests, TheOldestUnacknowledgedSegmentIsSentAgain)
+    {
+        tcp_connection_setup setup = A_SETUP;
+
+        setup.path_mss_ = 1000;
+
+        End c(setup);
+
+        OpenToAPeer(c, 10000);
+        CHECK_EQUAL(3000U, c.Send(0, 3000).value());
+        c.Take();
+        c.Take();
+        c.Take();
+
+        //  An ACK of the first segment restarts the timer for the rest.
+
+        const stack_time acknowledged = START + milliseconds(100);
+
+        c.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true}, .window_ = 10000}, byte_view(),
+                  acknowledged);
+        CHECK_TRUE(c.block().next_deadline() == acknowledged + milliseconds(1000));
+
+        //  One segment, of the send MSS, though more is unacknowledged.
+
+        check_step(Expire(c), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+
+        const sent_segment &again = c.Take();
+
+        CheckSegment(again, 1101, {.ack_ = true}, 301);
+        CHECK_EQUAL(1000U, again.payload_.length());
+        CHECK_TRUE(c.Quiet());
+
+        //  The count toward R1 starts again with each ACK of something new.
+
+        Expire(c);
+        c.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(2101), .control_ = {.ack_ = true}, .window_ = 10000}, byte_view(),
+                  START + milliseconds(5000));
+        check_step(Expire(c), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+        check_step(Expire(c), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+        CheckSegment(c.Take(), 1101, {.ack_ = true}, 301);
+        CheckSegment(c.Take(), 2101, {.ack_ = true}, 301);
+        CheckSegment(c.Take(), 2101, {.ack_ = true}, 301);
+
+        //  Once everything is acknowledged, the timer stops.
+
+        c.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(3101), .control_ = {.ack_ = true}, .window_ = 10000}, byte_view(),
+                  START + milliseconds(20000));
+        CHECK_TRUE(c.block().next_deadline() == NO_DEADLINE);
+    }
+
+    TEST(TcpRetransmissionTests, ASynAckAndAFinAreSentAgain)
+    {
+        a.block().connect(START, a.sender());
+        b.Accept(a.Take());
+        b.Take();
+
+        check_step(Expire(b), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+        CheckSegment(b.Take(), 300, {.ack_ = true, .syn_ = true}, 101);
+
+        a.Receive(b.sender().segments_[0]);
+        Deliver(a, b);
+        CheckState(b, State::ESTABLISHED);
+
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+        b.Take();
+        check_step(Expire(b), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+        CheckSegment(b.Take(), 301, {.ack_ = true, .fin_ = true}, 101);
+        CHECK_TRUE(b.Quiet());
+    }
+
+    TEST(TcpRetransmissionTests, SamplesSetTheRtoAsRfc6298Says)
+    {
+        //  The SYN-ACK comes after 400 ms: SRTT 400, RTTVAR 200, so the RTO is 400 + 4 * 200.
+
+        a.block().connect(START, a.sender());
+        a.Take();
+
+        stack_time now = START + milliseconds(400);
+
+        a.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true}, .window_ = 10000},
+                  byte_view(), now);
+        a.Take();
+
+        //  Then 600 ms: RTTVAR 3/4 * 200 + 1/4 * 200, SRTT 7/8 * 400 + 1/8 * 600.  Then 10 s.
+
+        struct
+        {
+            milliseconds rtt_;
+            milliseconds rto_;          //  before this sample
+        } samples[] = {{milliseconds(600), milliseconds(1200)}, {milliseconds(10000), milliseconds(425 + 4 * 200)}};
+
+        uint32_t sent = 101;
+
+        for (const auto &sample : samples)
+        {
+            CHECK_EQUAL(10U, a.Send(0, 10, now).value());
+            a.Take();
+            CHECK_TRUE(a.block().next_deadline() == now + sample.rto_);
+
+            now += sample.rtt_;
+            sent += 10;
+            a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(sent), .control_ = {.ack_ = true}, .window_ = 10000},
+                      byte_view(), now);
+        }
+
+        //  RTTVAR (3 * 200 + 9575) / 4, SRTT (7 * 425 + 10000) / 8.
+
+        CHECK_EQUAL(10U, a.Send(0, 10, now).value());
+        CHECK_TRUE(a.block().next_deadline() == now + milliseconds(1621 + 4 * 2543));
+
+        //  A short round trip gives at least TCP_MIN_RTO.
+
+        End c(A_SETUP);
+        End d(B_SETUP);
+
+        Open(c, d);
+        CHECK_EQUAL(10U, c.Send(0, 10).value());
+        CHECK_TRUE(c.block().next_deadline() == START + network_stack_limits::TCP_MIN_RTO);
+    }
+
+    TEST(TcpRetransmissionTests, OnlyOneSegmentIsTimedAtATime)
+    {
+        //  The handshake takes 2 s: SRTT 2000, RTTVAR 1000.
+
+        a.block().connect(START, a.sender());
+        a.Take();
+
+        const stack_time sent = START + milliseconds(2000);
+
+        a.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true}, .window_ = 10000},
+                  byte_view(), sent);
+        a.Take();
+
+        //  The first segment is timed, and the second, sent while it is, isn't.  An ACK of both 2 s after the first is a
+        //      sample of 2 s, not 1: RTTVAR 3/4 * 1000, and the RTO 2000 + 4 * 750.
+
+        CHECK_EQUAL(10U, a.Send(0, 10, sent).value());
+        CHECK_EQUAL(10U, a.Send(10, 10, sent + milliseconds(1000)).value());
+
+        const stack_time acknowledged = sent + milliseconds(2000);
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(121), .control_ = {.ack_ = true}, .window_ = 10000}, byte_view(),
+                  acknowledged);
+        CHECK_EQUAL(10U, a.Send(20, 10, acknowledged).value());
+        CHECK_TRUE(a.block().next_deadline() == acknowledged + milliseconds(5000));
+    }
+
+    TEST(TcpRetransmissionTests, ARetransmittedSegmentIsNotSampled)
+    {
+        Open(a, b);
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        check_step(Expire(a), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+
+        //  The ACK might answer either copy, so it says nothing about the round trip: the backed-off RTO stays.
+
+        const stack_time now = START + milliseconds(1500);
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(111), .control_ = {.ack_ = true}, .window_ = 10000}, byte_view(), now);
+        CHECK_EQUAL(10U, a.Send(0, 10, now).value());
+        CHECK_TRUE(a.block().next_deadline() == now + milliseconds(2000));
+    }
+
+    TEST(TcpRetransmissionTests, DataAfterASynTimedOutStartsWithAThreeSecondRto)
+    {
+        a.block().connect(START, a.sender());
+        Expire(a);
+
+        const stack_time now = START + milliseconds(1500);
+
+        a.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true}, .window_ = 10000},
+                  byte_view(), now);
+        CHECK_EQUAL(10U, a.Send(0, 10, now).value());
+        CHECK_TRUE(a.block().next_deadline() == now + milliseconds(3000));
+    }
+} // namespace

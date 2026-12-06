@@ -1,0 +1,258 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <result>
+
+#include "control_block.h"
+#include "control_block_sender.h"
+#include "ipv4.h"
+#include "network_stack_limits.h"
+#include "stack_time.h"
+#include "tcp.h"
+#include "tcp_buffers.h"
+
+namespace minimaltcpip
+{
+    //  RFC 9293 3.3.2's states, but LISTEN, which a listener has instead.
+
+    enum class tcp_state : uint32_t
+    {
+        CLOSED = 0,
+        SYN_SENT,
+        SYN_RECEIVED,
+        ESTABLISHED,
+        FIN_WAIT_1,
+        FIN_WAIT_2,
+        CLOSE_WAIT,
+        CLOSING,
+        LAST_ACK,
+        TIME_WAIT,
+    };
+
+    //  How a connection ended.  One in TIME-WAIT has ended: it only answers what its peer sends again.
+
+    enum class tcp_ending : uint32_t
+    {
+        OPEN = 0,                   //  it hasn't
+        CLOSED,                     //  both ways, each FIN acknowledged, or by shutdown() before the peer answered
+        REFUSED,                    //  a RST answered the SYN this end sent
+        RESET,
+        TIMED_OUT,                  //  nothing new was acknowledged for R2
+        ABORTED,                    //  by this end
+    };
+
+    enum class tcp_connection_result_code : uint32_t
+    {
+        SUCCESS = 0,
+        FULL,                       //  the send buffer has no room
+        EMPTY,                      //  nothing to read yet
+        END,                        //  the peer has finished, and everything it sent has been read
+        CLOSING,                    //  shutdown() was called
+        CLOSED,                     //  not open; from receive(), only once it was reset, refused, timed out or aborted
+    };
+
+    //  What a connection starts with.  Each pair is this end's, then the peer's.
+
+    struct tcp_connection_setup
+    {
+        ipv4_endpoints          addresses_;
+        tcp_ports               ports_;
+        tcp_sequence            initial_sequence_;
+        uint16_t                receive_mss_ = 0;           //  the largest segment this end takes, which its SYN offers
+        uint16_t                path_mss_ = 0;              //  the largest the path to the peer carries now
+        milliseconds            give_up_after_ = network_stack_limits::TCP_R2;  //  R2: for a SYN, never under TCP_SYN_R2
+    };
+
+    struct tcp_input
+    {
+        tcp_segment             segment_;                   //  its payload is borrowed: valid only during the call
+        stack_time              now_;
+    };
+
+    enum class tcp_error_reason : uint32_t
+    {
+        RETRANSMITTING = 0,         //  a segment has been sent R1 times again, unacknowledged
+    };
+
+    //  Something the application should hear of, though the connection goes on (RFC 9293 3.8.3).
+
+    struct tcp_error
+    {
+        tcp_error_reason        reason_ = tcp_error_reason::RETRANSMITTING;
+    };
+
+    struct tcp_status
+    {
+        tcp_state               state_ = tcp_state::CLOSED;
+        tcp_ending              ending_ = tcp_ending::OPEN;
+        bool                    passive_ = false;           //  opened by accept(), not connect()
+        uint16_t                send_mss_ = 0;
+        size_t                  queued_ = 0;                //  to send, or sent and not yet acknowledged
+        size_t                  readable_ = 0;
+    };
+
+    //  One connection, as RFC 9293 3.10 runs it.  The stack gives it what arrives and the time, and sends what it asks.
+    //
+    //      A step reports one event: SETTLED before CONNECTED before RECEIVED.  status() tells what else has changed.
+
+    class tcp_connection_block
+    {
+    private:
+        static constexpr uint16_t DEFAULT_MSS = 536;        //  when the peer's SYN offers none (RFC 9293 3.7.1)
+        static constexpr uint16_t MIN_SEND_MSS = 64;        //  a peer that offers less would get a segment every few bytes
+        static constexpr milliseconds CHALLENGE_ACK_INTERVAL = network_stack_limits::TCP_CHALLENGE_ACK_INTERVAL;
+        static constexpr milliseconds TIME_WAIT_DURATION = network_stack_limits::TCP_TIME_WAIT;
+        static constexpr milliseconds MIN_RTO = network_stack_limits::TCP_MIN_RTO;
+        static constexpr milliseconds MAX_RTO = network_stack_limits::TCP_MAX_RTO;
+        static constexpr milliseconds INITIAL_RTO{1000};                //  RFC 6298 2.1
+        static constexpr milliseconds RTO_AFTER_SYN_TIMEOUT{3000};      //  RFC 6298 5.7
+        static constexpr uint32_t R1 = network_stack_limits::TCP_R1;
+
+        //  The first segment sent and not yet acknowledged that is being timed (RFC 6298 3).
+
+        struct timed_segment
+        {
+            tcp_sequence        end_;                       //  the sequence number after it
+            stack_time          sent_;
+        };
+
+    public:
+        using input_type = tcp_input;
+
+        static constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
+        static constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
+
+        using send_result = minstd::value_result<tcp_connection_result_code, size_t>;
+        using receive_result = minstd::value_result<tcp_connection_result_code, tcp_receive_buffer<RECEIVE_BUFFER>::read_type>;
+        using shutdown_result = minstd::status_result<tcp_connection_result_code>;
+        using error_result = minstd::value_result<tcp_connection_result_code, tcp_error>;
+
+        //  CLOSED, with nothing sent until connect() or accept().
+
+        explicit tcp_connection_block(const tcp_connection_setup &setup) noexcept;
+
+        //  Sends a SYN: SYN-SENT.
+
+        step connect(stack_time now, control_block_sender &sender);
+
+        //  Answers a SYN that reached a listener with a SYN-ACK: SYN-RECEIVED.  A RST then ends it quietly, as the
+        //      listener goes on listening (RFC 9293 3.10.7.4).
+
+        step accept(const tcp_segment &syn, stack_time now, control_block_sender &sender);
+
+        //  REFUSED once CLOSED, so the stack answers as if there were no connection.  SETTLED on entering TIME-WAIT,
+        //      which then only acknowledges a FIN sent again because its ACK was lost.
+
+        step on_input(const tcp_input &input, control_block_sender &sender);
+
+        step on_icmp_error(const icmp_report &report);
+
+        //  Sends the oldest unacknowledged segment again (RFC 6298 5): ERROR_REPORTED the R1th time, and SETTLED,
+        //      TIMED_OUT, once nothing new has been acknowledged for R2.
+
+        step on_deadline(stack_time now, control_block_sender &sender);
+
+        //  Nothing: a lost segment is sent again.
+
+        step on_send_failed(send_failure failure);
+
+        stack_time next_deadline() const noexcept;
+
+        tcp_status status() const noexcept;
+
+        //  Queues as much of 'data' as fits and returns how much that was, or FULL.  Queued before the handshake
+        //      finishes, it is sent once it does.
+
+        send_result send(byte_view data, stack_time now, control_block_sender &sender);
+
+        //  The oldest bytes received, EMPTY, or END.  A read that opens a closed window tells the peer.
+
+        receive_result receive(control_block_sender &sender);
+
+        //  A FIN after what is queued: this end sends no more, but still reads.  In SYN-SENT, with nothing to say
+        //      goodbye to, the connection just ends.
+
+        shutdown_result shutdown(stack_time now, control_block_sender &sender);
+
+        //  Ends it at once, with a RST if RFC 9293 3.10.4 says to send one: ABORTED.
+
+        void abort(control_block_sender &sender);
+
+        //  The latest error, once, or EMPTY.
+
+        error_result take_error();
+
+    private:
+        tcp_connection_setup                    setup_;
+        tcp_state                               state_ = tcp_state::CLOSED;
+        tcp_ending                              ending_ = tcp_ending::OPEN;
+        bool                                    passive_ = false;
+        bool                                    fin_queued_ = false;
+        bool                                    fin_sent_ = false;
+        bool                                    fin_received_ = false;
+        uint16_t                                send_mss_ = DEFAULT_MSS;
+        stack_time                              time_wait_end_ = NO_DEADLINE;
+
+        milliseconds                            rto_ = INITIAL_RTO;
+        minstd::optional<milliseconds>          srtt_;
+        milliseconds                            rttvar_{0};
+        minstd::optional<timed_segment>         timed_;
+        stack_time                              retransmit_at_ = NO_DEADLINE;
+        stack_time                              waiting_since_;             //  for an ACK of something new
+        uint32_t                                retransmissions_ = 0;       //  of the oldest segment
+        minstd::optional<tcp_error>             error_;
+
+        tcp_sequence                            snd_una_;
+        tcp_sequence                            snd_nxt_;
+        uint32_t                                snd_wnd_ = 0;
+        uint32_t                                max_snd_wnd_ = 0;           //  the largest the peer has offered
+        tcp_sequence                            snd_wl1_;
+        tcp_sequence                            snd_wl2_;
+        tcp_sequence                            rcv_nxt_;
+        stack_time                              next_challenge_;
+
+        tcp_send_buffer<SEND_BUFFER>            send_buffer_;
+        tcp_receive_buffer<RECEIVE_BUFFER>      receive_buffer_;
+
+        step on_syn_sent(const tcp_input &input, control_block_sender &sender);
+        step on_synchronized(const tcp_input &input, control_block_sender &sender);
+        void take_acknowledgment(const tcp_segment &segment, stack_time now) noexcept;
+        void synchronize(tcp_sequence acknowledged, stack_time now) noexcept;
+        void progressed(stack_time now) noexcept;
+        void sample(milliseconds rtt) noexcept;
+        void sent_new(stack_time now) noexcept;
+        step retransmit(stack_time now, control_block_sender &sender);
+        milliseconds give_up_after() const noexcept;
+        bool take_text(const tcp_segment &segment) noexcept;
+        bool take_fin(const tcp_segment &segment) noexcept;
+        bool fin_acknowledged() const noexcept;
+
+        bool acceptable(const tcp_segment &segment) const noexcept;
+        void learn_mss(const tcp_segment &syn) noexcept;
+        void take_window(const tcp_segment &segment) noexcept;
+        step reset() noexcept;
+        step challenge(stack_time now, control_block_sender &sender);
+        step end(tcp_ending ending) noexcept;
+        step time_wait(stack_time now) noexcept;
+
+        bool sending() const noexcept;
+        bool receiving() const noexcept;
+        bool failed() const noexcept;
+        uint16_t window() const noexcept;
+        size_t unsent() const noexcept;
+        size_t sendable() const noexcept;
+        void transmit(bool ack_owed, stack_time now, control_block_sender &sender);
+        void send_segment(tcp_sequence sequence, tcp_control control, byte_view payload, control_block_sender &sender);
+        void send_syn(control_block_sender &sender);
+        void send_ack(control_block_sender &sender);
+        void send_reset(tcp_sequence sequence, control_block_sender &sender);
+    };
+
+    static_assert(control_block<tcp_connection_block>);
+} // namespace minimaltcpip

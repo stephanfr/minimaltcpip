@@ -20,6 +20,16 @@ namespace minimaltcpip
         static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
         static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
 
+        //  As a connection would send it, before there are any.
+
+        static control_block_sender::send_result send_tcp(network_stack &stack, const ipv4_endpoints &addresses, const tcp_segment_fields &fields,
+                                                          byte_view payload, stack_time now)
+        {
+            network_stack::owner_sender sender(stack, control_block_id(), now);
+
+            return sender.send_tcp(addresses, fields, payload);
+        }
+
         static uint32_t owners(const network_stack &stack)
         {
             return stack.owners_;

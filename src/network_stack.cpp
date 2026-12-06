@@ -180,6 +180,19 @@ namespace minimaltcpip
         return binding.slot_;
     }
 
+    network_stack::index_result network_stack::binding_with(ipv4_address address) const
+    {
+        for (uint32_t index = 0; index < MAX_BINDINGS; index++)
+        {
+            if (links_[index].has_address() && (links_[index].config_.ip_address_ == address))
+            {
+                return index;
+            }
+        }
+
+        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+    }
+
     //  A free binding for the interface, emptied of what it held.
 
     network_stack::claim_result network_stack::claim(link_device &interface)
@@ -1018,6 +1031,36 @@ namespace minimaltcpip
                                                              stack_.output_.next_identification(), fields, byte_view(ECHO_DATA.bytes_).first(payload_length));
 
         return stack_.output_.send(*way, request, now_, owner_);
+    }
+
+    //  Out of the binding that has the source address, as udp_socket::reply() does, so a change of route can't change it.
+
+    control_block_sender::send_result network_stack::owner_sender::send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields,
+                                                                            byte_view payload)
+    {
+        const index_result index = stack_.binding_with(addresses.source_);
+        const route_result way = index ? stack_.output_.route_from(*index, addresses.destination_) : route_result(minstd::unexpected(send_result_code::NO_ROUTE));
+
+        if (!way)
+        {
+            stack_.increment(counter::IP_NO_ROUTE);
+            return minstd::unexpected(way.result_code());
+        }
+
+        if (stack_.output_.over_mtu(*way, addresses.destination_, ipv4_header::SIZE + tcp_segment::HEADER_SIZE + payload.length()))
+        {
+            stack_.increment(counter::IP_OVER_MTU);
+            return minstd::unexpected(send_result_code::TOO_LONG);
+        }
+
+        stack_.increment(counter::TCP_SENT);
+
+        if (fields.control_.rst_)
+        {
+            stack_.increment(counter::TCP_RESETS_SENT);
+        }
+
+        return stack_.output_.send(*way, tcp_segment_for(addresses, stack_.output_.next_identification(), fields, payload), now_, owner_);
     }
 
     void network_stack::on_send_failed(control_block_id owner, send_failure failure)

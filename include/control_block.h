@@ -50,6 +50,7 @@ namespace minimaltcpip
         ERROR_REPORTED,
         ADDRESS_CHANGED,            //  a binding's address came into or went out of use
         RELEASED,                   //  a binding's release was sent or given up, and the interface unbound
+        CONNECTED,                  //  a TCP connection's handshake finished
     };
 
     struct completion

@@ -147,6 +147,10 @@ namespace minimaltcpip
                                            const icmp_echo_fields&        fields,
                                            size_t                         payload_length ) override;
 
+			send_result send_tcp( const ipv4_endpoints&          addresses,
+                                  const tcp_segment_fields&      fields,
+                                  byte_view                      payload ) override;
+
 		private:
 			network_stack&          stack_;
 			control_block_id        owner_;
@@ -415,6 +419,7 @@ namespace minimaltcpip
 		//  UNBOUND for an id that no longer names a binding.
 
 		binding_index_result         find( control_block_id        binding ) const;
+		index_result                 binding_with( ipv4_address    address ) const;
 
 		using claim_result = minstd::value_result<bind_result_code, uint32_t>;
 

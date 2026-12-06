@@ -2808,6 +2808,71 @@ namespace
         CHECK_EQUAL(0U, nic.Pending());
     }
 
+    TEST(NetworkStackTests, AConnectionsSegmentLeavesFromItsAddress)
+    {
+        const minstd::array<uint8_t, 5> data = {'h', 'e', 'l', 'l', 'o'};
+        const tcp_segment_fields fields = {.ports_ = {.source_ = tcp_port(80), .destination_ = tcp_port(40000)},
+                                           .sequence_ = tcp_sequence(5000),
+                                           .acknowledgment_ = tcp_sequence(1001),
+                                           .control_ = {.ack_ = true},
+                                           .window_ = 16384};
+
+        LearnPeer();
+
+        //  To a host on the subnet, and to one beyond the gateway, which it goes through.
+
+        for (const ipv4_address to : {PEER, REMOTE})
+        {
+            const counter_values before = counter_snapshot(stack);
+
+            CHECK_TRUE(network_stack_test_access::send_tcp(stack, {.source_ = HOST, .destination_ = to}, fields, byte_view(data), now).has_value());
+            check_counter_changes(before, stack, counter_change{Counter::TCP_SENT}, counter_change{Counter::IP_SENT});
+
+            const FakeInterface::take_result sent = nic.Take();
+
+            CHECK_TRUE(sent.has_value());
+            CHECK_TRUE(ethernet_header::parse(sent->bytes())->destination() == PEER_MAC);
+
+            const ipv4_header::parse_result packet = ipv4_header::parse(*sent);
+            const tcp_segment::parse_result segment = tcp_segment::parse(*packet);
+
+            CHECK_TRUE(segment.has_value());
+            CHECK_TRUE(packet->source() == HOST);
+            CHECK_TRUE(packet->destination() == to);
+            CHECK_EQUAL(tcp_port(80), segment->source_port());
+            CHECK_EQUAL(tcp_port(40000), segment->destination_port());
+            CHECK_EQUAL(5000U, segment->sequence().value());
+            CHECK_EQUAL(1001U, segment->acknowledgment().value());
+            CHECK_TRUE(segment->control() == fields.control_);
+            CHECK_EQUAL(16384, segment->window());
+            CHECK_TRUE(segment->payload() == byte_view(data));
+        }
+
+        //  A connection's RST is one the stack sent.
+
+        const counter_values before = counter_snapshot(stack);
+
+        CHECK_TRUE(network_stack_test_access::send_tcp(stack, {.source_ = HOST, .destination_ = PEER}, {.ports_ = fields.ports_, .control_ = {.rst_ = true}},
+                                                       byte_view(), now)
+                       .has_value());
+        check_counter_changes(before, stack, counter_change{Counter::TCP_SENT}, counter_change{Counter::TCP_RESETS_SENT},
+                              counter_change{Counter::IP_SENT});
+        CHECK_TRUE(nic.Take().has_value());
+    }
+
+    TEST(NetworkStackTests, NoSegmentLeavesFromAnAddressTheStackDoesNotHave)
+    {
+        LearnPeer();
+
+        const counter_values before = counter_snapshot(stack);
+        const control_block_sender::send_result sent =
+            network_stack_test_access::send_tcp(stack, {.source_ = SILENT, .destination_ = PEER}, {.control_ = {.rst_ = true}}, byte_view(), now);
+
+        CHECK_EQUAL(static_cast<int>(control_block_sender::send_result_code::NO_ROUTE), static_cast<int>(sent.result_code()));
+        check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE});
+        CHECK_EQUAL(0U, nic.Pending());
+    }
+
     TEST(NetworkStackTests, NoErrorAnswersABroadcastAnErrorOrASourceThatIsNotOneHost)
     {
         const link_addresses to_everyone = {.source_ = PEER_MAC, .destination_ = ETHERNET_BROADCAST};

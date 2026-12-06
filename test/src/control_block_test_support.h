@@ -37,6 +37,15 @@ namespace minimaltcpip
             size_t                                payload_length_ = 0;
         };
 
+        static constexpr size_t SEGMENT_CAPACITY = 32;
+
+        struct sent_segment
+        {
+            ipv4_endpoints                        addresses_;
+            tcp_segment_fields                    fields_{};
+            byte_buffer<tcp_segment::MAX_PAYLOAD> payload_;
+        };
+
         send_result send_udp(udp_port source_port, const udp_endpoint &destination, byte_view payload) override
         {
             CHECK_TRUE(datagrams_sent_ < CAPACITY);
@@ -59,11 +68,27 @@ namespace minimaltcpip
             return result();
         }
 
+        send_result send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload) override
+        {
+            CHECK_TRUE(segments_sent_ < SEGMENT_CAPACITY);
+
+            sent_segment &sent = segments_[segments_sent_++];
+
+            sent.addresses_ = addresses;
+            sent.fields_ = fields;
+            sent.payload_.clear();
+            sent.payload_.append(payload);
+
+            return result();
+        }
+
         send_result_code                           result_ = send_result_code::SUCCESS;
         minstd::array<sent_datagram, CAPACITY>     datagrams_;
         size_t                                     datagrams_sent_ = 0;
         minstd::array<sent_echo, CAPACITY>         echoes_;
         size_t                                     echoes_sent_ = 0;
+        minstd::array<sent_segment, SEGMENT_CAPACITY> segments_;
+        size_t                                     segments_sent_ = 0;
 
     private:
         send_result result() const

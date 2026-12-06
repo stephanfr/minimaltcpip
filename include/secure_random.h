@@ -29,6 +29,7 @@ namespace minimaltcpip
         {
             DNS = 1,
             LOCAL_NETWORK,          //  DHCP and address checks, whose numbers everyone on the network sees
+            TCP,                    //  the key of initial sequence numbers
         };
 
         secure_random( const stack_key &key, purpose use ) noexcept;

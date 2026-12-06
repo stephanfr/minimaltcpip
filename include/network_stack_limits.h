@@ -53,6 +53,10 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr milliseconds PATH_MTU_LIFETIME{600000};     //  then the path may have grown again (RFC 1191 6.3)
     inline constexpr milliseconds ICMP_ERROR_INTERVAL{100};      //  the least time between two errors the stack sends
 
+    //  TCP
+
+    inline constexpr size_t   MAX_TCP_READ = 2048;               //  the most one receive() returns
+
     //  DNS
 
     inline constexpr uint32_t DNS_CACHE_ENTRIES = 16;

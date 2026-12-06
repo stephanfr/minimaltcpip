@@ -119,6 +119,7 @@ namespace
         secure_random same(test_key(), Purpose::LOCAL_NETWORK);
 
         CheckUnrelated(parent, secure_random(test_key(), Purpose::DNS));
+        CheckUnrelated(parent, secure_random(test_key(), Purpose::TCP));
         CheckUnrelated(parent, secure_random(test_key(2), Purpose::LOCAL_NETWORK));
 
         //  Two devices with the same key, forking alike.

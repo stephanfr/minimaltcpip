@@ -25,6 +25,8 @@ namespace minimaltcpip
         LOOKUP,
         UDP_SOCKET,
         BINDING,                    //  an interface's address: its DHCP client and address claim
+        TCP_CONNECTION,
+        TCP_LISTENER,
     };
 
     struct control_block_id
@@ -45,12 +47,14 @@ namespace minimaltcpip
 
     enum class completion_event : uint32_t
     {
-        SETTLED = 0,                //  an echo or lookup reached a final state
-        RECEIVED,                   //  a socket has datagrams to read: one reached its empty queue, or a read left some
+        SETTLED = 0,                //  an echo or lookup reached a final state, or a TCP connection ended
+        RECEIVED,                   //  a socket or TCP connection has something to read: it had none, or a read left some
         ERROR_REPORTED,
         ADDRESS_CHANGED,            //  a binding's address came into or went out of use
         RELEASED,                   //  a binding's release was sent or given up, and the interface unbound
         CONNECTED,                  //  a TCP connection's handshake finished
+        SENDABLE,                   //  a TCP connection has room again after a send() found too little
+        ACCEPTABLE,                 //  a TCP listener has a connection to accept: it had none, or accept() left some
     };
 
     struct completion

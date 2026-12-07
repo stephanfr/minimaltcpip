@@ -95,6 +95,74 @@ namespace minimaltcpip
         return stack_->get().take_udp_error(id_);
     }
 
+    tcp_connection::send_result tcp_connection::send(byte_view data, stack_time now)
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        return stack_->get().send_tcp_data(id_, data, now);
+    }
+
+    tcp_connection::receive_result tcp_connection::receive(stack_time now)
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        return stack_->get().receive_tcp(id_, now);
+    }
+
+    tcp_connection::shutdown_result tcp_connection::shutdown(stack_time now)
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        return stack_->get().shutdown_tcp(id_, now);
+    }
+
+    void tcp_connection::abort(stack_time now)
+    {
+        if (stack_)
+        {
+            stack_->get().abort_tcp(id_, now);
+        }
+    }
+
+    tcp_status tcp_connection::status() const
+    {
+        if (!stack_)
+        {
+            return tcp_status();
+        }
+
+        return stack_->get().tcp_status_for(id_);
+    }
+
+    tcp_connection::error_result tcp_connection::take_error()
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        return stack_->get().take_tcp_error(id_);
+    }
+
+    tcp_listener::accept_result tcp_listener::accept()
+    {
+        if (!stack_)
+        {
+            return minstd::unexpected(accept_tcp_result_code::CLOSED);
+        }
+
+        return stack_->get().accept_tcp(id_);
+    }
+
     lookup_status lookup::status() const
     {
         if (!stack_)

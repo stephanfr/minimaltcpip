@@ -159,6 +159,10 @@ namespace minimaltcpip
 
         bool                     over_mtu( const route_entry &way, ipv4_address destination, size_t datagram_length ) const noexcept;
 
+        //  The largest datagram the way sends the destination: the link's MTU, or a smaller path MTU learned for it.
+
+        uint32_t                 path_mtu( const route_entry &way, ipv4_address destination ) const noexcept;
+
         bool                     hop_is_known( const route_entry &way, stack_time now ) noexcept;
 
         //  Starts ARP for the next hop of something of our own, unless it has already started.

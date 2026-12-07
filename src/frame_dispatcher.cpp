@@ -77,9 +77,22 @@ namespace minimaltcpip
     {
         find_result any_interface = minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
 
+        if (key.connection_)
+        {
+            for (const entry &bound : entries_)
+            {
+                if (bound.used_ && same_local(key, bound.key_))
+                {
+                    return bound.owner_;
+                }
+            }
+        }
+
+        const dispatch_key without_connection = {.ethertype_ = key.ethertype_, .protocol_ = key.protocol_, .local_ = key.local_, .binding_ = key.binding_};
+
         for (const entry &bound : entries_)
         {
-            if (!bound.used_ || !same_local(key, bound.key_))
+            if (!bound.used_ || !same_local(without_connection, bound.key_))
             {
                 continue;
             }
@@ -124,6 +137,7 @@ namespace minimaltcpip
 
     bool frame_dispatcher::same_local(const dispatch_key &first, const dispatch_key &second) noexcept
     {
-        return (first.ethertype_ == second.ethertype_) && (first.protocol_ == second.protocol_) && (first.local_ == second.local_);
+        return (first.ethertype_ == second.ethertype_) && (first.protocol_ == second.protocol_) && (first.local_ == second.local_) &&
+               (first.connection_ == second.connection_);
     }
 } // namespace minimaltcpip

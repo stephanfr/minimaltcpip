@@ -139,6 +139,21 @@ namespace minimaltcpip
         return decided;
     }
 
+    classification classification::dispatch_tcp(const counter_set &counts, uint32_t binding, const ipv4_header &packet, const tcp_segment &segment,
+                                                const minstd::optional<immediate_reply> &if_unclaimed) noexcept
+    {
+        classification decided(disposition::DISPATCH, counts);
+
+        decided.reply_if_unclaimed_ = if_unclaimed;
+        decided.key_ = dispatch_key::for_tcp({.local_ = {.ip_address_ = packet.destination(), .port_ = segment.destination_port()},
+                                              .remote_ = {.ip_address_ = packet.source(), .port_ = segment.source_port()}},
+                                             binding);
+        decided.parsed_.ip_ = packet;
+        decided.parsed_.tcp_ = segment;
+
+        return decided;
+    }
+
     classification classification::dispatch_error(const counter_set &counts, const dispatch_key &key, const ipv4_header &packet,
                                                   const icmp_message &error, const icmp_quote &quote) noexcept
     {
@@ -334,7 +349,7 @@ namespace minimaltcpip
                                             unreachable(packet, icmp_message::CODE_PORT_UNREACHABLE));
     }
 
-    //  No connection takes a segment, so each is answered as RFC 9293 3.10.7.1 says for the CLOSED state.
+    //  One that nothing takes is answered as RFC 9293 3.10.7.1 says for the CLOSED state.
 
     classification frame_classifier::classify_tcp(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
     {
@@ -349,12 +364,15 @@ namespace minimaltcpip
 
         //  A segment sent to a broadcast is dropped (RFC 9293 MUST-57), and a RST is never answered.
 
-        if ((packet.destination() != context.ours().ip_address_) || segment->control().rst_)
+        if (packet.destination() != context.ours().ip_address_)
         {
             return classification::drop(counts);
         }
 
-        return classification::reply(counts, immediate_reply::tcp_reset(packet, *segment));
+        const minstd::optional<immediate_reply> reset =
+            segment->control().rst_ ? minstd::nullopt : minstd::optional<immediate_reply>(immediate_reply::tcp_reset(packet, *segment));
+
+        return classification::dispatch_tcp(counts, context.binding_, packet, *segment, reset);
     }
 
     //

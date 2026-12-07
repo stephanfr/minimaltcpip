@@ -20,6 +20,12 @@ namespace
     constexpr udp_port PORT(5000);
     constexpr udp_port RESERVED_PORT(68);
 
+    //  Two connections on port 80, from two ports of one peer.
+
+    const tcp_endpoints CONNECTION = {.local_ = {.ip_address_ = ipv4_address(10, 0, 2, 15), .port_ = tcp_port(80)},
+                                      .remote_ = {.ip_address_ = ipv4_address(10, 0, 2, 2), .port_ = tcp_port(40000)}};
+    const tcp_endpoints OTHER_CONNECTION = {.local_ = CONNECTION.local_, .remote_ = {.ip_address_ = ipv4_address(10, 0, 2, 2), .port_ = tcp_port(40001)}};
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(FrameDispatcherTests)
@@ -193,6 +199,73 @@ namespace
         //  A key in use is reported even when the table is full.
 
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT), LOOKUP);
+    }
+
+    TEST(FrameDispatcherTests, TcpKeysNameAConnectionOrAListenersPort)
+    {
+        const dispatch_key connection = dispatch_key::for_tcp(CONNECTION, 1U);
+        const dispatch_key listener = dispatch_key::for_tcp_listener(tcp_port(80));
+
+        CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, connection.ethertype_);
+        CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, connection.protocol_);
+        CHECK_EQUAL(80, connection.local_);
+        CHECK_EQUAL(1, *connection.binding_);
+        CHECK_TRUE(*connection.connection_ == CONNECTION);
+        CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, listener.protocol_);
+        CHECK_EQUAL(80, listener.local_);
+        CHECK_FALSE(listener.binding_.has_value());
+        CHECK_FALSE(listener.connection_.has_value());
+
+        CHECK_FALSE(dispatch_key::for_tcp(CONNECTION) == dispatch_key::for_tcp(OTHER_CONNECTION));
+        CHECK_FALSE(dispatch_key::for_tcp(CONNECTION) == listener);
+        CHECK_FALSE(listener == dispatch_key::for_udp(udp_port(80)));
+    }
+
+    TEST(FrameDispatcherTests, ASegmentFindsItsConnectionBeforeItsListener)
+    {
+        //  Whichever was bound first.
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(OTHER_CONNECTION), BINDING);
+
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, 0U));
+        CheckOwner(BINDING, dispatch_key::for_tcp(OTHER_CONNECTION, 0U));
+
+        dispatcher.unbind(BINDING);
+        CheckOwner(LOOKUP, dispatch_key::for_tcp(OTHER_CONNECTION, 0U));
+
+        dispatcher.unbind(LOOKUP);
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_tcp(OTHER_CONNECTION, 0U)).has_value());
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, 0U));
+    }
+
+    TEST(FrameDispatcherTests, AListenerSharesItsPortWithConnectionsButNotWithAnotherListener)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(OTHER_CONNECTION), BINDING);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(80)), SOCKET);
+
+        CheckBind(BindCode::IN_USE, dispatch_key::for_tcp(CONNECTION), LOOKUP);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_tcp_listener(tcp_port(80)), SOCKET);
+        CHECK_EQUAL(4, dispatcher.size());
+    }
+
+    TEST(FrameDispatcherTests, InUseTellsAConnectionFromAListener)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION), SOCKET);
+
+        CHECK_TRUE(dispatcher.in_use(dispatch_key::for_tcp(CONNECTION)));
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_tcp(OTHER_CONNECTION)));
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_tcp_listener(tcp_port(80))));
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CHECK_TRUE(dispatcher.in_use(dispatch_key::for_tcp_listener(tcp_port(80))));
+
+        dispatcher.unbind(SOCKET);
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_tcp(CONNECTION)));
+        CHECK_TRUE(dispatcher.in_use(dispatch_key::for_tcp_listener(tcp_port(80))));
     }
 
     TEST(FrameDispatcherTests, EveryResultCodeHasItsName)

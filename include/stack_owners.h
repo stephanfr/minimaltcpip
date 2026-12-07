@@ -19,6 +19,7 @@
 #include "net_bytes.h"
 #include "port_number.h"
 #include "stack_time.h"
+#include "tcp_connection_block.h"
 #include "udp.h"
 #include "udp_socket_block.h"
 
@@ -39,6 +40,13 @@ namespace minimaltcpip
         BAD_DESTINATION,            //  one no host can have, other than a broadcast, or one of our addresses or networks
         NO_ROUTE,
         NOT_SENT,                   //  the interface refused it
+    };
+
+    enum class accept_tcp_result_code : uint32_t
+    {
+        SUCCESS = 0,
+        EMPTY,                      //  no connection has finished its handshake
+        CLOSED,
     };
 
     enum class address_state : uint32_t
@@ -161,6 +169,98 @@ namespace minimaltcpip
         }
 
         udp_port                            port_;
+    };
+
+    //  A TCP connection, from network_stack::connect_tcp() or tcp_listener::accept().  Closing it hands it to the stack,
+    //      which sends what is queued and a FIN, or a RST if something received was never read, and finishes alone.
+    //
+    //      network_stack::connect_tcp_result opened = stack.connect_tcp({.ip_address_ = server, .port_ = tcp_port(80)}, {}, now);
+    //
+    //      if (opened)
+    //      {
+    //          (void)opened->send(request, now);      //  sent once the handshake finishes
+    //      }
+
+    class [[nodiscard]] tcp_connection : public control_block_owner
+    {
+    public:
+        using send_result = tcp_connection_block::send_result;
+        using receive_result = tcp_connection_block::receive_result;
+        using shutdown_result = tcp_connection_block::shutdown_result;
+        using error_result = tcp_connection_block::error_result;
+
+        tcp_connection( tcp_connection && ) noexcept = default;
+        tcp_connection &operator=( tcp_connection && ) noexcept = default;
+
+        //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
+        //      room again.
+
+        send_result                         send( byte_view         data,
+                                                  stack_time        now );
+
+        //  The oldest bytes received, up to MAX_TCP_READ, EMPTY, or END once the peer has finished and all it sent has
+        //      been read.  A read that leaves something to read reports RECEIVED again.  It can reopen the window, which
+        //      the peer is told of at once.
+
+        receive_result                      receive( stack_time        now );
+
+        //  A FIN after what is queued: this end sends no more, and can still read.
+
+        shutdown_result                     shutdown( stack_time        now );
+
+        //  Ends it at once, with a RST if the peer expects more from it.
+
+        void                                abort( stack_time        now );
+
+        //  A closed state once it is closed.
+
+        tcp_status                          status() const;
+
+        //  The latest error, once.  EMPTY when there is none.
+
+        error_result                        take_error();
+
+    private:
+        friend class network_stack;
+
+        tcp_connection( network_stack &stack, control_block_id id ) noexcept
+            : control_block_owner(stack, id)
+        {
+        }
+    };
+
+    //  A TCP port listened on, from network_stack::listen_tcp().  Its ACCEPTABLE completion means a connection has
+    //      finished its handshake.  Closing it resets the connections it hasn't handed out.
+
+    class [[nodiscard]] tcp_listener : public control_block_owner
+    {
+    public:
+        using accept_result = minstd::value_result<accept_tcp_result_code, tcp_connection>;
+
+        tcp_listener( tcp_listener && ) noexcept = default;
+        tcp_listener &operator=( tcp_listener && ) noexcept = default;
+
+        //  The port it was opened on, still given once it is closed.
+
+        tcp_port                            port() const noexcept
+        {
+            return port_;
+        }
+
+        //  The connection whose handshake finished first.  One that leaves another reports ACCEPTABLE again.
+
+        accept_result                       accept();
+
+    private:
+        friend class network_stack;
+
+        tcp_listener( network_stack &stack, control_block_id id, tcp_port port ) noexcept
+            : control_block_owner(stack, id),
+              port_(port)
+        {
+        }
+
+        tcp_port                            port_;
     };
 
     //  A name being resolved, from network_stack::start_lookup().  It settles by itself, and keeps what it found until

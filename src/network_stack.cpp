@@ -114,6 +114,24 @@ namespace minimaltcpip
             return {};
         }
 
+        //  The largest segment a datagram of 'mtu' bytes carries.
+
+        uint16_t mss_for(uint32_t mtu)
+        {
+            constexpr uint32_t HEADERS = ipv4_header::SIZE + tcp_segment::HEADER_SIZE;
+
+            const uint32_t mss = (mtu > HEADERS) ? (mtu - HEADERS) : 0;
+
+            return (mss < UINT16_MAX) ? static_cast<uint16_t>(mss) : UINT16_MAX;
+        }
+
+        //  What receive() would return something for: bytes, or the peer's end.
+
+        bool readable(const tcp_status &status)
+        {
+            return (status.readable_ > 0) || status.peer_finished_;
+        }
+
         //  Whether a binding can answer from the address a datagram was sent to: its own, or a broadcast it hears, which
         //      is answered from its own.
 
@@ -141,7 +159,8 @@ namespace minimaltcpip
     network_stack::network_stack(const stack_key &key)
         : output_(links_, statistics_, *this),
           dns_random_(key, secure_random::purpose::DNS),
-          local_network_random_(key, secure_random::purpose::LOCAL_NETWORK)
+          local_network_random_(key, secure_random::purpose::LOCAL_NETWORK),
+          isn_(key)
     {
         //  No socket gets the DHCP client's port.  On an interface whose client runs, start_dhcp() binds it to the client.
 
@@ -152,7 +171,7 @@ namespace minimaltcpip
     {
         if (owners_ != 0)
         {
-            minstd::contract_violation("network_stack destroyed with a binding, socket, lookup or echo still open", __FILE__, __LINE__);
+            minstd::contract_violation("network_stack destroyed with an owner still open", __FILE__, __LINE__);
         }
     }
 
@@ -685,6 +704,11 @@ namespace minimaltcpip
         const auto udp_input_for = [this, index](const classification &datagram, stack_time at)
         { return udp_input_from(datagram, binding_id(index), at); };
 
+        if (decided.parsed().tcp_ && (!owner || (owner->kind_ == control_block_kind::TCP_LISTENER)) && time_wait_input(decided, now))
+        {
+            return;
+        }
+
         switch (owner ? owner->kind_ : control_block_kind::NONE)
         {
         case control_block_kind::ECHO:
@@ -697,6 +721,14 @@ namespace minimaltcpip
 
         case control_block_kind::UDP_SOCKET:
             deliver(sockets_, *owner, udp_input_for, index, decided, now);
+            break;
+
+        case control_block_kind::TCP_CONNECTION:
+            deliver_tcp(*owner, decided, now);
+            break;
+
+        case control_block_kind::TCP_LISTENER:
+            listener_input(*owner, index, decided, now);
             break;
 
         case control_block_kind::BINDING:
@@ -748,11 +780,17 @@ namespace minimaltcpip
 
     void network_stack::unclaimed(uint32_t index, const classification &decided, stack_time now)
     {
-        if (decided.reply_if_unclaimed())
+        if (!decided.reply_if_unclaimed())
+        {
+            return;
+        }
+
+        if (decided.reply_if_unclaimed()->kind() == immediate_reply::reply_kind::ICMP_ERROR)
         {
             increment(counter::UDP_NO_PORT);
-            send_reply(index, *decided.reply_if_unclaimed(), now);
         }
+
+        send_reply(index, *decided.reply_if_unclaimed(), now);
     }
 
     void network_stack::send_icmp_error(uint32_t index, byte_view quote, const icmp_error_fields &error, stack_time now)
@@ -1090,6 +1128,8 @@ namespace minimaltcpip
 
         case control_block_kind::NONE:
         case control_block_kind::BINDING:
+        case control_block_kind::TCP_CONNECTION:     //  a lost segment is sent again
+        case control_block_kind::TCP_LISTENER:
             break;
         }
     }
@@ -1098,6 +1138,11 @@ namespace minimaltcpip
     {
         output_.forget_link(index);
         reassembler_.forget(index);
+
+        if (links_[index].has_address())
+        {
+            lose_tcp_address(links_[index].config_.ip_address_);
+        }
     }
 
     template <typename TABLE>
@@ -1156,6 +1201,15 @@ namespace minimaltcpip
         poll_table(echoes_, now);
         poll_table(lookups_, now);
         poll_table(sockets_, now);
+
+        connections_.for_each([&](control_block_id which, tcp_connection_record &record)
+                              {
+                                  if (now >= connection_deadline(record))
+                                  {
+                                      poll_connection(which, record, now);
+                                  } });
+
+        time_wait_.poll(now);
     }
 
     stack_time network_stack::next_deadline() const
@@ -1187,6 +1241,11 @@ namespace minimaltcpip
         echoes_.for_each(consider_block);
         lookups_.for_each(consider_block);
         sockets_.for_each(consider_block);
+
+        connections_.for_each([&](control_block_id, const tcp_connection_record &record)
+                              { consider(connection_deadline(record)); });
+
+        consider(time_wait_.next_deadline());
 
         return next;
     }
@@ -1363,7 +1422,12 @@ namespace minimaltcpip
 
     void network_stack::close(control_block_id owner)
     {
-        dispatcher_.unbind(owner);
+        //  A connection still talks to its peer once its owner has gone.
+
+        if (owner.kind_ != control_block_kind::TCP_CONNECTION)
+        {
+            dispatcher_.unbind(owner);
+        }
 
         switch (owner.kind_)
         {
@@ -1377,6 +1441,14 @@ namespace minimaltcpip
 
         case control_block_kind::UDP_SOCKET:
             sockets_.release(owner);
+            break;
+
+        case control_block_kind::TCP_CONNECTION:
+            close_connection(owner);
+            break;
+
+        case control_block_kind::TCP_LISTENER:
+            forget_listener(owner);
             break;
 
         case control_block_kind::BINDING:
@@ -1511,6 +1583,602 @@ namespace minimaltcpip
         return socket->take_error();
     }
 
+    network_stack::listen_tcp_result network_stack::listen_tcp(tcp_port port)
+    {
+        if (port == tcp_port())
+        {
+            return minstd::unexpected(listen_tcp_result_code::BAD_PORT);
+        }
+
+        if (dispatcher_.in_use(dispatch_key::for_tcp_listener(port)))
+        {
+            return minstd::unexpected(listen_tcp_result_code::PORT_IN_USE);
+        }
+
+        if (!listeners_.peek_free())
+        {
+            return minstd::unexpected(listen_tcp_result_code::NO_FREE_LISTENER);
+        }
+
+        const control_block_id which = *listeners_.allocate(port);
+
+        (void)dispatcher_.bind(dispatch_key::for_tcp_listener(port), which);     //  can't fail: checked free above
+
+        return tcp_listener(*this, which, port);
+    }
+
+    network_stack::connect_tcp_result network_stack::connect_tcp(const tcp_endpoint &remote, const connect_options &options, stack_time now)
+    {
+        recheck_links(now);
+
+        if (remote.port_ == tcp_port())
+        {
+            return minstd::unexpected(connect_tcp_result_code::BAD_PORT);
+        }
+
+        if (options.give_up_after_ && (*options.give_up_after_ <= milliseconds(0)))
+        {
+            return minstd::unexpected(connect_tcp_result_code::BAD_TIMEOUT);
+        }
+
+        const index_result chosen = options.local_address_ ? binding_with(*options.local_address_) : index_result(0U);
+
+        if (!chosen)
+        {
+            return minstd::unexpected(connect_tcp_result_code::BAD_LOCAL_ADDRESS);
+        }
+
+        const route_result way = options.local_address_ ? output_.route_from(*chosen, remote.ip_address_)
+                                                        : output_.route(remote.ip_address_, ipv4_output::destinations::HOSTS);
+
+        if (!way)
+        {
+            return minstd::unexpected((way.result_code() == send_result_code::BAD_DESTINATION) ? connect_tcp_result_code::BAD_DESTINATION
+                                                                                                : connect_tcp_result_code::NO_ROUTE);
+        }
+
+        if (!connections_.peek_free())
+        {
+            return minstd::unexpected(connect_tcp_result_code::NO_FREE_CONNECTION);
+        }
+
+        const ipv4_address local = output_.source_for(*way);
+        const tcp_endpoints endpoints = {.local_ = {.ip_address_ = local, .port_ = tcp_ephemeral_port(local, remote)}, .remote_ = remote};
+        const control_block_id which = open_connection(endpoints, links_[way->link()].mtu(), output_.path_mtu(*way, remote.ip_address_),
+                                                       options.give_up_after_.value_or(network_stack_limits::TCP_R2), now);
+        tcp_connection_block &block = connections_.find(which)->block_;
+        const tcp_status before = block.status();
+        owner_sender sender(*this, which, now);
+
+        apply_tcp_step(which, before, block.connect(now, sender), now);
+
+        return tcp_connection(*this, which);
+    }
+
+    //  Few of the 16,384 are taken, so a free one turns up at once.  It shares no port with a listener, though the
+    //      four-tuple would tell them apart, and names no connection that is open or in TIME-WAIT.
+
+    tcp_port network_stack::tcp_ephemeral_port(const ipv4_address &local, const tcp_endpoint &remote)
+    {
+        tcp_port port;
+        tcp_endpoints endpoints;
+
+        do
+        {
+            port = tcp_port(static_cast<uint16_t>(FIRST_EPHEMERAL_PORT + dns_random_() % EPHEMERAL_PORTS));
+            endpoints = {.local_ = {.ip_address_ = local, .port_ = port}, .remote_ = remote};
+        } while (dispatcher_.in_use(dispatch_key::for_tcp_listener(port)) || dispatcher_.in_use(dispatch_key::for_tcp(endpoints)) ||
+                 time_wait_.find(endpoints));
+
+        return port;
+    }
+
+    control_block_id network_stack::open_connection(const tcp_endpoints &endpoints, uint32_t link_mtu, uint32_t path_mtu, milliseconds give_up_after,
+                                                    stack_time now)
+    {
+        const ipv4_endpoints addresses = {.source_ = endpoints.local_.ip_address_, .destination_ = endpoints.remote_.ip_address_};
+        const tcp_ports ports = {.source_ = endpoints.local_.port_, .destination_ = endpoints.remote_.port_};
+        const control_block_id which = *connections_.allocate(tcp_connection_setup{.addresses_ = addresses,
+                                                                                   .ports_ = ports,
+                                                                                   .initial_sequence_ = isn_.initial_sequence(addresses, ports, now),
+                                                                                   .receive_mss_ = mss_for(link_mtu),
+                                                                                   .path_mss_ = mss_for(path_mtu),
+                                                                                   .give_up_after_ = give_up_after});
+
+        connections_.find(which)->order_ = ++tcp_order_;
+        (void)dispatcher_.bind(dispatch_key::for_tcp(endpoints), which);     //  can't fail: nothing has the four-tuple
+
+        return which;
+    }
+
+    void network_stack::free_connection(control_block_id connection)
+    {
+        dispatcher_.unbind(connection);
+        connections_.release(connection);
+    }
+
+    bool network_stack::evict_half_open()
+    {
+        minstd::optional<control_block_id> oldest;
+        uint64_t order = 0;
+
+        connections_.for_each([&](control_block_id which, const tcp_connection_record &record)
+                              {
+                                  if ((record.keeper_ == tcp_keeper::LISTENER) && !record.established_ && (!oldest || (record.order_ < order)))
+                                  {
+                                      oldest = which;
+                                      order = record.order_;
+                                  } });
+
+        if (!oldest)
+        {
+            return false;
+        }
+
+        free_connection(*oldest);
+        increment(counter::TCP_SYNS_DROPPED);
+
+        return true;
+    }
+
+    void network_stack::deliver_tcp(control_block_id connection, const classification &decided, stack_time now)
+    {
+        if (const auto found = connections_.find(connection))
+        {
+            const tcp_status before = found->block_.status();
+            owner_sender sender(*this, connection, now);
+
+            apply_tcp_step(connection, before, found->block_.on_input({.segment_ = *decided.parsed().tcp_, .now_ = now}, sender), now);
+        }
+    }
+
+    void network_stack::listener_input(control_block_id listener, uint32_t index, const classification &decided, stack_time now)
+    {
+        const tcp_control &control = decided.parsed().tcp_->control();
+
+        if (control.ack_)
+        {
+            unclaimed(index, decided, now);
+            return;
+        }
+
+        if (control.rst_ || !control.syn_)
+        {
+            return;
+        }
+
+        if (!connections_.peek_free() && !evict_half_open())
+        {
+            increment(counter::TCP_SYNS_DROPPED);
+            return;
+        }
+
+        const tcp_endpoints &endpoints = *decided.key().connection_;
+        const route_result way = output_.route_from(index, endpoints.remote_.ip_address_);
+
+        if (!way)
+        {
+            increment(counter::IP_NO_ROUTE);
+            return;
+        }
+
+        const control_block_id which = open_connection(endpoints, links_[index].mtu(), output_.path_mtu(*way, endpoints.remote_.ip_address_),
+                                                       network_stack_limits::TCP_R2, now);
+        tcp_connection_record &record = *connections_.find(which);
+        const tcp_status before = record.block_.status();
+        owner_sender sender(*this, which, now);
+
+        record.keeper_ = tcp_keeper::LISTENER;
+        record.listener_ = listener;
+        apply_tcp_step(which, before, record.block_.accept(*decided.parsed().tcp_, now, sender), now);
+    }
+
+    void network_stack::apply_tcp_step(control_block_id connection, const tcp_status &before, const step &taken, stack_time now)
+    {
+        taken.counts_.for_each([this](stack_counters which)
+                               { increment(which); });
+
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return;
+        }
+
+        tcp_connection_record &record = *found;
+        const tcp_status after = record.block_.status();
+
+        if (taken.event_ == completion_event::CONNECTED)
+        {
+            record.established_ = true;
+            record.order_ = ++tcp_order_;
+            increment(after.passive_ ? counter::TCP_ACCEPTS : counter::TCP_CONNECTS);
+        }
+
+        if ((taken.event_ == completion_event::SETTLED) && !record.established_)
+        {
+            increment(counter::TCP_CONNECT_FAILURES);
+        }
+
+        switch (record.keeper_)
+        {
+        case tcp_keeper::OWNER:
+            if (taken.event_ && (*taken.event_ != completion_event::RECEIVED))
+            {
+                complete({.which_ = connection, .event_ = *taken.event_});
+            }
+
+            if (!readable(before) && readable(after))
+            {
+                complete({.which_ = connection, .event_ = completion_event::RECEIVED});
+            }
+
+            if (record.wants_room_ && (after.state_ != tcp_state::CLOSED) && (after.queued_ < tcp_connection_block::SEND_BUFFER))
+            {
+                record.wants_room_ = false;
+                complete({.which_ = connection, .event_ = completion_event::SENDABLE});
+            }
+
+            if (after.state_ == tcp_state::CLOSED)
+            {
+                dispatcher_.unbind(connection);
+            }
+            break;
+
+        //  Nobody hears of a connection before it is accepted: its listener is told when there is one to accept, and
+        //      one that ends first goes as if it had never been.
+
+        case tcp_keeper::LISTENER:
+            if ((taken.event_ == completion_event::CONNECTED) && (ready_for(record.listener_).count_ == 1))
+            {
+                complete({.which_ = record.listener_, .event_ = completion_event::ACCEPTABLE});
+            }
+
+            if (after.state_ == tcp_state::CLOSED)
+            {
+                free_connection(connection);
+            }
+            break;
+
+        case tcp_keeper::CLOSING:
+        case tcp_keeper::RESETTING:
+        case tcp_keeper::STACK:
+            finish_alone(connection, record, now);
+            break;
+        }
+    }
+
+    void network_stack::finish_alone(control_block_id connection, tcp_connection_record &record, stack_time now)
+    {
+        const tcp_status status = record.block_.status();
+
+        if (status.state_ == tcp_state::TIME_WAIT)
+        {
+            time_wait_.add(record.block_.time_wait_entry());
+            free_connection(connection);
+        }
+        else if (status.state_ == tcp_state::CLOSED)
+        {
+            free_connection(connection);
+        }
+        else if (record.keeper_ != tcp_keeper::STACK)
+        {
+            return;
+        }
+        else if (status.readable_ > 0)
+        {
+            owner_sender sender(*this, connection, now);
+
+            record.block_.abort(sender);
+            free_connection(connection);
+        }
+        else if ((status.state_ == tcp_state::FIN_WAIT_2) && (record.give_up_at_ == NO_DEADLINE))
+        {
+            record.give_up_at_ = now + network_stack_limits::TCP_FIN_WAIT_2_TIMEOUT;
+        }
+    }
+
+    stack_time network_stack::connection_deadline(const tcp_connection_record &record) const
+    {
+        if ((record.keeper_ == tcp_keeper::CLOSING) || (record.keeper_ == tcp_keeper::RESETTING))
+        {
+            return stack_time();
+        }
+
+        const stack_time block = record.block_.next_deadline();
+
+        return (record.give_up_at_ < block) ? record.give_up_at_ : block;
+    }
+
+    void network_stack::poll_connection(control_block_id connection, tcp_connection_record &record, stack_time now)
+    {
+        const tcp_status before = record.block_.status();
+        owner_sender sender(*this, connection, now);
+
+        switch (record.keeper_)
+        {
+        case tcp_keeper::CLOSING:
+            if (before.readable_ > 0)
+            {
+                record.block_.abort(sender);
+                free_connection(connection);
+                return;
+            }
+
+            record.keeper_ = tcp_keeper::STACK;
+            (void)record.block_.shutdown(now, sender);      //  CLOSING when a FIN is already queued: nothing to do
+            apply_tcp_step(connection, before, step(), now);
+            return;
+
+        case tcp_keeper::RESETTING:
+            record.block_.abort(sender);
+            free_connection(connection);
+            return;
+
+        case tcp_keeper::STACK:
+            if (now >= record.give_up_at_)
+            {
+                record.block_.abort(sender);
+                free_connection(connection);
+                return;
+            }
+            break;
+
+        case tcp_keeper::OWNER:
+        case tcp_keeper::LISTENER:
+            break;
+        }
+
+        apply_tcp_step(connection, before, record.block_.on_deadline(now, sender), now);
+    }
+
+    bool network_stack::time_wait_input(const classification &decided, stack_time now)
+    {
+        const tcp_endpoints &endpoints = *decided.key().connection_;
+        const tcp_time_wait_table::find_result entry = time_wait_.find(endpoints);
+
+        if (!entry)
+        {
+            return false;
+        }
+
+        const tcp_segment_fields acknowledgment = {.ports_ = {.source_ = endpoints.local_.port_, .destination_ = endpoints.remote_.port_},
+                                                   .sequence_ = entry->snd_nxt_,
+                                                   .acknowledgment_ = entry->rcv_nxt_,
+                                                   .control_ = {.ack_ = true}};
+
+        switch (time_wait_.input(endpoints, *decided.parsed().tcp_, now))
+        {
+        case tcp_time_wait_answer::ACKNOWLEDGE:
+        {
+            owner_sender sender(*this, control_block_id(), now);
+
+            (void)sender.send_tcp({.source_ = endpoints.local_.ip_address_, .destination_ = endpoints.remote_.ip_address_}, acknowledgment,
+                                  byte_view());
+            return true;
+        }
+
+        case tcp_time_wait_answer::NOTHING:
+            return true;
+
+        case tcp_time_wait_answer::REOPEN:
+            break;
+        }
+
+        return false;
+    }
+
+    void network_stack::close_connection(control_block_id connection)
+    {
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return;
+        }
+
+        const tcp_state state = found->block_.status().state_;
+
+        if (state == tcp_state::TIME_WAIT)
+        {
+            time_wait_.add(found->block_.time_wait_entry());
+        }
+
+        if ((state == tcp_state::CLOSED) || (state == tcp_state::TIME_WAIT))
+        {
+            free_connection(connection);
+            return;
+        }
+
+        found->keeper_ = tcp_keeper::CLOSING;
+        found->wants_room_ = false;
+    }
+
+    void network_stack::lose_tcp_address(ipv4_address address)
+    {
+        connections_.for_each([&](control_block_id which, tcp_connection_record &record)
+                              {
+                                  if ((record.block_.status().endpoints_.local_.ip_address_ != address) || !record.block_.lose_address().event_)
+                                  {
+                                      return;
+                                  }
+
+                                  if (record.keeper_ == tcp_keeper::OWNER)
+                                  {
+                                      complete({.which_ = which, .event_ = completion_event::SETTLED});
+                                      dispatcher_.unbind(which);
+                                  }
+                                  else
+                                  {
+                                      free_connection(which);
+                                  } });
+    }
+
+    tcp_connection::send_result network_stack::send_tcp_data(control_block_id connection, byte_view data, stack_time now)
+    {
+        recheck_links(now);
+
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        owner_sender sender(*this, connection, now);
+        const tcp_connection::send_result queued = found->block_.send(data, now, sender);
+
+        if (queued ? (*queued < data.length()) : (queued.result_code() == tcp_connection_result_code::FULL))
+        {
+            found->wants_room_ = true;
+        }
+
+        return queued;
+    }
+
+    tcp_connection::receive_result network_stack::receive_tcp(control_block_id connection, stack_time now)
+    {
+        recheck_links(now);
+
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        owner_sender sender(*this, connection, now);
+        const tcp_connection::receive_result bytes = found->block_.receive(sender);
+
+        if (bytes && readable(found->block_.status()))
+        {
+            complete({.which_ = connection, .event_ = completion_event::RECEIVED});
+        }
+
+        return bytes;
+    }
+
+    tcp_connection::shutdown_result network_stack::shutdown_tcp(control_block_id connection, stack_time now)
+    {
+        recheck_links(now);
+
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        owner_sender sender(*this, connection, now);
+        const tcp_connection::shutdown_result shut = found->block_.shutdown(now, sender);
+
+        found->wants_room_ = false;
+
+        if (found->block_.status().state_ == tcp_state::CLOSED)
+        {
+            dispatcher_.unbind(connection);
+        }
+
+        return shut;
+    }
+
+    void network_stack::abort_tcp(control_block_id connection, stack_time now)
+    {
+        recheck_links(now);
+
+        if (const auto found = connections_.find(connection))
+        {
+            owner_sender sender(*this, connection, now);
+
+            found->block_.abort(sender);
+            found->wants_room_ = false;
+            dispatcher_.unbind(connection);
+        }
+    }
+
+    tcp_status network_stack::tcp_status_for(control_block_id connection) const
+    {
+        const auto found = connections_.find(connection);
+
+        return found ? found->block_.status() : tcp_status();
+    }
+
+    tcp_connection::error_result network_stack::take_tcp_error(control_block_id connection)
+    {
+        const auto found = connections_.find(connection);
+
+        if (!found)
+        {
+            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+        }
+
+        return found->block_.take_error();
+    }
+
+    network_stack::ready_connections network_stack::ready_for(control_block_id listener) const
+    {
+        ready_connections ready;
+        uint64_t order = 0;
+
+        connections_.for_each([&](control_block_id which, const tcp_connection_record &record)
+                              {
+                                  if ((record.keeper_ == tcp_keeper::LISTENER) && (record.listener_ == listener) && record.established_)
+                                  {
+                                      ready.count_++;
+
+                                      if (!ready.oldest_ || (record.order_ < order))
+                                      {
+                                          ready.oldest_ = which;
+                                          order = record.order_;
+                                      }
+                                  } });
+
+        return ready;
+    }
+
+    tcp_listener::accept_result network_stack::accept_tcp(control_block_id listener)
+    {
+        if (!listeners_.find(listener))
+        {
+            return minstd::unexpected(accept_tcp_result_code::CLOSED);
+        }
+
+        const ready_connections ready = ready_for(listener);
+
+        if (!ready.oldest_)
+        {
+            return minstd::unexpected(accept_tcp_result_code::EMPTY);
+        }
+
+        tcp_connection_record &record = *connections_.find(*ready.oldest_);
+
+        record.keeper_ = tcp_keeper::OWNER;
+
+        if (readable(record.block_.status()))
+        {
+            complete({.which_ = *ready.oldest_, .event_ = completion_event::RECEIVED});
+        }
+
+        if (ready.count_ > 1)
+        {
+            complete({.which_ = listener, .event_ = completion_event::ACCEPTABLE});
+        }
+
+        return tcp_connection(*this, *ready.oldest_);
+    }
+
+    void network_stack::forget_listener(control_block_id listener)
+    {
+        listeners_.release(listener);
+
+        connections_.for_each([&](control_block_id, tcp_connection_record &record)
+                              {
+                                  if ((record.keeper_ == tcp_keeper::LISTENER) && (record.listener_ == listener))
+                                  {
+                                      record.keeper_ = tcp_keeper::RESETTING;
+                                  } });
+    }
+
     network_stack::take_completion_result network_stack::take_completion()
     {
         return completion_queue_.take();
@@ -1613,6 +2281,136 @@ namespace minimaltcpip
             return "closed";
         case receive_udp_result_code::EMPTY:
             return "empty";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(connect_tcp_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case connect_tcp_result_code::SUCCESS:
+            return "connecting";
+        case connect_tcp_result_code::BAD_PORT:
+            return "bad port";
+        case connect_tcp_result_code::BAD_TIMEOUT:
+            return "bad timeout";
+        case connect_tcp_result_code::BAD_LOCAL_ADDRESS:
+            return "not an address in use";
+        case connect_tcp_result_code::BAD_DESTINATION:
+            return "bad destination";
+        case connect_tcp_result_code::NO_ROUTE:
+            return "no route";
+        case connect_tcp_result_code::NO_FREE_CONNECTION:
+            return "no free connection";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(listen_tcp_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case listen_tcp_result_code::SUCCESS:
+            return "listening";
+        case listen_tcp_result_code::BAD_PORT:
+            return "bad port";
+        case listen_tcp_result_code::PORT_IN_USE:
+            return "port in use";
+        case listen_tcp_result_code::NO_FREE_LISTENER:
+            return "no free listener";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(accept_tcp_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case accept_tcp_result_code::SUCCESS:
+            return "accepted";
+        case accept_tcp_result_code::EMPTY:
+            return "none to accept";
+        case accept_tcp_result_code::CLOSED:
+            return "closed";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(tcp_connection_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case tcp_connection_result_code::SUCCESS:
+            return "success";
+        case tcp_connection_result_code::FULL:
+            return "send buffer full";
+        case tcp_connection_result_code::EMPTY:
+            return "empty";
+        case tcp_connection_result_code::END:
+            return "end";
+        case tcp_connection_result_code::CLOSING:
+            return "closing";
+        case tcp_connection_result_code::CLOSED:
+            return "closed";
+        }
+
+        return "unknown";
+    }
+
+    //  RFC 9293's names.
+
+    minstd::string_view network_stack::to_string(tcp_state state) noexcept
+    {
+        switch (state)
+        {
+        case tcp_state::CLOSED:
+            return "CLOSED";
+        case tcp_state::SYN_SENT:
+            return "SYN-SENT";
+        case tcp_state::SYN_RECEIVED:
+            return "SYN-RECEIVED";
+        case tcp_state::ESTABLISHED:
+            return "ESTABLISHED";
+        case tcp_state::FIN_WAIT_1:
+            return "FIN-WAIT-1";
+        case tcp_state::FIN_WAIT_2:
+            return "FIN-WAIT-2";
+        case tcp_state::CLOSE_WAIT:
+            return "CLOSE-WAIT";
+        case tcp_state::CLOSING:
+            return "CLOSING";
+        case tcp_state::LAST_ACK:
+            return "LAST-ACK";
+        case tcp_state::TIME_WAIT:
+            return "TIME-WAIT";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(tcp_ending ending) noexcept
+    {
+        switch (ending)
+        {
+        case tcp_ending::OPEN:
+            return "open";
+        case tcp_ending::CLOSED:
+            return "closed";
+        case tcp_ending::REFUSED:
+            return "refused";
+        case tcp_ending::RESET:
+            return "reset";
+        case tcp_ending::TIMED_OUT:
+            return "timed out";
+        case tcp_ending::ABORTED:
+            return "aborted";
+        case tcp_ending::ADDRESS_LOST:
+            return "address lost";
         }
 
         return "unknown";

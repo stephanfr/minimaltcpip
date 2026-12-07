@@ -17,17 +17,20 @@
 #include "ipv4.h"
 #include "network_stack_limits.h"
 #include "port_number.h"
+#include "tcp.h"
 
 namespace minimaltcpip
 {
-    //  Identifies what a control block listens for, and what a received packet is looked up by.
+    //  Identifies what a control block listens for, and what a received packet is looked up by.  A TCP connection's key
+    //      names both ends, and a listener's only its port.
 
     struct dispatch_key
     {
         uint16_t                        ethertype_ = 0;
         uint8_t                         protocol_ = 0;
-        uint16_t                        local_ = 0;             //  UDP port, or ICMP echo identifier
+        uint16_t                        local_ = 0;             //  UDP or TCP port, or ICMP echo identifier
         minstd::optional<uint32_t>      binding_;               //  empty: any interface
+        minstd::optional<tcp_endpoints> connection_;            //  a TCP connection's, or a received segment's
 
         static dispatch_key for_udp( udp_port port, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
         {
@@ -37,6 +40,20 @@ namespace minimaltcpip
         static dispatch_key for_echo( uint16_t identifier, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
         {
             return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_ICMP, .local_ = identifier, .binding_ = binding};
+        }
+
+        static dispatch_key for_tcp_listener( tcp_port port ) noexcept
+        {
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_TCP, .local_ = port.value()};
+        }
+
+        static dispatch_key for_tcp( const tcp_endpoints &connection, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
+        {
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4,
+                    .protocol_ = ipv4_header::PROTOCOL_TCP,
+                    .local_ = connection.local_.port_.value(),
+                    .binding_ = binding,
+                    .connection_ = connection};
         }
 
         bool operator==( const dispatch_key & ) const noexcept = default;
@@ -74,7 +91,8 @@ namespace minimaltcpip
         static minstd::string_view to_string( bind_result_code code ) noexcept;
 
         //  A default-constructed owner reserves the key for good.  IN_USE for the same local value on an interface it is
-        //      already bound on, except that a key for one interface may be bound over one reserved for any, and wins.
+        //      already bound on, except that a key for one interface may be bound over one reserved for any, and wins.  A
+        //      connection's key clashes only with the same connection's, so a listener and its connections share a port.
 
         bind_result     bind( const dispatch_key &key, control_block_id owner );
 
@@ -82,7 +100,8 @@ namespace minimaltcpip
 
         void            unbind( control_block_id owner );
 
-        //  key.binding_ is the packet's interface: an entry for that interface, else one for any.
+        //  key.binding_ is the packet's interface: the entry for the segment's connection, else one for that interface,
+        //      else one for any.
 
         find_result     find( const dispatch_key &key ) const;
 
@@ -97,6 +116,8 @@ namespace minimaltcpip
         //  Few enough that a linear search is the quickest.
 
         minstd::array<entry, ENTRIES>        entries_;
+
+        //  The same protocol and local value, and the same connection or none.
 
         static bool     same_local( const dispatch_key &first, const dispatch_key &second ) noexcept;
     };

@@ -16,6 +16,7 @@
 #include "stack_time.h"
 #include "tcp.h"
 #include "tcp_buffers.h"
+#include "tcp_time_wait_table.h"
 
 namespace minimaltcpip
 {
@@ -45,6 +46,7 @@ namespace minimaltcpip
         RESET,
         TIMED_OUT,                  //  nothing new was acknowledged for R2
         ABORTED,                    //  by this end
+        ADDRESS_LOST,               //  its local address went out of use
     };
 
     enum class tcp_connection_result_code : uint32_t
@@ -54,7 +56,7 @@ namespace minimaltcpip
         EMPTY,                      //  nothing to read yet
         END,                        //  the peer has finished, and everything it sent has been read
         CLOSING,                    //  shutdown() was called
-        CLOSED,                     //  not open; from receive(), only once it was reset, refused, timed out or aborted
+        CLOSED,                     //  not open; from receive(), only once it ended other than by closing both ways
     };
 
     //  What a connection starts with.  Each pair is this end's, then the peer's.
@@ -89,9 +91,11 @@ namespace minimaltcpip
 
     struct tcp_status
     {
+        tcp_endpoints           endpoints_;
         tcp_state               state_ = tcp_state::CLOSED;
         tcp_ending              ending_ = tcp_ending::OPEN;
         bool                    passive_ = false;           //  opened by accept(), not connect()
+        bool                    peer_finished_ = false;     //  its FIN arrived, so END follows what is readable
         uint16_t                send_mss_ = 0;
         size_t                  queued_ = 0;                //  to send, or sent and not yet acknowledged
         size_t                  readable_ = 0;
@@ -188,6 +192,15 @@ namespace minimaltcpip
 
         error_result take_error();
 
+        //  Ends it without sending anything, as its local address went out of use: SETTLED, ADDRESS_LOST.  Nothing once
+        //      it has ended, in TIME-WAIT too.
+
+        step lose_address() noexcept;
+
+        //  What TIME-WAIT needs once the connection is gone.  Meaningful only in TIME-WAIT.
+
+        tcp_time_wait_entry time_wait_entry() const noexcept;
+
     private:
         tcp_connection_setup                    setup_;
         tcp_state                               state_ = tcp_state::CLOSED;
@@ -241,6 +254,7 @@ namespace minimaltcpip
         step end(tcp_ending ending) noexcept;
         step time_wait(stack_time now) noexcept;
 
+        tcp_endpoints endpoints() const noexcept;
         bool sending() const noexcept;
         bool receiving() const noexcept;
         bool failed() const noexcept;

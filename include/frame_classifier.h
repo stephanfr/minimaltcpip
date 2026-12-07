@@ -172,6 +172,7 @@ namespace minimaltcpip
         minstd::optional<icmp_message>       icmp_;
         minstd::optional<icmp_quote>         quote_;
         minstd::optional<udp_datagram>       udp_;
+        minstd::optional<tcp_segment>        tcp_;
     };
 
     //  What to do with a frame or datagram, and what to count.  Each factory takes everything its action needs, and sets
@@ -196,7 +197,7 @@ namespace minimaltcpip
                                                       const ipv4_header     &packet,
                                                       const icmp_message    &redirect ) noexcept;
 
-        //  These two make the key, which always names the interface.
+        //  These three make the key, which always names the interface.
 
         static classification       dispatch_udp( const counter_set         &counts,
                                                   uint32_t                  binding,
@@ -208,6 +209,12 @@ namespace minimaltcpip
                                                    uint32_t                 binding,
                                                    const ipv4_header        &packet,
                                                    const icmp_message       &echo_reply ) noexcept;
+
+        static classification       dispatch_tcp( const counter_set                         &counts,
+                                                  uint32_t                                  binding,
+                                                  const ipv4_header                         &packet,
+                                                  const tcp_segment                         &segment,
+                                                  const minstd::optional<immediate_reply>   &if_unclaimed ) noexcept;
 
         //  The key is that of whoever sent what the error quotes.
 
@@ -234,7 +241,7 @@ namespace minimaltcpip
             return reply_now_;
         }
 
-        //  DISPATCH, for a UDP datagram: sent when no owner takes it.
+        //  DISPATCH, for a UDP datagram or a TCP segment that isn't a RST: sent when no owner takes it.
 
         const minstd::optional<immediate_reply> &reply_if_unclaimed() const noexcept
         {

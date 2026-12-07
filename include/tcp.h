@@ -96,6 +96,24 @@ namespace minimaltcpip
         tcp_port destination_;
     };
 
+    struct tcp_endpoint
+    {
+        ipv4_address ip_address_;
+        tcp_port port_;
+
+        bool operator==(const tcp_endpoint &) const noexcept = default;
+    };
+
+    //  A connection's name: this end's endpoint, then the peer's.
+
+    struct tcp_endpoints
+    {
+        tcp_endpoint local_;
+        tcp_endpoint remote_;
+
+        bool operator==(const tcp_endpoints &) const noexcept = default;
+    };
+
     //  A received segment: its header's fields, and its payload where it lies in the received frame.  Valid while that
     //      frame is.
 

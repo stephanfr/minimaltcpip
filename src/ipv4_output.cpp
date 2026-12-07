@@ -163,6 +163,11 @@ namespace minimaltcpip
         return datagram_length > mtu_to(way.link(), destination);
     }
 
+    uint32_t ipv4_output::path_mtu(const route_entry &way, ipv4_address destination) const noexcept
+    {
+        return bound_link(way.link()) ? mtu_to(way.link(), destination) : ipv4_link::DEFAULT_MTU;
+    }
+
     bool ipv4_output::hop_is_known(const route_entry &way, stack_time now) noexcept
     {
         return is_broadcast_hop(way) || neighbours_[way.link()].lookup(way.next_hop(), now, arp_cache::entry_use::OTHERS).has_value();

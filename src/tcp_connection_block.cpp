@@ -484,9 +484,11 @@ namespace minimaltcpip
 
     tcp_status tcp_connection_block::status() const noexcept
     {
-        return {.state_ = state_,
+        return {.endpoints_ = endpoints(),
+                .state_ = state_,
                 .ending_ = ending_,
                 .passive_ = passive_,
+                .peer_finished_ = fin_received_,
                 .send_mss_ = send_mss_,
                 .queued_ = send_buffer_.length(),
                 .readable_ = receive_buffer_.length()};
@@ -615,6 +617,21 @@ namespace minimaltcpip
         return error;
     }
 
+    step tcp_connection_block::lose_address() noexcept
+    {
+        if ((state_ == tcp_state::CLOSED) || (state_ == tcp_state::TIME_WAIT))
+        {
+            return {};
+        }
+
+        return end(tcp_ending::ADDRESS_LOST);
+    }
+
+    tcp_time_wait_entry tcp_connection_block::time_wait_entry() const noexcept
+    {
+        return {.endpoints_ = endpoints(), .snd_nxt_ = snd_nxt_, .rcv_nxt_ = rcv_nxt_, .ends_ = time_wait_end_};
+    }
+
     //  RFC 9293 3.10.7.4's table: some of it must lie in the window, or be at RCV.NXT when the window is closed.
 
     bool tcp_connection_block::acceptable(const tcp_segment &segment) const noexcept
@@ -706,6 +723,12 @@ namespace minimaltcpip
         time_wait_end_ = now + TIME_WAIT_DURATION;
 
         return {.event_ = completion_event::SETTLED};
+    }
+
+    tcp_endpoints tcp_connection_block::endpoints() const noexcept
+    {
+        return {.local_ = {.ip_address_ = setup_.addresses_.source_, .port_ = setup_.ports_.source_},
+                .remote_ = {.ip_address_ = setup_.addresses_.destination_, .port_ = setup_.ports_.destination_}};
     }
 
     //  Data can go out until the FIN does.

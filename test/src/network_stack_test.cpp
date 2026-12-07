@@ -2796,6 +2796,20 @@ namespace
         }
     }
 
+    TEST(NetworkStackTests, AResetForNoConnectionIsNotAnswered)
+    {
+        LearnPeer();
+
+        const counter_values before = counter_snapshot(stack);
+
+        stack.input(nic, tcp_segment_for({.source_ = PEER, .destination_ = HOST}, 1, {.ports_ = {.source_ = tcp_port(40000), .destination_ = tcp_port(80)}, .control_ = {.rst_ = true}}, {})
+                             .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}),
+                    now);
+        check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
+                              counter_change{Counter::TCP_RECEIVED});
+        CHECK_EQUAL(0U, nic.Pending());
+    }
+
     TEST(NetworkStackTests, NoResetGoesToANextHopNotYetKnown)
     {
         const counter_values before = counter_snapshot(stack);

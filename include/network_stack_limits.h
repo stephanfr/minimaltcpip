@@ -55,11 +55,15 @@ namespace minimaltcpip::network_stack_limits
 
     //  TCP
 
+    inline constexpr uint32_t MAX_TCP_CONNECTIONS = 8;           //  accepted, connected and half-open together
+    inline constexpr uint32_t MAX_TCP_LISTENERS = 4;
     inline constexpr size_t   MAX_TCP_READ = 2048;               //  the most one receive() returns
     inline constexpr size_t   TCP_SEND_BUFFER = 16384;           //  each connection's
     inline constexpr size_t   TCP_RECEIVE_BUFFER = 16384;        //  each connection's: the most window it offers
     inline constexpr milliseconds TCP_CHALLENGE_ACK_INTERVAL{100};   //  the least time between a connection's challenge ACKs
     inline constexpr milliseconds TCP_TIME_WAIT{60000};          //  2 MSL, with an MSL of 30 s
+    inline constexpr uint32_t TCP_TIME_WAIT_ENTRIES = 32;        //  connections in TIME-WAIT, which hold no buffers
+    inline constexpr milliseconds TCP_FIN_WAIT_2_TIMEOUT{60000}; //  a closed connection's wait for the peer's FIN
     inline constexpr milliseconds TCP_MIN_RTO{1000};             //  RFC 6298 2.4
     inline constexpr milliseconds TCP_MAX_RTO{60000};            //  RFC 6298 2.5
     inline constexpr uint32_t TCP_R1 = 3;                        //  retransmissions of a segment before the application hears
@@ -84,7 +88,8 @@ namespace minimaltcpip::network_stack_limits
 
     //  Derived from the values above, not tuned directly.
 
-    inline constexpr uint32_t MAX_CONTROL_BLOCKS = MAX_ECHOES + MAX_LOOKUPS + MAX_UDP_SOCKETS + MAX_NETWORK_INTERFACE_BINDINGS;
+    inline constexpr uint32_t MAX_CONTROL_BLOCKS =
+        MAX_ECHOES + MAX_LOOKUPS + MAX_UDP_SOCKETS + MAX_NETWORK_INTERFACE_BINDINGS + MAX_TCP_CONNECTIONS + MAX_TCP_LISTENERS;
     inline constexpr uint32_t COMPLETION_CAPACITY = 2 * MAX_CONTROL_BLOCKS;
 
     static_assert(MAX_NETWORK_INTERFACE_BINDINGS >= 1);

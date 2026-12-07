@@ -1290,6 +1290,81 @@ namespace
         CheckCode(Code::END, a.block().receive(a.sender()).result_code());
     }
 
+    TEST(TcpClosingTests, StatusNamesTheEndpointsAndWhetherThePeerHasFinished)
+    {
+        Open(a, b);
+
+        CHECK_TRUE(a.status().endpoints_ ==
+                   (tcp_endpoints{.local_ = {.ip_address_ = HOST, .port_ = A_PORT}, .remote_ = {.ip_address_ = PEER, .port_ = B_PORT}}));
+        CHECK_TRUE(b.status().endpoints_ ==
+                   (tcp_endpoints{.local_ = {.ip_address_ = PEER, .port_ = B_PORT}, .remote_ = {.ip_address_ = HOST, .port_ = A_PORT}}));
+        CHECK_FALSE(b.status().peer_finished_);
+
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        Deliver(a, b);
+
+        CHECK_TRUE(b.status().peer_finished_);
+        CHECK_FALSE(a.status().peer_finished_);
+    }
+
+    TEST(TcpClosingTests, LosingItsAddressEndsAConnectionWithoutAWord)
+    {
+        Open(a, b);
+        a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true}, .window_ = 10000}, 0, 10);
+        a.Take();
+        CHECK_EQUAL(10U, a.status().readable_);
+
+        check_step(a.block().lose_address(), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::CLOSED, Ending::ADDRESS_LOST);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(a.block().next_deadline() == NO_DEADLINE);
+        CheckCode(Code::CLOSED, a.block().receive(a.sender()).result_code());
+
+        //  Once ended, or in TIME-WAIT, nothing changes.
+
+        check_step(a.block().lose_address(), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::CLOSED, Ending::ADDRESS_LOST);
+
+        End c(A_SETUP);
+        End d(B_SETUP);
+
+        Open(c, d);
+        CHECK_TRUE(c.block().shutdown(START, c.sender()).has_value());
+        Deliver(c, d);
+        Deliver(d, c);
+        CHECK_TRUE(d.block().shutdown(START, d.sender()).has_value());
+        Deliver(d, c);
+        CheckState(c, State::TIME_WAIT, Ending::CLOSED);
+
+        check_step(c.block().lose_address(), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(c, State::TIME_WAIT, Ending::CLOSED);
+    }
+
+    TEST(TcpClosingTests, TimeWaitsEntryHoldsTheNextSequenceNumbersEachWay)
+    {
+        Open(a, b);
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        Deliver(a, b);
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        Deliver(a, b);
+        Deliver(b, a);
+        CHECK_TRUE(b.block().shutdown(START, b.sender()).has_value());
+
+        const stack_time later = START + milliseconds(700);
+
+        Deliver(b, a, later);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+
+        //  A sent 10 bytes and a FIN after its SYN; B sent only its FIN.
+
+        const tcp_time_wait_entry entry = a.block().time_wait_entry();
+
+        CHECK_TRUE(entry.endpoints_ == a.status().endpoints_);
+        CHECK_EQUAL(112U, entry.snd_nxt_.value());
+        CHECK_EQUAL(302U, entry.rcv_nxt_.value());
+        CHECK_TRUE(entry.ends_ == later + network_stack_limits::TCP_TIME_WAIT);
+    }
+
     TEST(TcpClosingTests, AbortSendsARstOnlyWhereThePeerExpectsOne)
     {
         //  Synchronized, with the peer still to hear from this end: a RST at SND.NXT.

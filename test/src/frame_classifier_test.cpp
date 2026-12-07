@@ -118,18 +118,18 @@ namespace
         return tcp_segment_for(endpoints, 7, fields, data).to_frame(link);
     }
 
-    //  A copy of the RST a segment was answered with, from HOST to PEER and from port 80 to port 40000.
+    //  A copy of the RST a segment is answered with if nothing takes it, from HOST to PEER and from port 80 to port 40000.
 
     tcp_segment_fields CheckReset(const classification &decided)
     {
-        CheckDisposition(disposition::REPLY, decided);
+        CheckDisposition(disposition::DISPATCH, decided);
         CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED);
-        CHECK_TRUE(decided.reply_now().has_value());
-        CHECK_EQUAL(static_cast<int>(ReplyKind::TCP_RESET), static_cast<int>(decided.reply_now()->kind()));
-        CHECK_TRUE(decided.reply_now()->addresses().source_ == HOST);
-        CHECK_TRUE(decided.reply_now()->addresses().destination_ == PEER);
+        CHECK_TRUE(decided.reply_if_unclaimed().has_value());
+        CHECK_EQUAL(static_cast<int>(ReplyKind::TCP_RESET), static_cast<int>(decided.reply_if_unclaimed()->kind()));
+        CHECK_TRUE(decided.reply_if_unclaimed()->addresses().source_ == HOST);
+        CHECK_TRUE(decided.reply_if_unclaimed()->addresses().destination_ == PEER);
 
-        const tcp_segment_fields &reset = decided.reply_now()->segment();
+        const tcp_segment_fields &reset = decided.reply_if_unclaimed()->segment();
 
         CHECK_EQUAL(tcp_port(80), reset.ports_.source_);
         CHECK_EQUAL(tcp_port(40000), reset.ports_.destination_);
@@ -721,13 +721,40 @@ namespace
         }
     }
 
+    TEST(FrameClassifierTcpTests, ASegmentIsDispatchedByItsConnectionOnItsInterface)
+    {
+        const tcp_segment_fields fields = {.ports_ = TO_PORT_80, .sequence_ = tcp_sequence(500), .acknowledgment_ = tcp_sequence(9000),
+                                           .control_ = {.ack_ = true}, .window_ = 4096};
+        const ethernet_frame frame = TcpFrame(fields, byte_view(DATA));
+        const classification decided = frame_classifier::classify_ipv4(context, frame, false);
+
+        CheckDisposition(disposition::DISPATCH, decided);
+        CHECK_TRUE(decided.key() == dispatch_key::for_tcp({.local_ = {.ip_address_ = HOST, .port_ = tcp_port(80)},
+                                                           .remote_ = {.ip_address_ = PEER, .port_ = tcp_port(40000)}},
+                                                          BINDING));
+        CHECK_TRUE(decided.parsed().ip_.has_value());
+        CHECK_TRUE(decided.parsed().tcp_.has_value());
+        CHECK_EQUAL(500U, decided.parsed().tcp_->sequence().value());
+        CHECK_EQUAL(9000U, decided.parsed().tcp_->acknowledgment().value());
+        CHECK_EQUAL(4096, decided.parsed().tcp_->window());
+        CHECK_TRUE(decided.parsed().tcp_->payload() == byte_view(DATA));
+
+        const classify_context other{.binding_ = OTHER_BINDING, .hardware_ = HOST_MAC, .mtu_ = MTU, .configurations_ = Configurations()};
+        const classification elsewhere = frame_classifier::classify_ipv4(other, TcpFrame(fields, {}, {.source_ = PEER, .destination_ = OTHER_HOST}), false);
+
+        CHECK_TRUE(elsewhere.key() == dispatch_key::for_tcp({.local_ = {.ip_address_ = OTHER_HOST, .port_ = tcp_port(80)},
+                                                             .remote_ = {.ip_address_ = PEER, .port_ = tcp_port(40000)}},
+                                                            OTHER_BINDING));
+    }
+
     TEST(FrameClassifierTcpTests, AResetIsNeverAnswered)
     {
         for (const tcp_control control : {tcp_control{.rst_ = true}, tcp_control{.ack_ = true, .rst_ = true}, tcp_control{.rst_ = true, .syn_ = true}})
         {
             const classification decided = frame_classifier::classify_ipv4(context, TcpFrame({.ports_ = TO_PORT_80, .control_ = control}), false);
 
-            CheckDropped(decided);
+            CheckDisposition(disposition::DISPATCH, decided);
+            CHECK_FALSE(decided.reply_if_unclaimed().has_value());
             CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::TCP_RECEIVED);
         }
     }
@@ -755,7 +782,7 @@ namespace
 
         const classification decided = frame_classifier::classify_datagram(context, *header);
 
-        CheckDisposition(disposition::REPLY, decided);
+        CheckDisposition(disposition::DISPATCH, decided);
         CheckCounts(decided.counts(), Counter::TCP_RECEIVED);
     }
 

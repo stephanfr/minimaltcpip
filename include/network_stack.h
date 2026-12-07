@@ -42,24 +42,28 @@
 #include "stack_key.h"
 #include "stack_owners.h"
 #include "stack_time.h"
+#include "tcp_connection_block.h"
+#include "tcp_isn_generator.h"
+#include "tcp_time_wait_table.h"
 #include "udp.h"
 #include "udp_socket_block.h"
 
 namespace minimaltcpip
 {
-	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, a DHCP client per interface
-	//      and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time as a stack_time.
+	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client per
+	//      interface and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time as a
+	//      stack_time.
 	//
 	//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
-	//      echo, a lookup, a socket or an interface's DHCP client) reaches it through frame_dispatcher.  The control block
-	//      returns what it did as a step, which the stack counts and, if something completed, queues for
-	//      take_completion().  Everything the stack sends goes out through ipv4_output.
+	//      echo, a lookup, a socket, a TCP connection or listener, or an interface's DHCP client) reaches it through
+	//      frame_dispatcher.  The control block returns what it did as a step, which the stack counts and, if something
+	//      completed, queues for take_completion().  Everything the stack sends goes out through ipv4_output.
 	//
 	//      A link that has come up again may be on another network, so its address, static or leased, goes out of use
 	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
 	//      doesn't matter.
 	//
-	//      It holds its tables and queues inline, some 50 KB.  create() allocates them all at once, and is the only way to
+	//      It holds its tables and queues inline, some 320 KB.  create() allocates them all at once, and is the only way to
 	//      make one, so none can be on a task stack or without a key.
 
 #ifdef INCLUDE_TEST_HELPERS
@@ -76,6 +80,8 @@ namespace minimaltcpip
 		static constexpr uint16_t        FIRST_EPHEMERAL_PORT = network_stack_limits::FIRST_EPHEMERAL_PORT;
 		static constexpr uint32_t        MAX_LOOKUPS = network_stack_limits::MAX_LOOKUPS;
 		static constexpr uint32_t        EPHEMERAL_PORTS = 65536 - FIRST_EPHEMERAL_PORT;
+		static constexpr uint32_t        MAX_TCP_CONNECTIONS = network_stack_limits::MAX_TCP_CONNECTIONS;
+		static constexpr uint32_t        MAX_TCP_LISTENERS = network_stack_limits::MAX_TCP_LISTENERS;
 
 		static_assert((65536 % MAX_ECHOES) == 0, "an echo's slot must survive its identifier wrapping");
 
@@ -97,6 +103,41 @@ namespace minimaltcpip
 		using send_result_code = ipv4_output::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 		using binding_index_result = minstd::value_result<minimaltcpip::binding_result_code, uint32_t>;
+
+		//  Who a connection answers to.  Only an OWNER hears of what it does.
+
+		enum class tcp_keeper : uint32_t
+		{
+			OWNER = 0,
+			LISTENER,				//  listener_, until accept() hands it out
+			CLOSING,				//  its owner closed it: poll() sends the FIN
+			RESETTING,				//  its listener closed before handing it out: poll() resets it
+			STACK,					//  the stack finishes the close alone
+		};
+
+		struct tcp_connection_record
+		{
+			explicit tcp_connection_record( const tcp_connection_setup&        setup ) noexcept
+				: block_(setup)
+			{
+			}
+
+			tcp_connection_block           block_;
+			tcp_keeper                     keeper_ = tcp_keeper::OWNER;
+			control_block_id               listener_;
+			uint64_t                       order_ = 0;			   //  of opening, then of finishing its handshake
+			bool                           established_ = false;   //  its handshake finished
+			bool                           wants_room_ = false;	   //  a send() found too little room
+			stack_time                     give_up_at_ = NO_DEADLINE;	//  kept by the STACK in FIN-WAIT-2
+		};
+
+		//  A listener's connections whose handshake has finished, which accept() hasn't handed out.
+
+		struct ready_connections
+		{
+			minstd::optional<control_block_id>      oldest_;
+			uint32_t                                count_ = 0;
+		};
 
 		//  What a binding's DHCP client or address claim sends goes out on that binding.
 
@@ -182,6 +223,14 @@ namespace minimaltcpip
 			size_t          payload_length_ = 0;
 		};
 
+		//  How connect_tcp() opens a connection.  Name the fields: {.give_up_after_ = milliseconds(30000)}.
+
+		struct connect_options
+		{
+			minstd::optional<ipv4_address>        local_address_;	   //  one in use; else the route's (RFC 9293 MUST-43)
+			minstd::optional<milliseconds>        give_up_after_;	   //  R2 (MUST-21): a SYN is still sent for 3 minutes
+		};
+
 		using echo_state = minimaltcpip::echo_state;
 		using echo_status = minimaltcpip::echo_status;
 		using lookup_state = minimaltcpip::lookup_state;
@@ -241,12 +290,38 @@ namespace minimaltcpip
 		using send_udp_result_code = minimaltcpip::send_udp_result_code;
 		using receive_udp_result_code = minimaltcpip::receive_udp_result_code;
 
+		enum class connect_tcp_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			BAD_PORT,
+			BAD_TIMEOUT,			//  give_up_after_ isn't positive
+			BAD_LOCAL_ADDRESS,		//  not one the stack has in use
+			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks (MUST-46)
+			NO_ROUTE,
+			NO_FREE_CONNECTION,
+		};
+
+		enum class listen_tcp_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			BAD_PORT,
+			PORT_IN_USE,
+			NO_FREE_LISTENER,
+		};
+
+		using accept_tcp_result_code = minimaltcpip::accept_tcp_result_code;
+		using tcp_connection_result_code = minimaltcpip::tcp_connection_result_code;
+		using tcp_state = minimaltcpip::tcp_state;
+		using tcp_ending = minimaltcpip::tcp_ending;
+
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
 		using bind_result = minstd::value_result<bind_result_code, binding>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
+		using connect_tcp_result = minstd::value_result<connect_tcp_result_code, tcp_connection>;
+		using listen_tcp_result = minstd::value_result<listen_tcp_result_code, tcp_listener>;
 
 		using take_completion_result_code = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result_code;
 		using take_completion_result = completion_queue<network_stack_limits::COMPLETION_CAPACITY>::take_result;
@@ -283,7 +358,8 @@ namespace minimaltcpip
                                             const ethernet_frame&        frame,
                                             stack_time                   now );
 
-		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases.
+		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
+		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes poll() due at once.
 
 		void                         poll( stack_time        now );
 
@@ -310,6 +386,19 @@ namespace minimaltcpip
 		//      socket queues up to udp_socket_block::QUEUE_DEPTH datagrams and drops the rest.
 
 		open_udp_result              open_udp( udp_port        port );
+
+		//  Sends a SYN to 'remote' from an ephemeral port: CONNECTED once the peer answers, SETTLED if it refuses or never
+		//      does.  What is sent before then waits for the handshake.
+
+		connect_tcp_result           connect_tcp( const tcp_endpoint&          remote,
+                                                  const connect_options&       options,
+                                                  stack_time                   now );
+
+		//  Listens on 'port' on every interface.  Each connection a SYN opens takes one of the MAX_TCP_CONNECTIONS slots
+		//      until it has been accepted and closed.  When none is free, a SYN takes the slot of the oldest connection a
+		//      listener has not finished its handshake with, or is dropped (RFC 4987 3.4).
+
+		listen_tcp_result            listen_tcp( tcp_port        port );
 
 		//  What changed since the last call, oldest first.  OVERFLOWED: some were lost, so re-check everything.
 
@@ -345,6 +434,18 @@ namespace minimaltcpip
 
 		static minstd::string_view   to_string( receive_udp_result_code        code ) noexcept;
 
+		static minstd::string_view   to_string( connect_tcp_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( listen_tcp_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( accept_tcp_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( tcp_connection_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( tcp_state        state ) noexcept;
+
+		static minstd::string_view   to_string( tcp_ending        ending ) noexcept;
+
 		static minstd::string_view   to_string( counter        which ) noexcept;
 
 		uint64_t                     count( counter        which ) const noexcept
@@ -367,6 +468,8 @@ namespace minimaltcpip
 		friend class control_block_owner;
 		friend class echo;
 		friend class lookup;
+		friend class tcp_connection;
+		friend class tcp_listener;
 		friend class udp_socket;
 
 		//  Private data members
@@ -380,6 +483,8 @@ namespace minimaltcpip
 		control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>                    echoes_;
 		control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>                lookups_;
 		control_block_table<udp_socket_block, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
+		control_block_table<tcp_connection_record, control_block_kind::TCP_CONNECTION, MAX_TCP_CONNECTIONS>        connections_;
+		control_block_table<tcp_port, control_block_kind::TCP_LISTENER, MAX_TCP_LISTENERS>        listeners_;
 
 		dns_cache               dns_cache_;
 		ipv4_reassembler        reassembler_;
@@ -388,11 +493,14 @@ namespace minimaltcpip
 		completion_queue<network_stack_limits::COMPLETION_CAPACITY>        completion_queue_;
 
 		uint32_t          completions_ = 0;
-		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups and echoes
+		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups, echoes, connections and listeners
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
 		secure_random        local_network_random_;
+		tcp_isn_generator    isn_;
+		uint64_t             tcp_order_ = 0;
+		tcp_time_wait_table  time_wait_;
 
 		//  Private methods
 
@@ -457,6 +565,96 @@ namespace minimaltcpip
 		udp_socket::receive_result   receive_udp( control_block_id        socket );
 
 		udp_socket::error_result     take_udp_error( control_block_id        socket );
+
+		tcp_port                     tcp_ephemeral_port( const ipv4_address&        local,
+                                                        const tcp_endpoint&        remote );
+
+		//  A connection in a free slot, its key bound, which has sent nothing yet.
+
+		control_block_id             open_connection( const tcp_endpoints&        endpoints,
+                                                     uint32_t                    link_mtu,
+                                                     uint32_t                    path_mtu,
+                                                     milliseconds                give_up_after,
+                                                     stack_time                  now );
+
+		void                         free_connection( control_block_id        connection );
+
+		//  Frees the oldest connection a listener has not finished its handshake with, if there is one.
+
+		bool                         evict_half_open();
+
+		//  A connection that has a key takes what reaches it: one that ends is unbound at once.
+
+		void                         deliver_tcp( control_block_id             connection,
+                                                  const classification&        decided,
+                                                  stack_time                   now );
+
+		//  RFC 9293 3.10.7.2: a SYN opens a connection, an ACK is answered with a RST, and anything else is dropped.
+
+		void                         listener_input( control_block_id             listener,
+                                                     uint32_t                     binding,
+                                                     const classification&        decided,
+                                                     stack_time                   now );
+
+		//  Counts and completes what a connection did, given its status before.  RECEIVED is queued when the connection
+		//      becomes readable, whatever the block reported, and SENDABLE when room comes back.
+
+		void                         apply_tcp_step( control_block_id        connection,
+                                                     const tcp_status&       before,
+                                                     const step&             taken,
+                                                     stack_time              now );
+
+		//  Frees one that has ended, or moves it to the TIME-WAIT table.  Data that reaches one whose owner closed it is
+		//      lost, so the peer gets a RST (RFC 9293 SHLD-3).
+
+		void                         finish_alone( control_block_id               connection,
+                                                   tcp_connection_record&        record,
+                                                   stack_time                    now );
+
+		//  Its deadline, or a close or reset that poll() owes it.
+
+		stack_time                   connection_deadline( const tcp_connection_record&        record ) const;
+
+		void                         poll_connection( control_block_id               connection,
+                                                      tcp_connection_record&        record,
+                                                      stack_time                    now );
+
+		//  A segment for a connection in TIME-WAIT.  False when the table doesn't hold it, or gave up a SYN for a
+		//      listener to take.
+
+		bool                         time_wait_input( const classification&        decided,
+                                                      stack_time                   now );
+
+		void                         close_connection( control_block_id        connection );
+
+		//  Ends the connections from 'address' without a word (RFC 9293 3.10.4 has no peer to tell).
+
+		void                         lose_tcp_address( ipv4_address        address );
+
+		tcp_connection::send_result  send_tcp_data( control_block_id        connection,
+                                                    byte_view               data,
+                                                    stack_time              now );
+
+		tcp_connection::receive_result receive_tcp( control_block_id        connection,
+                                                    stack_time              now );
+
+		tcp_connection::shutdown_result shutdown_tcp( control_block_id        connection,
+                                                      stack_time              now );
+
+		void                         abort_tcp( control_block_id        connection,
+                                                stack_time              now );
+
+		tcp_status                   tcp_status_for( control_block_id        connection ) const;
+
+		tcp_connection::error_result take_tcp_error( control_block_id        connection );
+
+		ready_connections            ready_for( control_block_id        listener ) const;
+
+		tcp_listener::accept_result  accept_tcp( control_block_id        listener );
+
+		//  Frees the listener.  The connections it hasn't handed out are reset at the next poll().
+
+		void                         forget_listener( control_block_id        listener );
 
 		lookup_status                lookup_status_for( control_block_id        which ) const;
 

@@ -19,6 +19,8 @@ namespace minimaltcpip
         static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
         static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
         static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
+        static constexpr uint32_t MAX_TCP_CONNECTIONS = network_stack::MAX_TCP_CONNECTIONS;
+        static constexpr uint32_t MAX_TCP_LISTENERS = network_stack::MAX_TCP_LISTENERS;
 
         //  As a connection would send it, before there are any.
 
@@ -33,6 +35,16 @@ namespace minimaltcpip
         static uint32_t owners(const network_stack &stack)
         {
             return stack.owners_;
+        }
+
+        static size_t time_wait_size(const network_stack &stack)
+        {
+            return stack.time_wait_.size();
+        }
+
+        static tcp_time_wait_table::find_result time_wait_entry(const network_stack &stack, const tcp_endpoints &endpoints)
+        {
+            return stack.time_wait_.find(endpoints);
         }
 
         //  Lets go of its stack without closing: the stack still counts it.
@@ -70,6 +82,18 @@ namespace minimaltcpip
 
             stack.sockets_.for_each([&](control_block_id which, const udp_socket_block &socket)
                                     { expect(dispatch_key::for_udp(socket.port()), which); });
+
+            stack.connections_.for_each([&](control_block_id which, const network_stack::tcp_connection_record &record)
+                                        {
+                                            const tcp_status status = record.block_.status();
+
+                                            if (status.state_ != tcp_state::CLOSED)
+                                            {
+                                                expect(dispatch_key::for_tcp(status.endpoints_), which);
+                                            } });
+
+            stack.listeners_.for_each([&](control_block_id which, const tcp_port &port)
+                                      { expect(dispatch_key::for_tcp_listener(port), which); });
 
             for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
             {

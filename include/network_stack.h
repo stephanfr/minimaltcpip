@@ -599,11 +599,18 @@ namespace minimaltcpip
 
 		bool                         evict_half_open();
 
-		//  A connection that has a key takes what reaches it: one that ends is unbound at once.
+		//  A connection that has a key takes what reaches it: one that ends is unbound at once.  An ICMP error reaches it
+		//      only if it quotes a segment in flight (RFC 5927 4.1).
 
 		void                         deliver_tcp( control_block_id             connection,
+                                                  uint32_t                     binding,
                                                   const classification&        decided,
                                                   stack_time                   now );
+
+		//  Gives every connection the path MTU now in use to its peer, not only the one whose segment was too big (RFC
+		//      1191 6.1).
+
+		void                         path_mtu_fell( stack_time                   now );
 
 		//  RFC 9293 3.10.7.2: a SYN opens a connection, an ACK is answered with a RST, and anything else is dropped.
 

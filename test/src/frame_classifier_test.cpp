@@ -572,6 +572,9 @@ namespace
         const ipv4_endpoints sent_to = {.source_ = HOST, .destination_ = STRANGER};
         const ipv4_datagram udp = udp_datagram_for(sent_to, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
         const ipv4_datagram echo = icmp_echo_datagram_for(sent_to, 1, {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x4321, .sequence_ = 2}, byte_view());
+        const ipv4_datagram tcp = tcp_segment_for(sent_to, 1, {.ports_ = {.source_ = tcp_port(49152), .destination_ = tcp_port(80)},
+                                                               .sequence_ = tcp_sequence(1000), .control_ = {.ack_ = true}}, byte_view());
+        const tcp_endpoints connection = {.local_ = {.ip_address_ = HOST, .port_ = tcp_port(49152)}, .remote_ = {.ip_address_ = STRANGER, .port_ = tcp_port(80)}};
 
         for (const uint8_t type : {icmp_message::DESTINATION_UNREACHABLE, icmp_message::TIME_EXCEEDED, icmp_message::PARAMETER_PROBLEM})
         {
@@ -595,6 +598,16 @@ namespace
             CheckCounts(from_echo.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
             CHECK_TRUE(from_echo.key() == dispatch_key::for_echo(0x4321, BINDING));
             CHECK_EQUAL(2, from_echo.parsed().quote_->sequence());
+
+            const ethernet_frame about_tcp = IcmpFrame(type, 1, tcp.bytes());
+            const classification from_tcp = frame_classifier::classify_ipv4(context, about_tcp, false);
+
+            CheckDisposition(disposition::DISPATCH, from_tcp);
+            CHECK_EQUAL(static_cast<int>(dispatch_event::ERROR), static_cast<int>(from_tcp.event()));
+            CheckCounts(from_tcp.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
+            CHECK_TRUE(from_tcp.key() == dispatch_key::for_tcp(connection, BINDING));
+            CHECK_FALSE(from_tcp.reply_if_unclaimed().has_value());
+            CHECK_EQUAL(1000U, from_tcp.parsed().quote_->tcp_sequence_number().value());
         }
     }
 
@@ -603,7 +616,7 @@ namespace
         const ipv4_datagram not_ours = udp_datagram_for({.source_ = STRANGER, .destination_ = PEER}, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
         const ipv4_datagram another_bindings = udp_datagram_for({.source_ = OTHER_HOST, .destination_ = PEER}, 1, {.source_ = udp_port(5353), .destination_ = udp_port(53)}, byte_view());
         const ipv4_datagram echo_reply = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.type_ = icmp_message::ECHO_REPLY, .identifier_ = 1, .sequence_ = 2}, byte_view());
-        const ipv4_datagram other_protocol(6, {.source_ = HOST, .destination_ = PEER}, 1, {.data_ = byte_view(DATA)});
+        const ipv4_datagram other_protocol(47, {.source_ = HOST, .destination_ = PEER}, 1, {.data_ = byte_view(DATA)});
 
         for (const byte_view &quote : {byte_view(DATA), not_ours.bytes(), another_bindings.bytes(), echo_reply.bytes(), other_protocol.bytes()})
         {

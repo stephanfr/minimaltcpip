@@ -47,6 +47,7 @@ namespace minimaltcpip
         TIMED_OUT,                  //  nothing new was acknowledged for R2
         ABORTED,                    //  by this end
         ADDRESS_LOST,               //  its local address went out of use
+        UNREACHABLE,                //  protocol or port unreachable, before it was synchronized
     };
 
     enum class tcp_connection_result_code : uint32_t
@@ -81,13 +82,17 @@ namespace minimaltcpip
     enum class tcp_error_reason : uint32_t
     {
         RETRANSMITTING = 0,         //  a segment has been sent R1 times again, unacknowledged
+        ICMP_ERROR,
     };
 
-    //  Something the application should hear of, though the connection goes on (RFC 9293 3.8.3).
+    //  Something the application should hear of, though the connection goes on (RFC 9293 3.8.3, MUST-56).
 
     struct tcp_error
     {
         tcp_error_reason        reason_ = tcp_error_reason::RETRANSMITTING;
+        ipv4_address            reporter_;                  //  the rest for an ICMP error only
+        uint8_t                 type_ = 0;
+        uint8_t                 code_ = 0;
     };
 
     struct tcp_status
@@ -170,10 +175,24 @@ namespace minimaltcpip
 
         step on_input(const tcp_input &input, control_block_sender &sender);
 
+        //  True if 'sequence' is sent and not yet acknowledged, as an ICMP error's quoted segment must be (RFC 5927 4.1).
+
+        bool in_flight(tcp_sequence sequence) const noexcept;
+
+        //  ERROR_REPORTED for an error it should hear of (MUST-56, SHLD-25), or SETTLED, UNREACHABLE, for a host or port
+        //      unreachable before it is synchronized (SHLD-26).  Nothing for fragmentation needed: the stack lowers the
+        //      MSS.  Only for an error whose quote is in_flight().
+
         step on_icmp_error(const icmp_report &report);
 
+        //  The path to the peer now carries segments of no more than 'path_mss' (RFC 1191 6.1).  Segments are no larger
+        //      from now on, the peer's SYN included, and what is in flight goes again at once, as segments of the old size
+        //      were too large.
+
+        void path_mss_fell(uint16_t path_mss, stack_time now, control_block_sender &sender);
+
         //  Runs the timers that are due: retransmission, which sends the oldest unacknowledged segment again (RFC 6298
-        //      5), ERROR_REPORTED the R1th time, and SETTLED, TIMED_OUT, once nothing new has been acknowledged for R2 or,
+        //      5), ERROR_REPORTED the R1th time and negative advice from then on (MUST-20), and SETTLED, TIMED_OUT, once nothing new has been acknowledged for R2 or,
         //      while the peer's window is closed, once the peer has sent nothing for R2; the zero-window probe, which
         //      times out the same way; the override, which sends what a small window held back; and a delayed ACK.
 
@@ -249,7 +268,8 @@ namespace minimaltcpip
         uint32_t                                ssthresh_ = LARGEST_WINDOW;  //  RFC 5681 3.1: as high as a window can be
         uint32_t                                acked_bytes_ = 0;           //  in congestion avoidance, toward the next segment
         stack_time                              last_sent_;                 //  data, for the restart after idle
-        minstd::optional<tcp_sequence>          resend_from_;               //  after an RTO, the next byte to send again
+        minstd::optional<tcp_sequence>          resend_from_;               //  after an RTO or a smaller path MTU, the next
+                                                                            //      byte to send again
         uint32_t                                duplicate_acks_ = 0;
         bool                                    fast_recovery_ = false;
         bool                                    partly_recovered_ = false;  //  a partial ACK came in this fast recovery

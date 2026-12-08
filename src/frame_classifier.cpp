@@ -331,6 +331,14 @@ namespace minimaltcpip
             return classification::dispatch_error(counts, dispatch_key::for_echo(quote->identifier(), context.binding_), packet, error, *quote);
         }
 
+        if (quote->protocol() == ipv4_header::PROTOCOL_TCP)
+        {
+            const tcp_endpoints connection = {.local_ = {.ip_address_ = quote->source(), .port_ = quote->tcp_source_port()},
+                                              .remote_ = {.ip_address_ = quote->destination(), .port_ = quote->tcp_destination_port()}};
+
+            return classification::dispatch_error(counts, dispatch_key::for_tcp(connection, context.binding_), packet, error, *quote);
+        }
+
         return classification::drop(counts);
     }
 

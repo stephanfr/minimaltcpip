@@ -199,6 +199,11 @@ namespace minimaltcpip
 
         void                     forget_routes( uint32_t link ) noexcept;
 
+        //  Negative advice (RFC 1122 3.3.1.4): forgets the gateway a redirect named for 'destination', and the first hop's
+        //      hardware address, so the next datagram there asks ARP for it again.
+
+        void                     doubt_route( uint32_t link, ipv4_address destination ) noexcept;
+
         //  Lowers the destination's path MTU as a router reported, and returns what the link now sends it: no more than the
         //      link's MTU.  Fails for a link with no interface.
 

@@ -49,6 +49,7 @@ namespace minimaltcpip
 
         void forget(uint32_t link) noexcept;
         void forget_gateway(uint32_t link, ipv4_address gateway) noexcept;
+        void forget_destination(uint32_t link, ipv4_address destination) noexcept;
 
         void poll(stack_time now) noexcept;
         stack_time next_deadline() const noexcept;

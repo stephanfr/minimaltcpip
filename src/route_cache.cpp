@@ -54,6 +54,17 @@ namespace minimaltcpip
         }
     }
 
+    void route_cache::forget_destination(uint32_t link, ipv4_address destination) noexcept
+    {
+        for (entry &route : entries_)
+        {
+            if ((route.link_ == link) && (route.destination_ == destination))
+            {
+                route.used_ = false;
+            }
+        }
+    }
+
     void route_cache::forget_gateway(uint32_t link, ipv4_address gateway) noexcept
     {
         for (entry &route : entries_)

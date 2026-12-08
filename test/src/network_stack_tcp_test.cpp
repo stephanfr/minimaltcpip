@@ -297,7 +297,8 @@ namespace
         {
             DELIVERED,
             LOST,
-            LATE
+            LATE,
+            TOO_BIG
         };
 
         struct Loss
@@ -310,6 +311,10 @@ namespace
         minstd::array<Loss, 4> losses_{};
         size_t loss_count_ = 0;
         minstd::optional<tcp_sequence> stream_start_;
+
+        //  A router's MTU on the way to the server: what the client sends past it is refused with fragmentation needed.
+
+        minstd::optional<uint16_t> path_mtu_;
 
         void Lose(size_t offset, uint32_t times = 1)
         {
@@ -326,6 +331,11 @@ namespace
         Fate FateOf(const ethernet_frame &frame)
         {
             const ipv4_header::parse_result ip = ipv4_header::parse(frame);
+
+            if (ip && path_mtu_ && (ip->total_length() > *path_mtu_))
+            {
+                return Fate::TOO_BIG;
+            }
 
             if ((loss_count_ == 0) || !ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
             {
@@ -382,6 +392,11 @@ namespace
                         break;
 
                     case Fate::LOST:
+                        break;
+
+                    case Fate::TOO_BIG:
+                        client.input(client_nic, ErrorAbout(*frame, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, *path_mtu_),
+                                     now);
                         break;
                     }
 
@@ -443,6 +458,35 @@ namespace
 
             return tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, fields, segment.payload())
                 .to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC});
+        }
+
+        //  The frame the client sent next, which the test keeps from the server.
+
+        ethernet_frame TakeFromClient()
+        {
+            const LinkEnd::take_result frame = client_nic.Take();
+
+            CHECK_TRUE(frame.has_value());
+
+            return *frame;
+        }
+
+        //  An ICMP error from the server to the client, quoting what the client sent in 'original'; for fragmentation
+        //      needed, with the next hop's MTU.
+
+        static ethernet_frame ErrorAbout(const ethernet_frame &original, uint8_t type, uint8_t code, uint16_t next_hop_mtu = 0)
+        {
+            const byte_view quoted = original.payload().first(ipv4_header::SIZE + icmp_message::HEADER_SIZE);
+            byte_buffer<icmp_message::HEADER_SIZE> header;
+
+            header.append(type);
+            header.append(code);
+            header.append_zeros(icmp_message::HEADER_SIZE - 2);
+            header.put_be16(6, next_hop_mtu);
+            header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
+
+            return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = SERVER, .destination_ = CLIENT}, 78, {.header_ = header.view(), .data_ = quoted})
+                .to_frame({.source_ = SERVER_MAC, .destination_ = CLIENT_MAC});
         }
 
         void DeliverOneToClient()
@@ -680,6 +724,140 @@ namespace
         CHECK_EQUAL(1, server.count(Counter::TCP_RESETS_SENT));
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
         CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Send(connecting, 0, 1).result_code()));
+    }
+
+    TEST(TcpStackTests, AnErrorReachesAConnectionOnlyWhileItsSegmentIsInFlight)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(10U, *Send(connection.client_, 0, 10));
+
+        const ethernet_frame sent = TakeFromClient();
+
+        client.input(client_nic, ErrorAbout(sent, icmp_message::TIME_EXCEEDED, 0), now);
+        check_only_completion(client, connection.client_.id(), Event::ERROR_REPORTED);
+
+        const tcp_connection::error_result error = connection.client_.take_error();
+
+        CHECK_TRUE(error.value().reason_ == tcp_error_reason::ICMP_ERROR);
+        CHECK_TRUE(error.value().reporter_ == SERVER);
+        CHECK_EQUAL(icmp_message::TIME_EXCEEDED, error.value().type_);
+        CheckState(connection.client_, State::ESTABLISHED);
+
+        server.input(server_nic, sent, now);
+        Exchange();
+        CheckRead(connection.server_, 0, 10, now);
+        take_completions(client);
+        take_completions(server);
+
+        client.input(client_nic, ErrorAbout(sent, icmp_message::TIME_EXCEEDED, 0), now);
+        check_no_completions(client);
+        CHECK_EQUAL(1, client.count(Counter::TCP_ICMP_IGNORED));
+        CHECK_EQUAL(static_cast<int>(Code::EMPTY), static_cast<int>(connection.client_.take_error().result_code()));
+    }
+
+    TEST(TcpStackTests, ProtocolUnreachableEndsAConnectBeforeTheHandshake)
+    {
+        const Connection resolved = Connected();
+        tcp_connection connecting = Connect(Port(81));
+        const ethernet_frame syn = TakeFromClient();
+
+        client.input(client_nic, ErrorAbout(syn, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PROTOCOL_UNREACHABLE), now);
+        check_only_completion(client, connecting.id(), Event::SETTLED);
+        CheckState(connecting, State::CLOSED, Ending::UNREACHABLE);
+        CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
+        CHECK_TRUE(network_stack::to_string(Ending::UNREACHABLE) == "unreachable");
+        CheckState(resolved.client_, State::ESTABLISHED);
+    }
+
+    TEST(TcpStackTests, AnErrorAboutASegmentFromAListenersPortIsIgnored)
+    {
+        Connection connection = Connected();
+        const ethernet_frame from_the_server = tcp_segment_for({.source_ = CLIENT, .destination_ = REMOTE}, 1,
+                                                               {.ports_ = {.source_ = HTTP, .destination_ = Port(40000)}, .control_ = {.ack_ = true}},
+                                                               byte_view())
+                                                   .to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC});
+        const tcp_listener listener = Started(client.listen_tcp(HTTP, {}));
+
+        client.input(client_nic, ErrorAbout(from_the_server, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PORT_UNREACHABLE), now);
+        check_no_completions(client);
+        CHECK_EQUAL(0, client.count(Counter::TCP_ICMP_IGNORED));
+        CheckState(connection.client_, State::ESTABLISHED);
+    }
+
+    TEST(TcpStackTests, ASmallerPathMtuMidwayThroughATransferIsLearnedByEveryConnectionToTheHost)
+    {
+        constexpr uint16_t PATH_MTU = 1000;
+        constexpr uint16_t PATH_MSS = PATH_MTU - ipv4_header::SIZE - tcp_segment::HEADER_SIZE;
+
+        Connection connection = Connected();
+        const tcp_connection other = Connect();
+
+        Pump();
+
+        const tcp_connection other_accepted = Started(connection.listener_.accept());
+
+        take_completions(client);
+        take_completions(server);
+        CHECK_TRUE(connection.client_.status().send_mss_ > PATH_MSS);
+
+        path_mtu_ = PATH_MTU;
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        DeliverAll(connection, SEND_BUFFER);
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+
+        CHECK_EQUAL(PATH_MSS, connection.client_.status().send_mss_);
+        CHECK_EQUAL(PATH_MSS, other.status().send_mss_);
+        CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
+        CHECK_EQUAL(0, client.count(Counter::TCP_ICMP_IGNORED));
+        CHECK_TRUE(client.count(Counter::ICMP_ERRORS_RECEIVED) > 0);
+        check_no_completions(client);
+        CheckState(other_accepted, State::ESTABLISHED);
+    }
+
+    TEST(TcpStackTests, FromTheR1thRetransmissionTheNextHopIsAskedForAgain)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(10U, *Send(connection.client_, 0, 10));
+        (void)TakeFromClient();
+        client_nic.Drop();
+
+        //  Polls the client to its next deadline, dropping what it sends; true if that asked ARP for the server.
+
+        const auto asked_for_server = [this]()
+        {
+            bool asked = false;
+
+            now = client.next_deadline();
+            client.poll(now);
+
+            for (LinkEnd::take_result frame = client_nic.Take(); frame; frame = client_nic.Take())
+            {
+                const arp_packet::parse_result packet = arp_packet::parse(*frame);
+
+                asked = asked || (packet && (packet->operation() == arp_packet_test_access::REQUEST) && (packet->target_address() == SERVER));
+            }
+
+            return asked;
+        };
+
+        for (uint32_t polls = 0; client.count(Counter::TCP_RETRANSMITTED) < network_stack_limits::TCP_R1; polls++)
+        {
+            CHECK_TRUE(polls < 20);
+            CHECK_FALSE(asked_for_server());
+        }
+
+        bool asked = false;
+
+        for (uint32_t polls = 0; !asked && (client.count(Counter::TCP_RETRANSMITTED) == network_stack_limits::TCP_R1); polls++)
+        {
+            CHECK_TRUE(polls < 20);
+            asked = asked_for_server();
+        }
+
+        CHECK_TRUE(asked);
+        take_completions(client);
     }
 
     TEST(TcpStackTests, SendableComesOnceTheSendBufferHasRoomAgain)

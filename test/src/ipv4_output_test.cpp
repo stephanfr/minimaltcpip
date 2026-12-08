@@ -388,6 +388,25 @@ namespace
         CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
     }
 
+    TEST(Ipv4OutputRouteTests, NegativeAdviceForgetsTheRedirectAndTheFirstHopsHardware)
+    {
+        output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
+        output.learn_route(NEAR, {.destination_ = OTHER_REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
+        output.learn_neighbour(NEAR, OTHER_GATEWAY, PEER_MAC, NOW, true);
+        output.learn_neighbour(NEAR, NEAR_GATEWAY, PEER_MAC, NOW, true);
+
+        output.doubt_route(NEAR, REMOTE);
+        CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
+        CheckRoute(FindRoute(OTHER_REMOTE), NEAR, OTHER_GATEWAY);
+        CHECK_FALSE(output.hop_is_known(Route(OTHER_GATEWAY), NOW));
+        CHECK_TRUE(output.hop_is_known(Route(NEAR_GATEWAY), NOW));
+
+        //  With no redirect left, the gateway it goes to now is asked for again.
+
+        output.doubt_route(NEAR, REMOTE);
+        CHECK_FALSE(output.hop_is_known(Route(NEAR_GATEWAY), NOW));
+    }
+
     TEST(Ipv4OutputRouteTests, ALearnedRouteExpires)
     {
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
@@ -842,6 +861,14 @@ namespace
         CHECK_EQUAL(2, near_nic.count_);
         CheckArpRequest(near_nic.frames_[1], SILENT);
         CHECK_EQUAL(2, Count(Counter::ARP_REQUESTS_SENT));
+    }
+
+    TEST(Ipv4OutputArpTests, NegativeAdviceLeavesAHopBeingAskedFor)
+    {
+        output.resolve_hop(Route(NEAR_PEER), NOW);
+        output.doubt_route(NEAR, NEAR_PEER);
+        output.resolve_hop(Route(NEAR_PEER), NOW);
+        CHECK_EQUAL(1, Count(Counter::ARP_REQUESTS_SENT));
     }
 
     TEST(Ipv4OutputArpTests, ANeighbourIsAddedOnlyWhenAskedTo)

@@ -298,6 +298,18 @@ namespace minimaltcpip
         }
     }
 
+    void ipv4_output::doubt_route(uint32_t link, ipv4_address destination) noexcept
+    {
+        const route_result way = route_from(link, destination);
+
+        routes_.forget_destination(link, destination);
+
+        if (way && !is_broadcast_hop(*way))
+        {
+            neighbours_[way->link()].forget(way->next_hop());
+        }
+    }
+
     void ipv4_output::forget_routes(uint32_t link) noexcept
     {
         routes_.forget(link);

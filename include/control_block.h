@@ -14,6 +14,7 @@
 #include "net_bytes.h"
 #include "stack_counters.h"
 #include "stack_time.h"
+#include "tcp.h"
 #include "udp.h"
 
 namespace minimaltcpip
@@ -81,6 +82,7 @@ namespace minimaltcpip
         delivery                                    delivery_ = delivery::ACCEPTED;
         minstd::optional<completion_event>          event_;
         counter_set                                 counts_;
+        bool                                        negative_advice_ = false;   //  the path to the peer may have failed
     };
 
     //  Its payload is borrowed: valid only during the call.
@@ -111,6 +113,7 @@ namespace minimaltcpip
         uint8_t                  type_ = 0;
         uint8_t                  code_ = 0;
         uint16_t                 sequence_ = 0;             //  of a quoted echo request
+        tcp_sequence             tcp_sequence_;             //  of a quoted TCP segment
         minstd::optional<uint32_t> path_mtu_;               //  for fragmentation needed: the largest datagram now sent to
                                                             //      destination_
         stack_time               now_;

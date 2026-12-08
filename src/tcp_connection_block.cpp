@@ -582,8 +582,8 @@ namespace minimaltcpip
 
     //  RFC 6298 5.4 to 5.6.  A retransmission isn't timed, so its ACK can't be mistaken for the first one's (Karn).  For
     //      data and a FIN, RFC 5681 3.1: the threshold falls to half what is in flight and the congestion window to one
-    //      segment.  What was in flight after the segment is presumed lost, as the peer keeps nothing past a gap, and goes
-    //      again as ACKs open the window.
+    //      segment.  What was in flight after the segment is presumed lost, as without SACK there is no knowing what the
+    //      peer kept, and goes again as ACKs open the window.
 
     step tcp_connection_block::retransmit(stack_time now, control_block_sender &sender)
     {
@@ -628,6 +628,8 @@ namespace minimaltcpip
             resent.event_ = completion_event::ERROR_REPORTED;
         }
 
+        resent.negative_advice_ = (retransmissions_ >= R1);
+
         return resent;
     }
 
@@ -665,9 +667,54 @@ namespace minimaltcpip
         return (syn && (setup_.give_up_after_ < network_stack_limits::TCP_SYN_R2)) ? network_stack_limits::TCP_SYN_R2 : setup_.give_up_after_;
     }
 
-    step tcp_connection_block::on_icmp_error(const icmp_report &)
+    bool tcp_connection_block::in_flight(tcp_sequence sequence) const noexcept
     {
-        return {};
+        return (snd_una_ <= sequence) && (sequence < snd_nxt_);
+    }
+
+    //  In a synchronized state a hard error is soft, as anyone can forge one (RFC 5927 4.2, RFC 5461 4).
+
+    step tcp_connection_block::on_icmp_error(const icmp_report &report)
+    {
+        const bool unreachable = (report.type_ == icmp_message::DESTINATION_UNREACHABLE);
+
+        if (unreachable && (report.code_ == icmp_message::CODE_FRAGMENTATION_NEEDED))
+        {
+            return {};
+        }
+
+        if (unreachable && ((report.code_ == icmp_message::CODE_PROTOCOL_UNREACHABLE) || (report.code_ == icmp_message::CODE_PORT_UNREACHABLE)) &&
+            ((state_ == tcp_state::SYN_SENT) || (state_ == tcp_state::SYN_RECEIVED)))
+        {
+            return end(tcp_ending::UNREACHABLE);
+        }
+
+        error_ = tcp_error{.reason_ = tcp_error_reason::ICMP_ERROR, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_};
+
+        return {.event_ = completion_event::ERROR_REPORTED};
+    }
+
+    //  Not a sign of congestion: the window and the threshold stay as they are.
+
+    void tcp_connection_block::path_mss_fell(uint16_t path_mss, stack_time now, control_block_sender &sender)
+    {
+        setup_.path_mss_ = (path_mss < setup_.path_mss_) ? path_mss : setup_.path_mss_;
+
+        if (path_mss >= send_mss_)
+        {
+            return;
+        }
+
+        send_mss_ = path_mss;
+
+        if ((state_ == tcp_state::SYN_SENT) || (state_ == tcp_state::SYN_RECEIVED))
+        {
+            return;
+        }
+
+        timed_.reset();
+        resend_from_ = snd_una_;
+        transmit(owed_ack::NONE, now, sender);
     }
 
     step tcp_connection_block::on_deadline(stack_time now, control_block_sender &sender)
@@ -1042,7 +1089,7 @@ namespace minimaltcpip
         return send_buffer_.length() - (snd_nxt_ - snd_una_);
     }
 
-    //  Sent and not yet acknowledged, less what an RTO presumed lost: RFC 5681's FlightSize.
+    //  Sent and not yet acknowledged, less what an RTO or a smaller path MTU presumed lost: RFC 5681's FlightSize.
 
     uint32_t tcp_connection_block::flight() const noexcept
     {
@@ -1145,7 +1192,8 @@ namespace minimaltcpip
         transmit(owed_ack::NONE, now, sender);
     }
 
-    //  Sends again, within the congestion window, what an RTO presumed lost.  True if it sent anything.
+    //  Sends again, within the congestion window, what an RTO or a smaller path MTU presumed lost.  True if it sent
+    //      anything.
 
     bool tcp_connection_block::resend_lost(stack_time now, control_block_sender &sender)
     {

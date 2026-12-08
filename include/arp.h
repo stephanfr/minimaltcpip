@@ -158,6 +158,10 @@ namespace minimaltcpip
 
         void clear() noexcept;
 
+        //  A resolved entry, so the next datagram to 'ip_address' asks for it again.  One being resolved is asking already.
+
+        void forget(ipv4_address ip_address) noexcept;
+
         using lookup_result = minstd::value_result<minstd::simple_success_or_failure, mac_address>;
 
         //  The ip_address's mac_address ip_address if it is resolved and current, for sending to it now.

@@ -64,6 +64,7 @@ namespace minimaltcpip
                     .type_ = decided.parsed().icmp_->type(),
                     .code_ = decided.parsed().icmp_->code(),
                     .sequence_ = quote.sequence(),
+                    .tcp_sequence_ = quote.tcp_sequence_number(),
                     .path_mtu_ = path_mtu,
                     .now_ = now};
         }
@@ -724,11 +725,16 @@ namespace minimaltcpip
             break;
 
         case control_block_kind::TCP_CONNECTION:
-            deliver_tcp(*owner, decided, now);
+            deliver_tcp(*owner, index, decided, now);
             break;
 
+        //  An error about a segment no connection has, such as a SYN-ACK whose connection is gone, finds its listener.
+
         case control_block_kind::TCP_LISTENER:
-            listener_input(*owner, index, decided, now);
+            if (decided.event() != dispatch_event::ERROR)
+            {
+                listener_input(*owner, index, decided, now);
+            }
             break;
 
         case control_block_kind::BINDING:
@@ -1722,15 +1728,56 @@ namespace minimaltcpip
         return true;
     }
 
-    void network_stack::deliver_tcp(control_block_id connection, const classification &decided, stack_time now)
+    void network_stack::deliver_tcp(control_block_id connection, uint32_t index, const classification &decided, stack_time now)
     {
-        if (const auto found = connections_.find(connection))
-        {
-            const tcp_status before = found->block_.status();
-            owner_sender sender(*this, connection, now);
+        const auto found = connections_.find(connection);
 
-            apply_tcp_step(connection, before, found->block_.on_input({.segment_ = *decided.parsed().tcp_, .now_ = now}, sender), now);
+        if (!found)
+        {
+            return;
         }
+
+        const tcp_status before = found->block_.status();
+
+        if (decided.event() == dispatch_event::ERROR)
+        {
+            const icmp_report report = icmp_report_from(decided, minstd::nullopt, now);
+
+            if (!found->block_.in_flight(report.tcp_sequence_))
+            {
+                increment(counter::TCP_ICMP_IGNORED);
+                return;
+            }
+
+            apply_tcp_step(connection, before, found->block_.on_icmp_error(report), now);
+
+            if (learn_path_mtu(index, decided, now))
+            {
+                path_mtu_fell(now);
+            }
+            return;
+        }
+
+        owner_sender sender(*this, connection, now);
+
+        apply_tcp_step(connection, before, found->block_.on_input({.segment_ = *decided.parsed().tcp_, .now_ = now}, sender), now);
+    }
+
+    void network_stack::path_mtu_fell(stack_time now)
+    {
+        connections_.for_each([this, now](control_block_id which, tcp_connection_record &record)
+                              {
+                                  const tcp_endpoints endpoints = record.block_.status().endpoints_;
+                                  const ipv4_address peer = endpoints.remote_.ip_address_;
+                                  const index_result index = binding_with(endpoints.local_.ip_address_);
+                                  const route_result way = index ? output_.route_from(*index, peer) : route_result(minstd::unexpected(send_result_code::NO_ROUTE));
+
+                                  if (way)
+                                  {
+                                      owner_sender sender(*this, which, now);
+
+                                      record.block_.path_mss_fell(mss_for(output_.path_mtu(*way, peer)), now, sender);
+                                  } });
     }
 
     void network_stack::listener_input(control_block_id listener, uint32_t index, const classification &decided, stack_time now)
@@ -1788,6 +1835,11 @@ namespace minimaltcpip
 
         tcp_connection_record &record = *found;
         const tcp_status after = record.block_.status();
+
+        if (const index_result index = binding_with(after.endpoints_.local_.ip_address_); taken.negative_advice_ && index)
+        {
+            output_.doubt_route(*index, after.endpoints_.remote_.ip_address_);
+        }
 
         if (taken.event_ == completion_event::CONNECTED)
         {
@@ -2412,6 +2464,8 @@ namespace minimaltcpip
             return "aborted";
         case tcp_ending::ADDRESS_LOST:
             return "address lost";
+        case tcp_ending::UNREACHABLE:
+            return "unreachable";
         }
 
         return "unknown";

@@ -1476,7 +1476,8 @@ namespace
         check_step(a.block().on_deadline(START + milliseconds(999), a.sender()), delivery::ACCEPTED, minstd::nullopt);
         CHECK_TRUE(a.Quiet());
 
-        //  The application hears of it once, on the R1th retransmission.  The eighth would be past the SYN's R2.
+        //  The application hears of it once, on the R1th retransmission, and IP gets negative advice from then on.  The
+        //      eighth would be past the SYN's R2.
 
         milliseconds rto(1000);
         stack_time now = START;
@@ -1486,9 +1487,12 @@ namespace
             now += rto;
             rto = (2 * rto < milliseconds(60000)) ? 2 * rto : milliseconds(60000);
 
-            check_step(a.block().on_deadline(now, a.sender()), delivery::ACCEPTED,
+            const step resent = a.block().on_deadline(now, a.sender());
+
+            check_step(resent, delivery::ACCEPTED,
                        (retransmission == network_stack_limits::TCP_R1) ? minstd::optional(completion_event::ERROR_REPORTED) : minstd::nullopt,
                        Counter::TCP_RETRANSMITTED);
+            CHECK_EQUAL(retransmission >= network_stack_limits::TCP_R1, resent.negative_advice_);
             CheckSegment(a.Take(), 100, {.syn_ = true});
             CHECK_TRUE(a.Quiet());
             CHECK_TRUE(a.block().next_deadline() == now + rto);
@@ -2904,5 +2908,212 @@ namespace
         }
 
         CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 500, b.status().readable_);
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpIcmpErrorTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+
+        icmp_report Report(uint8_t type, uint8_t code) const
+        {
+            return {.destination_ = {.ip_address_ = PEER, .port_ = udp_port(80)}, .reporter_ = ROUTER, .type_ = type, .code_ = code,
+                    .tcp_sequence_ = tcp_sequence(101), .now_ = START};
+        }
+
+        static constexpr uint8_t UNREACHABLE = icmp_message::DESTINATION_UNREACHABLE;
+        const ipv4_address ROUTER{10, 0, 2, 1};
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpIcmpErrorTests, ASegmentIsInFlightFromSndUnaToSndNxt)
+    {
+        a.block().connect(START, a.sender());
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(99)));
+        CHECK_TRUE(a.block().in_flight(tcp_sequence(100)));
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(101)));
+
+        b.Accept(a.Take());
+        Deliver(b, a);
+        Deliver(a, b);
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(100)));
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(101)));
+
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(100)));
+        CHECK_TRUE(a.block().in_flight(tcp_sequence(101)));
+        CHECK_TRUE(a.block().in_flight(tcp_sequence(110)));
+        CHECK_FALSE(a.block().in_flight(tcp_sequence(111)));
+    }
+
+    TEST(TcpIcmpErrorTests, ASoftErrorIsReportedAndTheConnectionGoesOn)
+    {
+        const icmp_report soft[] = {Report(UNREACHABLE, 0), Report(UNREACHABLE, 1), Report(UNREACHABLE, 2), Report(UNREACHABLE, 3),
+                                    Report(UNREACHABLE, 13), Report(icmp_message::TIME_EXCEEDED, 0), Report(icmp_message::PARAMETER_PROBLEM, 0)};
+
+        Open(a, b);
+
+        for (const icmp_report &report : soft)
+        {
+            check_step(a.block().on_icmp_error(report), delivery::ACCEPTED, completion_event::ERROR_REPORTED);
+            CheckState(a, State::ESTABLISHED);
+
+            const tcp_connection_block::error_result error = a.block().take_error();
+
+            CHECK_TRUE(error.value().reason_ == tcp_error_reason::ICMP_ERROR);
+            CHECK_TRUE(error.value().reporter_ == ROUTER);
+            CHECK_EQUAL(report.type_, error.value().type_);
+            CHECK_EQUAL(report.code_, error.value().code_);
+            CheckCode(Code::EMPTY, a.block().take_error().result_code());
+        }
+    }
+
+    TEST(TcpIcmpErrorTests, ProtocolOrPortUnreachableEndsAConnectionNotYetSynchronized)
+    {
+        for (const uint8_t code : {icmp_message::CODE_PROTOCOL_UNREACHABLE, icmp_message::CODE_PORT_UNREACHABLE})
+        {
+            End active{A_SETUP};
+            End passive{B_SETUP};
+
+            active.block().connect(START, active.sender());
+            passive.Accept(active.Take());
+            CheckSegment(passive.Take(), 300, {.ack_ = true, .syn_ = true}, 101);
+
+            check_step(active.block().on_icmp_error(Report(UNREACHABLE, code)), delivery::ACCEPTED, completion_event::SETTLED);
+            CheckState(active, State::CLOSED, Ending::UNREACHABLE);
+            check_step(passive.block().on_icmp_error(Report(UNREACHABLE, code)), delivery::ACCEPTED, completion_event::SETTLED);
+            CheckState(passive, State::CLOSED, Ending::UNREACHABLE);
+            CHECK_TRUE(active.Quiet());
+            CHECK_TRUE(passive.Quiet());
+        }
+    }
+
+    TEST(TcpIcmpErrorTests, OtherErrorsOnlyReportBeforeTheHandshake)
+    {
+        const icmp_report soft[] = {Report(UNREACHABLE, 0), Report(UNREACHABLE, 1), Report(icmp_message::TIME_EXCEEDED, 1),
+                                    Report(icmp_message::PARAMETER_PROBLEM, 2)};
+
+        a.block().connect(START, a.sender());
+
+        for (const icmp_report &report : soft)
+        {
+            check_step(a.block().on_icmp_error(report), delivery::ACCEPTED, completion_event::ERROR_REPORTED);
+            CheckState(a, State::SYN_SENT);
+            CHECK_EQUAL(report.code_, a.block().take_error().value().code_);
+        }
+    }
+
+    TEST(TcpIcmpErrorTests, FragmentationNeededIsLeftToTheStack)
+    {
+        Open(a, b);
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+
+        check_step(a.block().on_icmp_error(Report(UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED)), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::ESTABLISHED);
+        CheckCode(Code::EMPTY, a.block().take_error().result_code());
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpPathMtuTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+
+        void setup() override
+        {
+            Open(a, b);
+        }
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpPathMtuTests, WhatIsInFlightGoesAgainAtOnceInSmallerSegments)
+    {
+        CHECK_EQUAL(2U * MSS, a.Send(0, 2 * MSS).value());
+
+        while (!a.Quiet())
+        {
+            (void)a.Take();
+        }
+
+        const uint32_t window = a.status().congestion_window_;
+        const uint32_t threshold = a.status().slow_start_threshold_;
+
+        a.block().path_mss_fell(1000, START, a.sender());
+        CHECK_EQUAL(1000, a.status().send_mss_);
+
+        for (uint32_t i = 0; i < 3; i++)
+        {
+            const sent_segment resent = a.Take();
+
+            CHECK_EQUAL(101 + 1000 * i, resent.fields_.sequence_.value());
+            CHECK_EQUAL((i < 2) ? 1000U : 2U * MSS - 2000, resent.payload_.length());
+            (void)b.Receive(resent);
+        }
+
+        CHECK_TRUE(a.Quiet());
+        CHECK_EQUAL(window, a.status().congestion_window_);
+        CHECK_EQUAL(threshold, a.status().slow_start_threshold_);
+
+        CheckRead(b, 0, 2 * MSS);
+    }
+
+    TEST(TcpPathMtuTests, AnMssNoSmallerChangesNothing)
+    {
+        CHECK_EQUAL(10U, a.Send(0, 10).value());
+        (void)a.Take();
+
+        for (const uint16_t path_mss : {MSS, uint16_t(MSS + 100)})
+        {
+            a.block().path_mss_fell(path_mss, START, a.sender());
+            CHECK_EQUAL(MSS, a.status().send_mss_);
+            CHECK_TRUE(a.Quiet());
+        }
+    }
+
+    TEST(TcpPathMtuTests, WithNothingInFlightOnlyLaterSegmentsAreSmaller)
+    {
+        a.block().path_mss_fell(1000, START, a.sender());
+        CHECK_TRUE(a.Quiet());
+
+        CHECK_EQUAL(1500U, a.Send(0, 1500).value());
+        CHECK_EQUAL(1000U, a.Take().payload_.length());
+    }
+
+    TEST(TcpPathMtuTests, BeforeTheHandshakeTheMssLearnedFromTheSynIsCapped)
+    {
+        //  Under the 536 assumed until the SYN-ACK says otherwise, and then a larger one, which changes nothing.
+
+        End active{A_SETUP};
+        End passive{B_SETUP};
+
+        active.block().connect(START, active.sender());
+        passive.Accept(active.Take());
+        active.block().path_mss_fell(500, START, active.sender());
+        active.block().path_mss_fell(1000, START, active.sender());
+        CHECK_TRUE(active.Quiet());
+
+        Deliver(passive, active);
+        CheckState(active, State::ESTABLISHED);
+        CHECK_EQUAL(500, active.status().send_mss_);
+    }
+
+    TEST(TcpPathMtuTests, WhatGoesAgainIsNotTimed)
+    {
+        //  Karn's rule: an ACK five seconds on would otherwise raise the RTO past its minimum.
+
+        const stack_time acknowledged = START + milliseconds(5000);
+
+        CHECK_EQUAL(2U * MSS, a.Send(0, 2 * MSS).value());
+        Deliver(a, b);
+        a.block().path_mss_fell(1000, START, a.sender());
+        Deliver(a, b);
+
+        a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(101 + 2 * MSS), .control_ = {.ack_ = true}, .window_ = 10000},
+                  byte_view(), acknowledged);
+        CHECK_EQUAL(10U, a.Send(10, 10, acknowledged).value());
+        CHECK_TRUE(a.block().next_deadline() == acknowledged + milliseconds(1000));
     }
 } // namespace

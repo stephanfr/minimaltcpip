@@ -96,6 +96,14 @@ namespace minimaltcpip
         }
     }
 
+    void arp_cache::forget(ipv4_address ip_address) noexcept
+    {
+        if (const find_result found = find(ip_address); found && (found->state_ == entry_state::RESOLVED))
+        {
+            found->state_ = entry_state::FREE;
+        }
+    }
+
     arp_cache::find_result arp_cache::find(ipv4_address ip_address) noexcept
     {
         for (entry &slot : entries_)

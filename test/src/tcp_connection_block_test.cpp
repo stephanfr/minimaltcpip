@@ -2287,4 +2287,503 @@ namespace
         CHECK_EQUAL(0U, b.status().urgent_);
         CHECK_EQUAL(0U, b.status().readable_);
     }
+
+    //  'a', open to a peer the test makes up, which offers its whole buffer.
+
+    TEST_BASE(PeerTest)
+    {
+        static constexpr uint16_t WINDOW = tcp_connection_block::RECEIVE_BUFFER;
+
+        End a{A_SETUP};
+
+        void setup() override
+        {
+            OpenToAPeer(a, WINDOW);
+        }
+
+        //  The peer acknowledges 'acknowledged'.
+
+        step Answer(uint32_t acknowledged, stack_time now = START, uint16_t window = WINDOW)
+        {
+            return a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(acknowledged), .control_ = {.ack_ = true}, .window_ = window},
+                             byte_view(), now);
+        }
+
+        //  Runs the retransmission timer out, and says when that was.
+
+        stack_time TimeOut()
+        {
+            const stack_time due = a.block().next_deadline();
+
+            check_step(a.block().on_deadline(due, a.sender()), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_RETRANSMITTED);
+
+            return due;
+        }
+
+        //  Takes the segments 'a' sent, which must follow on from 'sequence', and says how many there were.
+
+        size_t TakeFrom(uint32_t sequence)
+        {
+            size_t segments = 0;
+
+            for (; !a.Quiet(); segments++)
+            {
+                const sent_segment &data = a.Take();
+
+                CHECK_EQUAL(sequence, data.fields_.sequence_.value());
+                sequence += static_cast<uint32_t>(data.payload_.length());
+            }
+
+            return segments;
+        }
+
+        void CheckWindow(uint32_t congestion_window, uint32_t slow_start_threshold)
+        {
+            CHECK_EQUAL(congestion_window, a.status().congestion_window_);
+            CHECK_EQUAL(slow_start_threshold, a.status().slow_start_threshold_);
+        }
+    };
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP_BASE(TcpCongestionWindowTests, PeerTest)
+    {};
+#pragma GCC diagnostic pop
+
+    TEST(TcpCongestionWindowTests, TheInitialWindowIsAboutFourKilobytesInTwoToFourSegments)
+    {
+        const uint16_t sizes[] = {536, 1095, 1096, 2190, 2191};
+        const uint32_t segments[] = {4, 4, 3, 3, 2};
+
+        for (size_t i = 0; i < 5; i++)
+        {
+            tcp_connection_setup setup = A_SETUP;
+
+            setup.path_mss_ = 4000;
+
+            End end(setup);
+
+            end.block().connect(START, end.sender());
+            CHECK_EQUAL(0U, end.status().congestion_window_);
+            end.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true},
+                         .window_ = WINDOW, .mss_ = sizes[i]});
+            CHECK_EQUAL(segments[i] * sizes[i], end.status().congestion_window_);
+            CHECK_EQUAL(UINT16_MAX, end.status().slow_start_threshold_);
+        }
+
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+        CHECK_EQUAL(10000U, a.status().queued_);
+    }
+
+    TEST(TcpCongestionWindowTests, ALostSynLeavesAWindowOfOneSegment)
+    {
+        End late(A_SETUP);
+
+        late.block().connect(START, late.sender());
+        Expire(late);
+        late.Take();
+        late.Take();
+        late.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true},
+                      .window_ = WINDOW, .mss_ = MSS});
+        late.Take();
+        CHECK_EQUAL(MSS, late.status().congestion_window_);
+
+        //  Idle for longer than the RTO, it still has no more than that.
+
+        CHECK_EQUAL(3000U, late.Send(0, 3000, START + milliseconds(10000)).value());
+        CHECK_EQUAL(MSS, late.Take().payload_.length());
+        CHECK_TRUE(late.Quiet());
+        CHECK_EQUAL(MSS, late.status().congestion_window_);
+    }
+
+    TEST(TcpCongestionWindowTests, SlowStartAddsWhatEachAckAcknowledgesUpToASegment)
+    {
+        CHECK_EQUAL(16000U, a.Send(0, 16000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+
+        //  An ACK of one segment lets two go: the one acknowledged, and one more.
+
+        Answer(1561);
+        CheckWindow(4 * MSS, UINT16_MAX);
+        CHECK_EQUAL(2U, TakeFrom(4481));
+
+        //  An ACK of two adds only one, and one of 100 bytes adds 100.
+
+        Answer(4481);
+        CheckWindow(5 * MSS, UINT16_MAX);
+        CHECK_EQUAL(3U, TakeFrom(7401));
+        Answer(4581);
+        CheckWindow(5 * MSS + 100, UINT16_MAX);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpCongestionWindowTests, ATimeoutLeavesOneSegmentAndHalfWhatWasInFlight)
+    {
+        CHECK_EQUAL(16000U, a.Send(0, 16000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+        Answer(1561);
+        Answer(3021);
+        Answer(4481);
+        CHECK_EQUAL(6U, TakeFrom(4481));
+        CheckWindow(6 * MSS, UINT16_MAX);
+
+        const stack_time expired = TimeOut();
+
+        CheckSegment(a.Take(), 4481, {.ack_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+        CheckWindow(MSS, 3 * MSS);
+
+        //  Never under two segments.
+
+        Answer(5941, expired);
+        CHECK_EQUAL(2U, TakeFrom(5941));
+        TimeOut();
+        a.Take();
+        CheckWindow(MSS, 2 * MSS);
+    }
+
+    TEST(TcpCongestionWindowTests, AfterATimeoutWhatWasInFlightGoesAgainAsAcksOpenTheWindow)
+    {
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(101));
+
+        //  Slow start up to the threshold of two segments, then congestion avoidance: new data waits for room.
+
+        Answer(1561, expired);
+        CheckWindow(2 * MSS, 2 * MSS);
+        CHECK_EQUAL(2U, TakeFrom(1561));
+        Answer(3021, expired);
+        CheckWindow(2 * MSS, 2 * MSS);
+        CHECK_EQUAL(1U, TakeFrom(4481));
+
+        //  A window's worth acknowledged adds a segment.
+
+        Answer(4481, expired);
+        CheckWindow(3 * MSS, 2 * MSS);
+        CHECK_EQUAL(2U, TakeFrom(5941));
+    }
+
+    TEST(TcpCongestionWindowTests, WhatGoesAgainStaysWithinThePeersWindowAndCarriesTheAckOwed)
+    {
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(101));
+
+        //  The congestion window has room for two segments, but the peer offers one, and sends some text.
+
+        a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1561), .control_ = {.ack_ = true}, .window_ = MSS}, 0, 10,
+                        expired);
+        CheckWindow(2 * MSS, 2 * MSS);
+        CheckSegment(a.Take(), 1561, {.ack_ = true}, 311);
+        CHECK_TRUE(a.Quiet());
+        CHECK_TRUE(a.block().next_deadline() == expired + milliseconds(2000));
+    }
+
+    TEST(TcpCongestionWindowTests, WhatThePeerAcknowledgesAfterATimeoutIsNotSentAgain)
+    {
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(101));
+
+        //  The first two segments had arrived: only the third goes again, then new data.
+
+        Answer(3021, expired);
+        CHECK_EQUAL(2U, TakeFrom(3021));
+        CheckWindow(2 * MSS, 2 * MSS);
+    }
+
+    TEST(TcpCongestionWindowTests, ATimeoutStartsCongestionAvoidanceAfresh)
+    {
+        CHECK_EQUAL(10000U, a.Send(0, 10000).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+
+        stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(101));
+        Answer(1561, expired);
+        CHECK_EQUAL(2U, TakeFrom(1561));
+
+        //  Half a window's worth acknowledged in congestion avoidance, then a timeout.
+
+        Answer(3021, expired);
+        CHECK_EQUAL(1U, TakeFrom(4481));
+        expired = TimeOut();
+        CHECK_EQUAL(1U, TakeFrom(3021));
+        Answer(4481, expired);
+        CHECK_EQUAL(2U, TakeFrom(4481));
+        CheckWindow(2 * MSS, 2 * MSS);
+
+        //  The next half doesn't make it a whole one.
+
+        Answer(5941, expired);
+        CheckWindow(2 * MSS, 2 * MSS);
+    }
+
+    TEST(TcpCongestionWindowTests, AFinPresumedLostGoesAgainAfterTheData)
+    {
+        CHECK_EQUAL(2 * MSS, a.Send(0, 2 * MSS).value());
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckSegment(a.Take(), 101, {.ack_ = true}, 301);
+        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true}, 301);
+        CheckSegment(a.Take(), 3021, {.ack_ = true, .fin_ = true}, 301);
+
+        const stack_time expired = TimeOut();
+
+        CheckSegment(a.Take(), 101, {.ack_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+
+        Answer(1561, expired);
+        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true}, 301);
+        CheckSegment(a.Take(), 3021, {.ack_ = true, .fin_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+        Answer(3022, expired);
+        CheckState(a, State::FIN_WAIT_2);
+    }
+
+    TEST(TcpCongestionWindowTests, AConnectionIdleForLongerThanTheRtoStartsAgainFromTheInitialWindow)
+    {
+        CHECK_EQUAL(3 * MSS, a.Send(0, 3 * MSS).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+        Answer(1561);
+        Answer(3021);
+        Answer(4481);
+        CheckWindow(6 * MSS, UINT16_MAX);
+
+        //  Idle for exactly the RTO, the window stays.
+
+        const stack_time later = START + milliseconds(1000);
+
+        CHECK_EQUAL(6 * MSS, a.Send(0, 6 * MSS, later).value());
+        CHECK_EQUAL(6U, TakeFrom(4481));
+        Answer(13241, later);
+        CheckWindow(7 * MSS, UINT16_MAX);
+
+        const stack_time idle = later + milliseconds(1001);
+
+        CHECK_EQUAL(6 * MSS, a.Send(0, 6 * MSS, idle).value());
+        CheckWindow(3 * MSS, UINT16_MAX);
+        CHECK_EQUAL(3U, TakeFrom(13241));
+    }
+
+    TEST(TcpCongestionWindowTests, SendingAgainIsNotIdle)
+    {
+        CHECK_EQUAL(9 * MSS, a.Send(0, 9 * MSS).value());
+        CHECK_EQUAL(3U, TakeFrom(101));
+        Answer(1561);
+        Answer(3021);
+        Answer(4481);
+        CHECK_EQUAL(6U, TakeFrom(4481));
+
+        //  The last six segments go again, the last of them a second after the last new data went.
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(4481));
+        Answer(5941, expired);
+        CHECK_EQUAL(2U, TakeFrom(5941));
+        Answer(8861, expired);
+        CHECK_EQUAL(3U, TakeFrom(8861));
+        Answer(13241, expired);
+        CheckWindow(4 * MSS, 3 * MSS);
+
+        //  The RTO is two seconds now, and that long after they went, the window stays.
+
+        CHECK_EQUAL(4 * MSS, a.Send(0, 4 * MSS, expired + milliseconds(2000)).value());
+        CHECK_EQUAL(4U, TakeFrom(13241));
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP_BASE(TcpFastRecoveryTests, PeerTest)
+    {
+        static constexpr uint32_t HALF_OF_FIVE = 5 * MSS / 2;
+
+        //  Slow start takes two ACKs, which leaves five segments in flight, from 3021 to 10321.
+
+        void FiveInFlight()
+        {
+            CHECK_EQUAL(16000U, a.Send(0, 16000).value());
+            CHECK_EQUAL(3U, TakeFrom(101));
+            Answer(1561);
+            Answer(3021);
+            CHECK_EQUAL(4U, TakeFrom(4481));
+        }
+
+        //  The peer lost the segment at 3021, and has said so three times.
+
+        void FastRetransmitted(stack_time now = START)
+        {
+            FiveInFlight();
+            Answer(3021, now);
+            Answer(3021, now);
+            check_step(Answer(3021, now), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+            CHECK_EQUAL(1U, TakeFrom(3021));
+        }
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpFastRecoveryTests, TheThirdDuplicateAckSendsTheMissingSegmentAtOnce)
+    {
+        FiveInFlight();
+        check_step(Answer(3021), delivery::ACCEPTED, minstd::nullopt);
+        check_step(Answer(3021), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(a.Quiet());
+        check_step(Answer(3021), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+
+        const sent_segment &again = a.Take();
+
+        CheckSegment(again, 3021, {.ack_ = true}, 301);
+        CHECK_EQUAL(MSS, again.payload_.length());
+        CHECK_TRUE(a.Quiet());
+        CheckWindow(HALF_OF_FIVE + 3 * MSS, HALF_OF_FIVE);
+    }
+
+    TEST(TcpFastRecoveryTests, OnlyTrueDuplicatesAreCounted)
+    {
+        //  With nothing outstanding, an ACK of everything isn't a duplicate.
+
+        Answer(101);
+        Answer(101);
+        check_step(Answer(101), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(a.Quiet());
+
+        //  Nor is one that changes the window.
+
+        FiveInFlight();
+        Answer(3021);
+        Answer(3021);
+        check_step(Answer(3021, START, WINDOW - 1), delivery::ACCEPTED, minstd::nullopt);
+        CHECK_TRUE(a.Quiet());
+        check_step(Answer(3021, START, WINDOW - 1), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+        CHECK_EQUAL(1U, TakeFrom(3021));
+    }
+
+    TEST(TcpFastRecoveryTests, NeitherTextNorAFinIsADuplicate)
+    {
+        FiveInFlight();
+        Answer(3021);
+        Answer(3021);
+        check_step(a.ReceiveStream({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(3021), .control_ = {.ack_ = true},
+                                    .window_ = WINDOW}, 0, 10),
+                   delivery::ACCEPTED, completion_event::RECEIVED);
+        CHECK_TRUE(a.Quiet());
+        a.Receive({.sequence_ = tcp_sequence(311), .acknowledgment_ = tcp_sequence(3021), .control_ = {.ack_ = true, .fin_ = true}, .window_ = WINDOW});
+        CheckSegment(a.Take(), 10321, {.ack_ = true}, 312);
+        CHECK_TRUE(a.Quiet());
+        check_step(a.Receive({.sequence_ = tcp_sequence(312), .acknowledgment_ = tcp_sequence(3021), .control_ = {.ack_ = true}, .window_ = WINDOW}),
+                   delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+        CHECK_EQUAL(1U, TakeFrom(3021));
+    }
+
+    TEST(TcpFastRecoveryTests, EachFurtherDuplicateLetsAnotherSegmentGo)
+    {
+        FastRetransmitted();
+        Answer(3021);
+        CheckWindow(HALF_OF_FIVE + 4 * MSS, HALF_OF_FIVE);
+        CHECK_EQUAL(1U, TakeFrom(10321));
+        Answer(3021);
+        CHECK_EQUAL(1U, TakeFrom(11781));
+    }
+
+    TEST(TcpFastRecoveryTests, APartialAckSendsTheNextMissingSegmentAndOnlyTheFirstRestartsTheTimer)
+    {
+        FastRetransmitted();
+
+        //  The segment at 5941 was lost too.  The window loses what was acknowledged, but a segment, so one new segment
+        //      goes as well.
+
+        const stack_time first = START + milliseconds(100);
+
+        check_step(Answer(5941, first), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+        CheckSegment(a.Take(), 5941, {.ack_ = true}, 301);
+        CHECK_EQUAL(1U, TakeFrom(10321));
+        CheckWindow(HALF_OF_FIVE + 2 * MSS, HALF_OF_FIVE);
+        CHECK_TRUE(a.block().next_deadline() == first + milliseconds(1000));
+
+        check_step(Answer(7401, first + milliseconds(100)), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+        CheckSegment(a.Take(), 7401, {.ack_ = true}, 301);
+        CHECK_EQUAL(1U, TakeFrom(11781));
+        CHECK_TRUE(a.block().next_deadline() == first + milliseconds(1000));
+    }
+
+    TEST(TcpFastRecoveryTests, AFullAckEndsFastRecoveryWithTheWindowWhatIsInFlightAllows)
+    {
+        FastRetransmitted();
+        check_step(Answer(10321), delivery::ACCEPTED, minstd::nullopt);
+        CheckWindow(2 * MSS, HALF_OF_FIVE);
+        CHECK_EQUAL(2U, TakeFrom(10321));
+
+        //  Duplicates are counted afresh, and the window the next recovery inflates lets a new segment go.
+
+        Answer(10321);
+        Answer(10321);
+        CHECK_TRUE(a.Quiet());
+        check_step(Answer(10321), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_FAST_RETRANSMITS);
+        CheckSegment(a.Take(), 10321, {.ack_ = true}, 301);
+        CHECK_EQUAL(1U, TakeFrom(13241));
+        CheckWindow(2 * MSS + 3 * MSS, 2 * MSS);
+    }
+
+    TEST(TcpFastRecoveryTests, AFullAckWithNewDataInFlightLeavesTheWindowAtTheThreshold)
+    {
+        FastRetransmitted();
+        Answer(3021);
+        Answer(3021);
+        CHECK_EQUAL(2U, TakeFrom(10321));
+        Answer(10321);
+        CheckWindow(HALF_OF_FIVE, HALF_OF_FIVE);
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpFastRecoveryTests, AnAckOfWhatWentAgainSaysNothingOfTheRoundTrip)
+    {
+        FastRetransmitted(START + milliseconds(100));
+
+        const stack_time repaired = START + milliseconds(3000);
+
+        Answer(10321, repaired);
+        CHECK_EQUAL(2U, TakeFrom(10321));
+        CHECK_TRUE(a.block().next_deadline() == repaired + milliseconds(1000));
+    }
+
+    TEST(TcpFastRecoveryTests, DuplicatesAfterATimeoutDoNotStartFastRecovery)
+    {
+        FiveInFlight();
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(3021));
+
+        for (int duplicates = 0; duplicates < 3; duplicates++)
+        {
+            check_step(Answer(3021, expired), delivery::ACCEPTED, minstd::nullopt);
+        }
+
+        CHECK_TRUE(a.Quiet());
+        CheckWindow(MSS, HALF_OF_FIVE);
+    }
+
+    TEST(TcpFastRecoveryTests, ATimeoutEndsFastRecovery)
+    {
+        FastRetransmitted();
+
+        const stack_time expired = TimeOut();
+
+        CHECK_EQUAL(1U, TakeFrom(3021));
+        CheckWindow(MSS, HALF_OF_FIVE);
+        Answer(3021, expired);
+        CheckWindow(MSS, HALF_OF_FIVE);
+        CHECK_TRUE(a.Quiet());
+    }
 } // namespace

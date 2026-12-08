@@ -289,6 +289,55 @@ namespace
             return status && (*status == network_stack::address_state::IN_USE);
         }
 
+        //  A segment of the client's that Pump() loses the first 'times_' it goes, found by where its text starts in
+        //      what the client sends from the first Lose() on.
+
+        struct Loss
+        {
+            size_t                      offset_ = 0;
+            uint32_t                    times_ = 0;
+        };
+
+        minstd::array<Loss, 4> losses_{};
+        size_t loss_count_ = 0;
+        minstd::optional<tcp_sequence> stream_start_;
+
+        void Lose(size_t offset, uint32_t times = 1)
+        {
+            CHECK_TRUE(loss_count_ < losses_.size());
+            losses_[loss_count_++] = {.offset_ = offset, .times_ = times};
+        }
+
+        bool Lost(const ethernet_frame &frame)
+        {
+            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
+
+            if ((loss_count_ == 0) || !ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
+            {
+                return false;
+            }
+
+            const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+
+            if (!segment || segment->payload().empty())
+            {
+                return false;
+            }
+
+            stream_start_ = stream_start_.value_or(segment->sequence());
+
+            for (size_t i = 0; i < loss_count_; i++)
+            {
+                if ((losses_[i].times_ > 0) && (losses_[i].offset_ == (segment->sequence() - *stream_start_)))
+                {
+                    losses_[i].times_--;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         //  Passes frames each way until neither stack sends any more.
 
         void Pump()
@@ -299,7 +348,11 @@ namespace
 
                 for (LinkEnd::take_result frame = client_nic.Take(); frame; frame = client_nic.Take())
                 {
-                    server.input(server_nic, *frame, now);
+                    if (!Lost(*frame))
+                    {
+                        server.input(server_nic, *frame, now);
+                    }
+
                     moved = true;
                 }
 
@@ -390,6 +443,39 @@ namespace
             const byte_buffer<SEND_BUFFER> bytes = Stream(position, length);
 
             return connection.send(bytes.view(), now);
+        }
+
+        //  Polls both stacks through every deadline, RTOs included, until the server has 'length' bytes to read.
+
+        void DeliverAll(Connection &connection, size_t length)
+        {
+            Exchange();
+
+            for (uint32_t polls = 0; connection.server_.status().readable_ < length; polls++)
+            {
+                CHECK_TRUE(polls < 10);
+                now = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+                client.poll(now);
+                server.poll(now);
+                Exchange();
+            }
+        }
+
+        //  Sends a buffer's worth from the client and reads it, until the client's congestion window holds 'bytes'.
+
+        void GrowCongestionWindow(Connection &connection, size_t bytes)
+        {
+            for (uint32_t rounds = 0; connection.client_.status().congestion_window_ < bytes; rounds++)
+            {
+                CHECK_TRUE(rounds < 10);
+                CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+                Exchange();
+                CheckRead(connection.server_, 0, SEND_BUFFER, now);
+                Exchange();
+            }
+
+            take_completions(client);
+            take_completions(server);
         }
 
         //  The server learns FAKE's address, so what it sends FAKE goes out at once and the client ignores it.
@@ -1159,6 +1245,7 @@ namespace
         Connection connection = Connected();
         const size_t mss = connection.client_.status().send_mss_;
 
+        GrowCongestionWindow(connection, 10 * mss);
         CHECK_EQUAL(10 * mss, *Send(connection.client_, 0, 10 * mss));
         CHECK_EQUAL(10U, client_nic.Pending());
 
@@ -1169,6 +1256,89 @@ namespace
 
         CHECK_EQUAL(5U, server_nic.Pending());
         take_completions(server);
+    }
+
+    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUpToTheLargestWindow)
+    {
+        Connection connection = Connected();
+        const uint32_t mss = connection.client_.status().send_mss_;
+
+        CHECK_EQUAL(3 * mss, connection.client_.status().congestion_window_);
+        GrowCongestionWindow(connection, UINT16_MAX);
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        Exchange();
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CHECK_EQUAL(UINT16_MAX, connection.client_.status().congestion_window_);
+        CHECK_EQUAL(UINT16_MAX, connection.client_.status().slow_start_threshold_);
+        CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
+        CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
+    }
+
+    //  The server drops what arrives past a gap, so each partial ACK brings back one segment, as fast as the server's
+    //      delayed ACKs allow, and the RTO, which only the first partial ACK restarted, sends the rest again.
+
+    TEST(TcpStackTests, LossesInTheWindowAreFoundByFastRetransmitAndRepaired)
+    {
+        const size_t lost[][2] = {{4, 0}, {3, 6}};
+
+        for (const size_t (&segments)[2] : lost)
+        {
+            Connection connection = Connected();
+            const size_t mss = connection.client_.status().send_mss_;
+            const uint32_t fast = client.count(Counter::TCP_FAST_RETRANSMITS);
+            const uint32_t timed_out = client.count(Counter::TCP_RETRANSMITTED);
+
+            GrowCongestionWindow(connection, 10 * mss);
+            loss_count_ = 0;
+            stream_start_.reset();
+
+            for (size_t segment : segments)
+            {
+                if (segment > 0)
+                {
+                    Lose(segment * mss);
+                }
+            }
+
+            CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+            DeliverAll(connection, SEND_BUFFER);
+            CheckRead(connection.server_, 0, SEND_BUFFER, now);
+            CHECK_EQUAL(6, client.count(Counter::TCP_FAST_RETRANSMITS) - fast);
+            CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED) - timed_out);
+            CHECK_TRUE(connection.client_.status().slow_start_threshold_ < UINT16_MAX);
+            connection.client_.abort(now);
+            Exchange();
+            take_completions(client);
+            take_completions(server);
+        }
+    }
+
+    TEST(TcpStackTests, ALossWithTooFewSegmentsAfterItWaitsForTheRto)
+    {
+        Connection connection = Connected();
+        const size_t mss = connection.client_.status().send_mss_;
+
+        GrowCongestionWindow(connection, 10 * mss);
+        Lose(8 * mss);
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        DeliverAll(connection, SEND_BUFFER);
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
+        CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
+    }
+
+    TEST(TcpStackTests, ALostFastRetransmissionWaitsForTheRto)
+    {
+        Connection connection = Connected();
+        const size_t mss = connection.client_.status().send_mss_;
+
+        GrowCongestionWindow(connection, 10 * mss);
+        Lose(4 * mss, 2);
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        DeliverAll(connection, SEND_BUFFER);
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CHECK_EQUAL(1, client.count(Counter::TCP_FAST_RETRANSMITS));
+        CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
     }
 
     TEST(TcpStackTests, EveryCodeHasItsName)

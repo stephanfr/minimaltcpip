@@ -101,6 +101,8 @@ namespace minimaltcpip
         size_t                  queued_ = 0;                //  to send, or sent and not yet acknowledged
         size_t                  readable_ = 0;
         size_t                  urgent_ = 0;                //  to read before the urgent pointer: more than readable_ until it all arrives
+        uint32_t                congestion_window_ = 0;     //  0 until the handshake finishes
+        uint32_t                slow_start_threshold_ = 0;
     };
 
     //  One connection, as RFC 9293 3.10 runs it.  The stack gives it what arrives and the time, and sends what it asks.
@@ -121,6 +123,8 @@ namespace minimaltcpip
         static constexpr uint32_t R1 = network_stack_limits::TCP_R1;
         static constexpr milliseconds SWS_OVERRIDE = network_stack_limits::TCP_SWS_OVERRIDE;
         static constexpr milliseconds DELAYED_ACK = network_stack_limits::TCP_DELAYED_ACK;
+        static constexpr uint32_t LARGEST_WINDOW = UINT16_MAX;          //  that a peer can offer without window scaling
+        static constexpr uint32_t DUPLICATE_ACKS = 3;                   //  that mean a segment was lost (RFC 5681 3.2)
 
         enum class owed_ack : uint32_t
         {
@@ -241,6 +245,16 @@ namespace minimaltcpip
         uint32_t                                retransmissions_ = 0;       //  of the oldest segment
         minstd::optional<tcp_error>             error_;
 
+        uint32_t                                cwnd_ = 0;
+        uint32_t                                ssthresh_ = LARGEST_WINDOW;  //  RFC 5681 3.1: as high as a window can be
+        uint32_t                                acked_bytes_ = 0;           //  in congestion avoidance, toward the next segment
+        stack_time                              last_sent_;                 //  data, for the restart after idle
+        minstd::optional<tcp_sequence>          resend_from_;               //  after an RTO, the next byte to send again
+        uint32_t                                duplicate_acks_ = 0;
+        bool                                    fast_recovery_ = false;
+        bool                                    partly_recovered_ = false;  //  a partial ACK came in this fast recovery
+        minstd::optional<tcp_sequence>          recover_;                   //  RFC 6582's, until an ACK covers it
+
         tcp_sequence                            snd_una_;
         tcp_sequence                            snd_nxt_;
         uint32_t                                snd_wnd_ = 0;
@@ -258,11 +272,16 @@ namespace minimaltcpip
 
         step on_syn_sent(const tcp_input &input, control_block_sender &sender);
         step on_synchronized(const tcp_input &input, control_block_sender &sender);
-        void take_acknowledgment(const tcp_segment &segment, stack_time now) noexcept;
+        bool take_acknowledgment(const tcp_segment &segment, stack_time now, control_block_sender &sender);
+        bool duplicate(const tcp_segment &segment) const noexcept;
+        bool take_duplicate(stack_time now, control_block_sender &sender);
+        bool recover(uint32_t acknowledged, stack_time now, control_block_sender &sender);
         void synchronize(tcp_sequence acknowledged, stack_time now) noexcept;
         void progressed(stack_time now) noexcept;
         void sample(milliseconds rtt) noexcept;
         void sent_new(stack_time now) noexcept;
+        uint32_t initial_window() const noexcept;
+        void grow_window(uint32_t acknowledged) noexcept;
         step retransmit(stack_time now, control_block_sender &sender);
         step probe(stack_time now, control_block_sender &sender);
         step time_out() noexcept;
@@ -290,10 +309,13 @@ namespace minimaltcpip
         uint16_t window() const noexcept;
         void open_window() noexcept;
         size_t unsent() const noexcept;
+        uint32_t flight() const noexcept;
         size_t usable() const noexcept;
         size_t sendable() const noexcept;
         void transmit(owed_ack ack, stack_time now, control_block_sender &sender);
         void send_held(stack_time now, control_block_sender &sender);
+        bool resend_lost(stack_time now, control_block_sender &sender);
+        uint32_t send_again(tcp_sequence from, stack_time now, control_block_sender &sender);
         void send_data(size_t length, stack_time now, control_block_sender &sender);
         void send_segment(tcp_sequence sequence, tcp_control control, byte_view payload, control_block_sender &sender);
         void send_syn(control_block_sender &sender);

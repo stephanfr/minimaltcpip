@@ -13,9 +13,9 @@
 #include <array>
 #include <optional>
 
-//  Damaged frames for a stack with a static address and a DHCP lease, a socket, lookups and echoes, and TCP segments.  Each frame answers
-//      what the stack last sent, or quotes it, and is damaged before its checksums are computed, so it gets past the
-//      first checks and into every protocol.  The stack must not crash, read out of bounds or hang, and what it sends
+//  Damaged frames for a stack with a static address and a DHCP lease, a socket, lookups and echoes, and a TCP listener
+//      and connections.  Each frame answers what the stack sent, or quotes it, and is damaged before its checksums are
+//      computed, so it gets past the first checks and into every protocol.  The stack must not crash, read out of bounds or hang, and what it sends
 //      must stay well formed; the counters at the end show what was reached.
 
 namespace
@@ -38,13 +38,16 @@ namespace
     constexpr udp_port DNS_PORT(53);
     constexpr udp_port DHCP_SERVER_PORT(67);
     constexpr udp_port DHCP_CLIENT_PORT(68);
+    constexpr tcp_port LISTENING_PORT(80);
 
     constexpr uint32_t ROUNDS = 100000;
     constexpr size_t QUOTE_LENGTH = ipv4_header::SIZE + 8;
+    constexpr size_t CONNECTIONS = 4;                           //  the program's; the stack has room for more
+    constexpr size_t RECENT_SEGMENTS = 8;
 
     //  Each counter that shows a protocol was reached, past its checksums, by what the fuzzer sends.
 
-    constexpr minstd::array<Counter, 32> REACHED = {{
+    constexpr minstd::array<Counter, 44> REACHED = {{
         Counter::UNKNOWN_ETHERTYPES,      Counter::ARP_RECEIVED,           Counter::ARP_MALFORMED,
         Counter::ARP_REPLIES_SENT,        Counter::ADDRESS_CONFLICTS,      Counter::ADDRESS_RECHECKS,
         Counter::IP_MALFORMED,            Counter::IP_FRAGMENTS_DROPPED,   Counter::IP_REASSEMBLED,
@@ -55,7 +58,11 @@ namespace
         Counter::UDP_MALFORMED,           Counter::UDP_NO_PORT,            Counter::DHCP_MALFORMED,
         Counter::DHCP_LEASES,             Counter::DHCP_RENEWALS,          Counter::DNS_RESPONSES,
         Counter::DNS_RESPONSES_IGNORED,   Counter::DNS_CACHE_HITS,         Counter::TCP_RECEIVED,
-        Counter::TCP_MALFORMED,           Counter::TCP_RESETS_SENT,
+        Counter::TCP_MALFORMED,           Counter::TCP_SENT,               Counter::TCP_RETRANSMITTED,
+        Counter::TCP_FAST_RETRANSMITS,    Counter::TCP_RESETS_SENT,        Counter::TCP_RESETS_RECEIVED,
+        Counter::TCP_CHALLENGE_ACKS,      Counter::TCP_OUT_OF_ORDER,       Counter::TCP_TIMEOUTS,
+        Counter::TCP_CONNECTS,            Counter::TCP_ACCEPTS,            Counter::TCP_CONNECT_FAILURES,
+        Counter::TCP_SYNS_DROPPED,        Counter::TCP_ICMP_IGNORED,
     }};
 
     //  xorshift64 from a fixed seed: the same frames on every run.
@@ -162,6 +169,18 @@ namespace
         uint32_t count_ = 0;
     };
 
+    //  What a segment the stack sent says, for a segment that answers it.
+
+    struct SentSegment
+    {
+        ipv4_endpoints endpoints_;
+        tcp_ports ports_;
+        tcp_sequence sequence_;
+        tcp_sequence acknowledgment_;
+        tcp_control control_;
+        uint32_t length_ = 0;
+    };
+
     //  The latest of each thing the stack sent that a frame can answer or quote.
 
     struct LastSent
@@ -173,6 +192,8 @@ namespace
         ipv4_address echo_destination_;
         minstd::optional<byte_buffer<QUOTE_LENGTH>> quote_;                          //  any datagram's
         minstd::optional<byte_buffer<QUOTE_LENGTH>> remote_quote_;                   //  one through the gateway
+        minstd::array<SentSegment, RECENT_SEGMENTS> segments_;                      //  the latest, in a ring
+        size_t segment_count_ = 0;
     };
 
     //  What the stack gave the test besides its counters.
@@ -185,6 +206,8 @@ namespace
         uint64_t path_mtus_ = 0;
         uint64_t lookups_resolved_ = 0;
         uint64_t echoes_replied_ = 0;
+        uint64_t tcp_bytes_read_ = 0;
+        uint64_t tcp_errors_ = 0;
     };
 
     template <typename RESULT>
@@ -211,6 +234,8 @@ namespace
         minstd::optional<udp_socket> socket_;
         minstd::optional<lookup> lookup_;
         minstd::optional<echo> echo_;
+        minstd::optional<tcp_listener> listener_;
+        minstd::array<minstd::optional<tcp_connection>, CONNECTIONS> connections_;
         Dice dice_;
         LastSent last_;
         Reached reached_;
@@ -228,6 +253,7 @@ namespace
             static_binding_.emplace(Started(stack_.bind(lan_, static_configuration_, now_)));
             leased_binding_.emplace(Started(stack_.start_dhcp(leasing_, now_)));
             socket_.emplace(Started(stack_.open_udp(SERVICE_PORT)));
+            listener_.emplace(Started(stack_.listen_tcp(LISTENING_PORT, {})));
         }
 
         void teardown() override
@@ -310,8 +336,7 @@ namespace
                         .to_frame({.source_ = PEER_MAC, .destination_ = destination == HOST ? HOST_MAC : ETHERNET_BROADCAST}));
         }
 
-        //  A segment of any kind, sometimes from a forged source or to a broadcast.  Nothing listens, so each that parses
-        //      is answered with a RST unless it is one.
+        //  A segment of any kind, sometimes from a forged source or to a broadcast, and a quarter of them to the listener.
 
         void Tcp()
         {
@@ -324,6 +349,11 @@ namespace
             FillRandom(segment, 0, header_length + length);
             segment.set(12, static_cast<uint8_t>((header_length / 4) << 4));
             segment.set(13, dice_.OneIn(4) ? dice_.Byte() : CONTROLS[dice_.Below(sizeof(CONTROLS))]);
+
+            if (dice_.OneIn(4))
+            {
+                segment.set_be16(2, LISTENING_PORT.value());
+            }
 
             //  Half the options are an MSS padded with no-operations; the rest are random.
 
@@ -339,16 +369,110 @@ namespace
             }
 
             segment.set_length(header_length + length);
-            Damage(segment);
 
             const bool broadcast = dice_.OneIn(8);
-            const ipv4_endpoints endpoints = {.source_ = dice_.OneIn(8) ? Anywhere() : PEER, .destination_ = broadcast ? HOST.subnet_broadcast(24) : HOST};
+
+            Seal(segment, {.source_ = dice_.OneIn(8) ? Anywhere() : PEER, .destination_ = broadcast ? HOST.subnet_broadcast(24) : HOST});
+        }
+
+        //  A segment that answers one the stack sent lately: a SYN-ACK, an ACK with or without text, a FIN, a RST, text
+        //      past a gap, or the same ACK four times.  Some are a little off in sequence or acknowledgment.
+
+        void TcpAnswer()
+        {
+            if (last_.segment_count_ == 0)
+            {
+                Tcp();
+                return;
+            }
+
+            const SentSegment &sent = last_.segments_[dice_.Below((last_.segment_count_ < RECENT_SEGMENTS) ? last_.segment_count_ : RECENT_SEGMENTS)];
+            const uint32_t occupies = sent.length_ + (sent.control_.syn_ ? 1 : 0) + (sent.control_.fin_ ? 1 : 0);
+            tcp_sequence sequence = sent.control_.ack_ ? sent.acknowledgment_ : tcp_sequence(static_cast<uint32_t>(dice_.Roll()));
+            tcp_sequence acknowledgment = sent.sequence_ + occupies;
+            tcp_control control = {.ack_ = true};
+            size_t length = 0;
+            uint32_t copies = 1;
+
+            switch (dice_.Below(8))
+            {
+            case 0:
+                control.syn_ = true;
+                sequence = sent.control_.ack_ ? tcp_sequence(sequence.value() - 1) : sequence;
+                break;
+            case 1:
+            case 2:
+                length = dice_.Below(1000);
+                break;
+            case 3:
+                acknowledgment = sent.sequence_ + static_cast<uint32_t>(dice_.Below(occupies + 1));
+                break;
+            case 4:
+                control.fin_ = true;
+                length = dice_.OneIn(2) ? dice_.Below(200) : 0;
+                break;
+            case 5:
+                control.rst_ = true;
+                control.ack_ = dice_.OneIn(2);
+                break;
+            case 6:
+                acknowledgment = sent.sequence_;
+                copies = 4;
+                break;
+            default:
+                sequence = sequence + static_cast<uint32_t>(1 + dice_.Below(3000));
+                length = 1 + dice_.Below(500);
+                break;
+            }
+
+            if (dice_.OneIn(8))
+            {
+                sequence = sequence + static_cast<uint32_t>(dice_.Below(64) - 32);
+                acknowledgment = acknowledgment + static_cast<uint32_t>(dice_.Below(64) - 32);
+            }
+
+            const size_t header_length = tcp_segment::HEADER_SIZE + (control.syn_ ? 4 : 0);
+            const uint16_t window = dice_.OneIn(16) ? 0 : (dice_.OneIn(4) ? static_cast<uint16_t>(dice_.Roll()) : 16384);
+            byte_editor<ipv4_datagram::MAX_CONTENTS> segment;
+
+            segment.set_be16(0, sent.ports_.destination_.value());
+            segment.set_be16(2, sent.ports_.source_.value());
+            segment.set_be32(4, sequence.value());
+            segment.set_be32(8, control.ack_ ? acknowledgment.value() : 0);
+            segment.set(12, static_cast<uint8_t>((header_length / 4) << 4));
+            segment.set(13, static_cast<uint8_t>((control.ack_ ? 0x10 : 0) | (control.rst_ ? 0x04 : 0) | (control.syn_ ? 0x02 : 0) | (control.fin_ ? 0x01 : 0)));
+            segment.set_be16(14, window);
+            segment.set_be16(18, 0);
+
+            if (control.syn_)
+            {
+                segment.set(tcp_segment::HEADER_SIZE, 2);
+                segment.set(tcp_segment::HEADER_SIZE + 1, 4);
+                segment.set_be16(tcp_segment::HEADER_SIZE + 2, static_cast<uint16_t>(dice_.OneIn(4) ? dice_.Roll() : 1460));
+            }
+
+            FillRandom(segment, header_length, length);
+            segment.set_length(header_length + length);
+
+            for (uint32_t copy = 0; copy < copies; copy++)
+            {
+                byte_editor<ipv4_datagram::MAX_CONTENTS> sending(segment.bytes());
+
+                Seal(sending, {.source_ = sent.endpoints_.destination_, .destination_ = sent.endpoints_.source_});
+            }
+        }
+
+        //  Damages 'segment', computes its checksum, and feeds it in from the gateway's hardware address.
+
+        void Seal(byte_editor<ipv4_datagram::MAX_CONTENTS> &segment, const ipv4_endpoints &endpoints)
+        {
+            Damage(segment);
 
             segment.set_be16(16, 0);
             segment.set_be16(16, checksum_finish(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_TCP, segment.length()), segment.bytes())));
 
             FeedLan(ipv4_datagram(ipv4_header::PROTOCOL_TCP, endpoints, 5, {.header_ = segment.bytes()})
-                        .to_frame({.source_ = PEER_MAC, .destination_ = broadcast ? ETHERNET_BROADCAST : HOST_MAC}));
+                        .to_frame({.source_ = PEER_MAC, .destination_ = (endpoints.destination_ == HOST) ? HOST_MAC : ETHERNET_BROADCAST}));
         }
 
         //  The stack's latest query, answered with records of any kind.
@@ -701,12 +825,99 @@ namespace
                             .to_frame());
             }
 
+            UseTcp();
+
             const binding::address_status_result status = static_binding_->address_status();
 
             if (status && (*status == address_state::CONFLICT))
             {
                 static_binding_.reset();
                 static_binding_.emplace(Started(stack_.bind(lan_, static_configuration_, now_)));
+            }
+        }
+
+        //  Opens connections to the gateway and through it, and accepts now and then, so SYNs sometimes find no room.  Each
+        //      connection sends, reads, shuts down, aborts or is closed, and is let go once it has ended.
+
+        void UseTcp()
+        {
+            for (minstd::optional<tcp_connection> &connection : connections_)
+            {
+                if (!connection)
+                {
+                    if ((round_ % 41) == 0)
+                    {
+                        const tcp_endpoint to = {.ip_address_ = dice_.OneIn(2) ? REMOTE : PEER, .port_ = dice_.OneIn(4) ? tcp_port(static_cast<uint16_t>(dice_.Roll())) : tcp_port(80)};
+                        const network_stack::connect_options options = {.give_up_after_ = dice_.OneIn(2) ? minstd::optional<milliseconds>(milliseconds(1000 + dice_.Below(30000))) : minstd::nullopt,
+                                                                        .no_delay_ = dice_.OneIn(2)};
+                        network_stack::connect_tcp_result started = stack_.connect_tcp(to, options, now_);
+
+                        if (started)
+                        {
+                            connection.emplace(minstd::move(*started));
+                        }
+                    }
+                    else if ((round_ % 97) == 0)
+                    {
+                        tcp_listener::accept_result accepted = listener_->accept();
+
+                        if (accepted)
+                        {
+                            connection.emplace(minstd::move(*accepted));
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (dice_.OneIn(4))
+                {
+                    Drive(*connection);
+                }
+
+                if (connection->status().state_ == tcp_state::CLOSED)
+                {
+                    connection.reset();
+                }
+            }
+        }
+
+        void Drive(tcp_connection &connection)
+        {
+            switch (dice_.Below(32))
+            {
+            case 0:
+                (void)connection.shutdown(now_);
+                break;
+            case 1:
+                connection.abort(now_);
+                break;
+            case 2:
+                connection.close();
+                break;
+            case 3:
+            case 4:
+            {
+                const tcp_connection::error_result error = connection.take_error();
+
+                reached_.tcp_errors_ += error ? 1 : 0;
+                break;
+            }
+            default:
+                if (dice_.OneIn(2))
+                {
+                    const minstd::array<uint8_t, 3000> bytes = {};
+
+                    (void)connection.send(byte_view(bytes).first(dice_.Below(bytes.size() + 1)), now_);
+                }
+                else
+                {
+                    for (tcp_connection::receive_result read = connection.receive(now_); read; read = connection.receive(now_))
+                    {
+                        reached_.tcp_bytes_read_ += read->length();
+                    }
+                }
+                break;
             }
         }
 
@@ -798,8 +1009,14 @@ namespace
                 const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
 
                 CHECK_TRUE(segment.has_value());
-                CHECK_TRUE(segment->control().rst_);
-                CHECK_TRUE(segment->payload().empty());
+                CHECK_TRUE(!segment->control().rst_ || segment->payload().empty());
+
+                last_.segments_[last_.segment_count_++ % RECENT_SEGMENTS] = {.endpoints_ = {.source_ = ip->source(), .destination_ = ip->destination()},
+                                                                            .ports_ = {.source_ = segment->source_port(), .destination_ = segment->destination_port()},
+                                                                            .sequence_ = segment->sequence(),
+                                                                            .acknowledgment_ = segment->acknowledgment(),
+                                                                            .control_ = segment->control(),
+                                                                            .length_ = static_cast<uint32_t>(segment->payload().length())};
                 return;
             }
 
@@ -871,7 +1088,7 @@ namespace
 
         void Round()
         {
-            switch (dice_.Below(9))
+            switch (dice_.Below(11))
             {
             case 0:
                 Udp();
@@ -894,6 +1111,10 @@ namespace
                 break;
             case 7:
                 Tcp();
+                break;
+            case 8:
+            case 9:
+                TcpAnswer();
                 break;
             default:
                 Raw();
@@ -936,5 +1157,7 @@ namespace
         CHECK_TEXT(reached_.path_mtus_ > 0, "no path MTU was learned");
         CHECK_TEXT(reached_.lookups_resolved_ > 0, "no lookup resolved");
         CHECK_TEXT(reached_.echoes_replied_ > 0, "no echo was answered");
+        CHECK_TEXT(reached_.tcp_bytes_read_ > 0, "no TCP text was read");
+        CHECK_TEXT(reached_.tcp_errors_ > 0, "no TCP error was reported");
     }
 } // namespace

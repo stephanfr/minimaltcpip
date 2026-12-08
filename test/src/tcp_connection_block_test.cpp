@@ -1207,6 +1207,33 @@ namespace
         CHECK_TRUE(a.Quiet());
     }
 
+    TEST(TcpClosingTests, WhatWasQueuedStillGoesWhenThePeersFinCrossesOurs)
+    {
+        OpenToAPeer(a, 1000);
+        CHECK_EQUAL(2500U, a.Send(0, 2500).value());
+        a.Take();
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(1101), .control_ = {.ack_ = true, .fin_ = true}, .window_ = 1000}),
+                   delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckState(a, State::CLOSING);
+
+        const sent_segment &next = a.Take();
+
+        CheckSegment(next, 1101, {.ack_ = true}, 302);
+        CHECK_EQUAL(1000U, next.payload_.length());
+        CHECK_TRUE(a.Quiet());
+
+        a.Receive({.sequence_ = tcp_sequence(302), .acknowledgment_ = tcp_sequence(2101), .control_ = {.ack_ = true}, .window_ = 1000});
+        CHECK_EQUAL(500U, a.Take().payload_.length());
+        CheckSegment(a.Take(), 2601, {.ack_ = true, .fin_ = true}, 302);
+        CHECK_TRUE(a.Quiet());
+
+        check_step(a.Receive({.sequence_ = tcp_sequence(302), .acknowledgment_ = tcp_sequence(2602), .control_ = {.ack_ = true}, .window_ = 1000}),
+                   delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::TIME_WAIT, Ending::CLOSED);
+    }
+
     TEST(TcpClosingTests, AHalfClosedConnectionStillReceives)
     {
         Open(a, b);

@@ -1042,12 +1042,12 @@ namespace minimaltcpip
                 .remote_ = {.ip_address_ = setup_.addresses_.destination_, .port_ = setup_.ports_.destination_}};
     }
 
-    //  Data can go out until the FIN does.
+    //  Data can go out until the FIN does.  The peer's FIN can bring CLOSING while ours still waits behind data.
 
     bool tcp_connection_block::sending() const noexcept
     {
         const bool open = (state_ == tcp_state::ESTABLISHED) || (state_ == tcp_state::CLOSE_WAIT) || (state_ == tcp_state::FIN_WAIT_1) ||
-                          (state_ == tcp_state::LAST_ACK);
+                          (state_ == tcp_state::CLOSING) || (state_ == tcp_state::LAST_ACK);
 
         return open && !fin_sent_;
     }

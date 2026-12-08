@@ -1087,6 +1087,84 @@ namespace
         }
     }
 
+    TEST(TcpStackTests, ASynFloodLeavesRoomForRealConnectionsAndSparesEstablishedOnes)
+    {
+        constexpr uint32_t SYNS = 1000;
+        constexpr uint32_t ANSWERED = SYNS - 2;     //  FAKE's last: a client that answers the SYN-ACK once the flood is over
+
+        Connection established = Connected();
+        const tcp_connection waiting = Connect();   //  its handshake finishes, but it isn't accepted until after the flood
+
+        Pump();
+        take_completions(client);
+        take_completions(server);
+
+        //  From FAKE's ports and from on-link addresses that never answer ARP, a millisecond apart.
+
+        const counter_values before = counter_snapshot(server);
+        minstd::optional<tcp_sequence> answered_syn_ack;
+
+        IntroduceFake();
+
+        for (uint32_t i = 0; i < SYNS; i++)
+        {
+            const ipv4_address source = ((i % 2) == 0) ? FAKE : ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + (i % 100)));
+            const tcp_segment_fields fields = {.ports_ = {.source_ = Port(10000 + i), .destination_ = HTTP}, .sequence_ = tcp_sequence(1000 * i), .control_ = {.syn_ = true}};
+
+            server.input(server_nic, tcp_segment_for({.source_ = source, .destination_ = SERVER}, 1, fields, byte_view()).to_frame({.source_ = FAKE_MAC, .destination_ = SERVER_MAC}),
+                         now);
+
+            if (i == ANSWERED)
+            {
+                answered_syn_ack = SequenceOf(server_nic.Take());
+            }
+
+            Tick(now);
+            server.poll(now);
+            server_nic.Drop();
+        }
+
+        CHECK_EQUAL(SYNS, server.count(Counter::TCP_RECEIVED) - before[static_cast<size_t>(Counter::TCP_RECEIVED)]);
+        CHECK_TRUE(server.count(Counter::TCP_SYNS_DROPPED) - before[static_cast<size_t>(Counter::TCP_SYNS_DROPPED)] >= SYNS - MAX_TCP_CONNECTIONS);
+        CHECK_EQUAL(0, server.count(Counter::TCP_RESETS_SENT) - before[static_cast<size_t>(Counter::TCP_RESETS_SENT)]);
+        check_no_completions(server);
+
+        //  The connection that was waiting is still there, and the one whose SYN came late in the flood finishes its
+        //      handshake: the oldest half-open connections were the ones to go.
+
+        const tcp_connection accepted_waiting = Started(established.listener_.accept());
+
+        CHECK_TRUE(accepted_waiting.status().endpoints_.remote_ == waiting.status().endpoints_.local_);
+        CHECK_EQUAL(static_cast<int>(AcceptCode::EMPTY), static_cast<int>(established.listener_.accept().result_code()));
+
+        FromFake({.ports_ = {.source_ = Port(10000 + ANSWERED), .destination_ = HTTP},
+                  .sequence_ = tcp_sequence(1000 * ANSWERED + 1),
+                  .acknowledgment_ = *answered_syn_ack + 1,
+                  .control_ = {.ack_ = true}});
+
+        const tcp_connection accepted_late = Started(established.listener_.accept());
+
+        CHECK_TRUE(accepted_late.status().endpoints_.remote_.ip_address_ == FAKE);
+        CHECK_TRUE(accepted_late.status().endpoints_.remote_.port_ == Port(10000 + ANSWERED));
+
+        //  A new client still gets in, and the connection already established still carries data both ways.
+
+        const tcp_connection connecting = Connect();
+
+        Pump();
+
+        const tcp_connection accepted = Started(established.listener_.accept());
+
+        CHECK_TRUE(accepted.status().endpoints_.remote_ == connecting.status().endpoints_.local_);
+        CheckState(connecting, State::ESTABLISHED);
+        CheckState(established.server_, State::ESTABLISHED);
+        CHECK_EQUAL(1000U, *Send(established.client_, 0, 1000));
+        CHECK_EQUAL(1000U, *Send(established.server_, 0, 1000));
+        Exchange();
+        CheckRead(established.server_, 0, 1000, now);
+        CheckRead(established.client_, 0, 1000, now);
+    }
+
     TEST(TcpStackTests, ClosingAListenerResetsTheConnectionsItHasNotHandedOut)
     {
         tcp_listener listener = Started(server.listen_tcp(HTTP, {}));

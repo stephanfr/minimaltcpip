@@ -27,7 +27,7 @@ minimaltcpip::tcp_connection connected(minimaltcpip::network_stack &stack)
 
 minimaltcpip::tcp_listener listening(minimaltcpip::network_stack &stack)
 {
-    return minstd::move(*stack.listen_tcp(minimaltcpip::tcp_port(80)));
+    return minstd::move(*stack.listen_tcp(minimaltcpip::tcp_port(80), {}));
 }
 
 void use_owners(minimaltcpip::network_stack &stack, minimaltcpip::udp_socket &socket, minimaltcpip::lookup &resolving,

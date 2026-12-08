@@ -69,6 +69,7 @@ namespace minimaltcpip
         uint16_t                receive_mss_ = 0;           //  the largest segment this end takes, which its SYN offers
         uint16_t                path_mss_ = 0;              //  the largest the path to the peer carries now
         milliseconds            give_up_after_ = network_stack_limits::TCP_R2;  //  R2: for a SYN, never under TCP_SYN_R2
+        bool                    no_delay_ = false;          //  Nagle off (RFC 9293 MUST-17)
     };
 
     struct tcp_input
@@ -99,6 +100,7 @@ namespace minimaltcpip
         uint16_t                send_mss_ = 0;
         size_t                  queued_ = 0;                //  to send, or sent and not yet acknowledged
         size_t                  readable_ = 0;
+        size_t                  urgent_ = 0;                //  to read before the urgent pointer: more than readable_ until it all arrives
     };
 
     //  One connection, as RFC 9293 3.10 runs it.  The stack gives it what arrives and the time, and sends what it asks.
@@ -117,6 +119,15 @@ namespace minimaltcpip
         static constexpr milliseconds INITIAL_RTO{1000};                //  RFC 6298 2.1
         static constexpr milliseconds RTO_AFTER_SYN_TIMEOUT{3000};      //  RFC 6298 5.7
         static constexpr uint32_t R1 = network_stack_limits::TCP_R1;
+        static constexpr milliseconds SWS_OVERRIDE = network_stack_limits::TCP_SWS_OVERRIDE;
+        static constexpr milliseconds DELAYED_ACK = network_stack_limits::TCP_DELAYED_ACK;
+
+        enum class owed_ack : uint32_t
+        {
+            NONE = 0,
+            LATER,
+            NOW,
+        };
 
         //  The first segment sent and not yet acknowledged that is being timed (RFC 6298 3).
 
@@ -157,8 +168,10 @@ namespace minimaltcpip
 
         step on_icmp_error(const icmp_report &report);
 
-        //  Sends the oldest unacknowledged segment again (RFC 6298 5): ERROR_REPORTED the R1th time, and SETTLED,
-        //      TIMED_OUT, once nothing new has been acknowledged for R2.
+        //  Runs the timers that are due: retransmission, which sends the oldest unacknowledged segment again (RFC 6298
+        //      5), ERROR_REPORTED the R1th time, and SETTLED, TIMED_OUT, once nothing new has been acknowledged for R2 or,
+        //      while the peer's window is closed, once the peer has sent nothing for R2; the zero-window probe, which
+        //      times out the same way; the override, which sends what a small window held back; and a delayed ACK.
 
         step on_deadline(stack_time now, control_block_sender &sender);
 
@@ -175,7 +188,8 @@ namespace minimaltcpip
 
         send_result send(byte_view data, stack_time now, control_block_sender &sender);
 
-        //  The oldest bytes received, EMPTY, or END.  A read that opens a closed window tells the peer.
+        //  The oldest bytes received, EMPTY, or END.  A read that opens the window tells the peer when the window it
+        //      knows of would at least double.
 
         receive_result receive(control_block_sender &sender);
 
@@ -217,6 +231,12 @@ namespace minimaltcpip
         milliseconds                            rttvar_{0};
         minstd::optional<timed_segment>         timed_;
         stack_time                              retransmit_at_ = NO_DEADLINE;
+        stack_time                              override_at_ = NO_DEADLINE;
+        stack_time                              persist_at_ = NO_DEADLINE;
+        milliseconds                            persist_interval_{0};
+        stack_time                              last_heard_;                //  an acceptable segment last arrived
+        stack_time                              ack_due_ = NO_DEADLINE;
+        uint32_t                                unacknowledged_ = 0;        //  bytes taken since the last ACK
         stack_time                              waiting_since_;             //  for an ACK of something new
         uint32_t                                retransmissions_ = 0;       //  of the oldest segment
         minstd::optional<tcp_error>             error_;
@@ -228,6 +248,9 @@ namespace minimaltcpip
         tcp_sequence                            snd_wl1_;
         tcp_sequence                            snd_wl2_;
         tcp_sequence                            rcv_nxt_;
+        uint32_t                                rcv_wnd_ = RECEIVE_BUFFER;
+        tcp_sequence                            rcv_adv_;                   //  the right edge of the window last sent
+        minstd::optional<tcp_sequence>          rcv_up_;                    //  RCV.UP, while it is ahead of what is read
         stack_time                              next_challenge_;
 
         tcp_send_buffer<SEND_BUFFER>            send_buffer_;
@@ -241,10 +264,16 @@ namespace minimaltcpip
         void sample(milliseconds rtt) noexcept;
         void sent_new(stack_time now) noexcept;
         step retransmit(stack_time now, control_block_sender &sender);
+        step probe(stack_time now, control_block_sender &sender);
+        step time_out() noexcept;
         milliseconds give_up_after() const noexcept;
         bool take_text(const tcp_segment &segment) noexcept;
         bool take_fin(const tcp_segment &segment) noexcept;
+        void take_urgent(const tcp_segment &segment) noexcept;
+        tcp_sequence read_point() const noexcept;
+        size_t urgent() const noexcept;
         bool fin_acknowledged() const noexcept;
+        owed_ack owed(const tcp_segment &segment) const noexcept;
 
         bool acceptable(const tcp_segment &segment) const noexcept;
         void learn_mss(const tcp_segment &syn) noexcept;
@@ -259,9 +288,13 @@ namespace minimaltcpip
         bool receiving() const noexcept;
         bool failed() const noexcept;
         uint16_t window() const noexcept;
+        void open_window() noexcept;
         size_t unsent() const noexcept;
+        size_t usable() const noexcept;
         size_t sendable() const noexcept;
-        void transmit(bool ack_owed, stack_time now, control_block_sender &sender);
+        void transmit(owed_ack ack, stack_time now, control_block_sender &sender);
+        void send_held(stack_time now, control_block_sender &sender);
+        void send_data(size_t length, stack_time now, control_block_sender &sender);
         void send_segment(tcp_sequence sequence, tcp_control control, byte_view payload, control_block_sender &sender);
         void send_syn(control_block_sender &sender);
         void send_ack(control_block_sender &sender);

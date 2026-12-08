@@ -199,8 +199,8 @@ namespace minimaltcpip
                                                   stack_time        now );
 
         //  The oldest bytes received, up to MAX_TCP_READ, EMPTY, or END once the peer has finished and all it sent has
-        //      been read.  A read that leaves something to read reports RECEIVED again.  It can reopen the window, which
-        //      the peer is told of at once.
+        //      been read.  A read that leaves something to read reports RECEIVED again.  One that opens the window tells
+        //      the peer once the window it knows of would at least double.
 
         receive_result                      receive( stack_time        now );
 

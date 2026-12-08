@@ -311,6 +311,50 @@ namespace
             }
         }
 
+        //  Pumps, and runs out each ACK a stack delays, until neither sends any more.
+
+        void Exchange()
+        {
+            Pump();
+
+            for (uint32_t rounds = 0;; rounds++)
+            {
+                const stack_time next = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+
+                if (next > now + network_stack_limits::TCP_DELAYED_ACK)
+                {
+                    return;
+                }
+
+                CHECK_TRUE(rounds < 20);
+                now = (next > now) ? next : now;
+                client.poll(now);
+                server.poll(now);
+                Pump();
+            }
+        }
+
+        //  'frame', a segment from the client, marked urgent up to 'pointer'.
+
+        static ethernet_frame MarkedUrgent(const ethernet_frame &frame, uint16_t pointer)
+        {
+            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
+            const tcp_segment segment = *tcp_segment::parse(*ip);
+            tcp_control control = segment.control();
+
+            control.urg_ = true;
+
+            const tcp_segment_fields fields = {.ports_ = {.source_ = segment.source_port(), .destination_ = segment.destination_port()},
+                                               .sequence_ = segment.sequence(),
+                                               .acknowledgment_ = segment.acknowledgment(),
+                                               .control_ = control,
+                                               .window_ = segment.window(),
+                                               .urgent_pointer_ = pointer};
+
+            return tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, fields, segment.payload())
+                .to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC});
+        }
+
         void DeliverOneToClient()
         {
             const LinkEnd::take_result frame = server_nic.Take();
@@ -328,7 +372,7 @@ namespace
 
         Connection Connected()
         {
-            tcp_listener listener = Started(server.listen_tcp(HTTP));
+            tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
             tcp_connection connecting = Connect();
 
             Pump();
@@ -391,7 +435,7 @@ namespace
 
     TEST(TcpStackTests, ConnectingFinishesTheHandshakeAtBothEnds)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         const tcp_connection connecting = Connect();
 
         CheckState(connecting, State::SYN_SENT);
@@ -434,7 +478,7 @@ namespace
         CheckRead(connection.server_, 0, 100, now);
 
         CHECK_EQUAL(5000, *Send(connection.server_, 7, 5000));
-        Pump();
+        Exchange();
         check_only_completion(client, connection.client_.id(), Event::RECEIVED);
         CheckRead(connection.client_, 7, 5000, now);
     }
@@ -458,7 +502,7 @@ namespace
 
     TEST(TcpStackTests, DataSentBeforeTheHandshakeIsReportedWhenTheConnectionIsAccepted)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
 
         CHECK_EQUAL(100, *Send(connecting, 0, 100));
@@ -473,7 +517,7 @@ namespace
 
     TEST(TcpStackTests, AcceptHandsOutConnectionsInTheOrderTheirHandshakesFinished)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
 
         //  FAKE opens first, and finishes its handshake after the client.
 
@@ -533,7 +577,7 @@ namespace
         DeliverOneToClient();
         check_only_completion(client, connection.client_.id(), Event::SENDABLE);
 
-        Pump();
+        Exchange();
         check_no_completions(client);
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
 
@@ -615,21 +659,21 @@ namespace
 
     TEST(TcpStackTests, ListeningRefusesPortZeroAPortInUseAndOneListenerTooMany)
     {
-        CHECK_EQUAL(static_cast<int>(ListenCode::BAD_PORT), static_cast<int>(server.listen_tcp(tcp_port()).result_code()));
+        CHECK_EQUAL(static_cast<int>(ListenCode::BAD_PORT), static_cast<int>(server.listen_tcp(tcp_port(), {}).result_code()));
 
         minstd::array<minstd::optional<tcp_listener>, MAX_TCP_LISTENERS> listeners;
 
         for (uint32_t i = 0; i < MAX_TCP_LISTENERS; i++)
         {
-            listeners[i].emplace(Started(server.listen_tcp(Port(80 + i))));
+            listeners[i].emplace(Started(server.listen_tcp(Port(80 + i), {})));
             CHECK_TRUE(listeners[i]->port() == Port(80 + i));
         }
 
-        CHECK_EQUAL(static_cast<int>(ListenCode::PORT_IN_USE), static_cast<int>(server.listen_tcp(HTTP).result_code()));
-        CHECK_EQUAL(static_cast<int>(ListenCode::NO_FREE_LISTENER), static_cast<int>(server.listen_tcp(Port(90)).result_code()));
+        CHECK_EQUAL(static_cast<int>(ListenCode::PORT_IN_USE), static_cast<int>(server.listen_tcp(HTTP, {}).result_code()));
+        CHECK_EQUAL(static_cast<int>(ListenCode::NO_FREE_LISTENER), static_cast<int>(server.listen_tcp(Port(90), {}).result_code()));
 
         listeners[0].reset();
-        listeners[0].emplace(Started(server.listen_tcp(HTTP)));
+        listeners[0].emplace(Started(server.listen_tcp(HTTP, {})));
 
         //  UDP's ports are another protocol's.
 
@@ -664,7 +708,7 @@ namespace
 
     TEST(TcpStackTests, AnAckToAListenersPortIsResetAndAnythingElseButASynIsDropped)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         const tcp_ports ports = {.source_ = Port(40000), .destination_ = HTTP};
 
         IntroduceFake();
@@ -681,7 +725,7 @@ namespace
 
     TEST(TcpStackTests, ASynTakesTheSlotOfTheOldestHalfOpenConnection)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
 
         IntroduceFake();
 
@@ -720,7 +764,7 @@ namespace
 
     TEST(TcpStackTests, ASynFindingEveryConnectionEstablishedIsDropped)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         minstd::array<minstd::optional<tcp_connection>, MAX_TCP_CONNECTIONS> connections;
 
         for (uint32_t i = 0; i < MAX_TCP_CONNECTIONS; i++)
@@ -744,7 +788,7 @@ namespace
 
     TEST(TcpStackTests, ClosingAListenerResetsTheConnectionsItHasNotHandedOut)
     {
-        tcp_listener listener = Started(server.listen_tcp(HTTP));
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
 
         Pump();
@@ -968,7 +1012,7 @@ namespace
 
     TEST(TcpStackTests, AConnectionClosedBeforeItsHandshakeLeavesNothingBehind)
     {
-        const tcp_listener listener = Started(server.listen_tcp(HTTP));
+        const tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
 
         Close(client, connecting);
@@ -1014,6 +1058,117 @@ namespace
         CHECK_EQUAL(0, client_nic.Pending());
         CheckState(connection.server_, State::ESTABLISHED);
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
+    }
+
+    TEST(TcpStackTests, NoDelayReachesConnectedAndAcceptedConnections)
+    {
+        //  With Nagle, a second small write waits for the first to be acknowledged.
+
+        Connection nagle = Connected();
+
+        for (tcp_connection *end : {&nagle.client_, &nagle.server_})
+        {
+            CHECK_EQUAL(10U, Send(*end, 0, 10).value());
+            CHECK_EQUAL(10U, Send(*end, 10, 10).value());
+        }
+
+        CHECK_EQUAL(1U, client_nic.Pending());
+        CHECK_EQUAL(1U, server_nic.Pending());
+        client_nic.Drop();
+        server_nic.Drop();
+
+        tcp_listener listener = Started(server.listen_tcp(Port(81), {.no_delay_ = true}));
+        tcp_connection client_end = Started(client.connect_tcp({.ip_address_ = SERVER, .port_ = Port(81)}, {.no_delay_ = true}, now));
+
+        Pump();
+
+        tcp_connection server_end = Started(listener.accept());
+
+        for (tcp_connection *end : {&client_end, &server_end})
+        {
+            CHECK_EQUAL(10U, Send(*end, 0, 10).value());
+            CHECK_EQUAL(10U, Send(*end, 10, 10).value());
+        }
+
+        CHECK_EQUAL(2U, client_nic.Pending());
+        CHECK_EQUAL(2U, server_nic.Pending());
+        client_nic.Drop();
+        server_nic.Drop();
+        take_completions(client);
+        take_completions(server);
+    }
+
+    TEST(TcpStackTests, AnUrgentPointerIsReportedThoughSomethingIsAlreadyReadable)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(10, *Send(connection.client_, 0, 10));
+        Exchange();
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+
+        CHECK_EQUAL(10, *Send(connection.client_, 10, 10));
+
+        const LinkEnd::take_result frame = client_nic.Take();
+
+        CHECK_TRUE(frame.has_value());
+        server.input(server_nic, MarkedUrgent(*frame, 5), now);
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+        CHECK_EQUAL(15U, connection.server_.status().urgent_);        //  everything before the pointer, the first 10 bytes too
+        CHECK_EQUAL(20U, connection.server_.status().readable_);
+
+        CheckRead(connection.server_, 0, 20, now);
+        CHECK_EQUAL(0U, connection.server_.status().urgent_);
+    }
+
+    TEST(TcpStackTests, ASlowReaderClosesTheWindowAndTheWriterProbesUntilItOpens)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        Exchange();
+        CHECK_EQUAL(0U, connection.client_.status().queued_);
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, SEND_BUFFER, SEND_BUFFER));
+        CHECK_EQUAL(0U, client_nic.Pending());
+
+        //  Nothing is read, so each probe is answered with the window still closed.
+
+        for (int probes = 0; probes < 3; probes++)
+        {
+            now = client.next_deadline();
+            client.poll(now);
+            server.poll(now);
+            CHECK_EQUAL(1U, client_nic.Pending());
+            Pump();
+        }
+
+        CHECK_EQUAL(SEND_BUFFER, connection.client_.status().queued_);
+        CheckState(connection.client_, State::ESTABLISHED);
+
+        //  Reading opens it, and the rest follows.
+
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        Exchange();
+        CHECK_EQUAL(0U, connection.client_.status().queued_);
+        CheckRead(connection.server_, SEND_BUFFER, SEND_BUFFER, now);
+        take_completions(client);
+        take_completions(server);
+    }
+
+    TEST(TcpStackTests, EverySecondFullSegmentIsAcknowledgedAtOnce)
+    {
+        Connection connection = Connected();
+        const size_t mss = connection.client_.status().send_mss_;
+
+        CHECK_EQUAL(10 * mss, *Send(connection.client_, 0, 10 * mss));
+        CHECK_EQUAL(10U, client_nic.Pending());
+
+        for (LinkEnd::take_result frame = client_nic.Take(); frame; frame = client_nic.Take())
+        {
+            server.input(server_nic, *frame, now);
+        }
+
+        CHECK_EQUAL(5U, server_nic.Pending());
+        take_completions(server);
     }
 
     TEST(TcpStackTests, EveryCodeHasItsName)

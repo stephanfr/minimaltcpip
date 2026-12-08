@@ -92,8 +92,8 @@ namespace minimaltcpip
                                                 expect(dispatch_key::for_tcp(status.endpoints_), which);
                                             } });
 
-            stack.listeners_.for_each([&](control_block_id which, const tcp_port &port)
-                                      { expect(dispatch_key::for_tcp_listener(port), which); });
+            stack.listeners_.for_each([&](control_block_id which, const network_stack::tcp_listener_record &listener)
+                                      { expect(dispatch_key::for_tcp_listener(listener.port_), which); });
 
             for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
             {

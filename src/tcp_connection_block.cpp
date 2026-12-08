@@ -6,6 +6,8 @@
 
 namespace minimaltcpip
 {
+    static_assert(tcp_connection_block::RECEIVE_BUFFER <= UINT16_MAX, "a larger window needs window scaling");
+
     tcp_connection_block::tcp_connection_block(const tcp_connection_setup &setup) noexcept
         : setup_(setup),
           snd_una_(setup.initial_sequence_),
@@ -96,7 +98,9 @@ namespace minimaltcpip
         {
             synchronize(segment.acknowledgment(), input.now_);
             take_window(segment);
+            last_heard_ = input.now_;
             state_ = tcp_state::ESTABLISHED;
+            take_urgent(segment);
             (void)take_text(segment);          //  it starts at RCV.NXT
 
             if (take_fin(segment))
@@ -104,7 +108,7 @@ namespace minimaltcpip
                 state_ = tcp_state::CLOSE_WAIT;
             }
 
-            transmit(true, input.now_, sender);
+            transmit(owed_ack::NOW, input.now_, sender);
 
             return {.event_ = completion_event::CONNECTED};
         }
@@ -140,6 +144,8 @@ namespace minimaltcpip
 
             return {};
         }
+
+        last_heard_ = input.now_;
 
         if (control.rst_)
         {
@@ -208,6 +214,11 @@ namespace minimaltcpip
 
         const bool had_news = (receive_buffer_.length() > 0) || fin_received_;
 
+        if (receiving())
+        {
+            take_urgent(segment);
+        }
+
         if (receiving() && !take_text(segment))
         {
             taken.counts_.add(stack_counters::TCP_OUT_OF_ORDER);
@@ -239,7 +250,7 @@ namespace minimaltcpip
             taken.event_ = completion_event::RECEIVED;
         }
 
-        transmit(segment.length() > 0, input.now_, sender);     //  one ACK for whatever took sequence numbers
+        transmit(owed(segment), input.now_, sender);
 
         return taken;
     }
@@ -269,8 +280,8 @@ namespace minimaltcpip
         }
     }
 
-    //  Takes the text from RCV.NXT on, as much as the window holds.  False for text past a gap, which is dropped: the
-    //      peer sends it again.
+    //  Takes the text from RCV.NXT on, as much as the window offered holds.  False for text past a gap, which is dropped:
+    //      the peer sends it again.
 
     bool tcp_connection_block::take_text(const tcp_segment &segment) noexcept
     {
@@ -286,9 +297,11 @@ namespace minimaltcpip
             return false;
         }
 
-        const size_t written = receive_buffer_.write(segment.payload().subview(rcv_nxt_ - first));
+        const size_t written = receive_buffer_.write(segment.payload().subview(rcv_nxt_ - first, rcv_wnd_));
 
         rcv_nxt_ = rcv_nxt_ + static_cast<uint32_t>(written);
+        rcv_wnd_ -= static_cast<uint32_t>(written);
+        unacknowledged_ += static_cast<uint32_t>(written);
 
         return true;
     }
@@ -310,9 +323,52 @@ namespace minimaltcpip
         return true;
     }
 
+    //  Urgent data stays in the stream, as RFC 6093 advises, and RCV.UP marks where it ends (MUST-30, 31): the octet
+    //      after it (MUST-62).
+
+    void tcp_connection_block::take_urgent(const tcp_segment &segment) noexcept
+    {
+        const tcp_sequence pointer = segment.sequence() + segment.urgent_pointer();
+
+        if (segment.control().urg_ && (!rcv_up_ || (pointer > *rcv_up_)))
+        {
+            rcv_up_ = pointer;
+        }
+    }
+
+    //  The sequence number of the next byte receive() gives.
+
+    tcp_sequence tcp_connection_block::read_point() const noexcept
+    {
+        return tcp_sequence(rcv_nxt_.value() - static_cast<uint32_t>(receive_buffer_.length()) - (fin_received_ ? 1U : 0U));
+    }
+
+    size_t tcp_connection_block::urgent() const noexcept
+    {
+        return (rcv_up_ && (*rcv_up_ > read_point())) ? (*rcv_up_ - read_point()) : 0;
+    }
+
     bool tcp_connection_block::fin_acknowledged() const noexcept
     {
         return fin_sent_ && (snd_una_ == snd_nxt_);
+    }
+
+    //  Text taken in order can wait for more (RFC 9293 3.8.6.3, SHLD-18), but not past 2 * RMSS bytes (SHLD-19).  A FIN,
+    //      and anything not taken, out of order or past the window, is answered at once.
+
+    tcp_connection_block::owed_ack tcp_connection_block::owed(const tcp_segment &segment) const noexcept
+    {
+        if (segment.length() == 0)
+        {
+            return owed_ack::NONE;
+        }
+
+        if (segment.control().fin_ || (rcv_nxt_ != (segment.sequence() + segment.length())))
+        {
+            return owed_ack::NOW;
+        }
+
+        return (unacknowledged_ >= 2U * setup_.receive_mss_) ? owed_ack::NOW : owed_ack::LATER;
     }
 
     //  The peer acknowledged the SYN.  If the SYN had to be sent again, data starts from a longer RTO than it would.
@@ -389,13 +445,11 @@ namespace minimaltcpip
 
     step tcp_connection_block::retransmit(stack_time now, control_block_sender &sender)
     {
-        if ((now - waiting_since_) >= give_up_after())
+        const bool window_closed = (snd_wnd_ == 0) && (state_ != tcp_state::SYN_SENT) && (state_ != tcp_state::SYN_RECEIVED);
+
+        if ((now - (window_closed ? last_heard_ : waiting_since_)) >= give_up_after())      //  SHLD-17, MUST-37
         {
-            step timed_out = end(tcp_ending::TIMED_OUT);
-
-            timed_out.counts_.add(stack_counters::TCP_TIMEOUTS);
-
-            return timed_out;
+            return time_out();
         }
 
         const uint32_t data = (snd_nxt_ - snd_una_) - (fin_sent_ ? 1 : 0);
@@ -407,8 +461,9 @@ namespace minimaltcpip
         else if (data > 0)
         {
             const tcp_send_buffer<SEND_BUFFER>::payload_type payload = send_buffer_.copy(0, (data < send_mss_) ? data : send_mss_);
+            const bool last = (payload.length() == data) && (fin_sent_ || (unsent() == 0));
 
-            send_segment(snd_una_, {.ack_ = true}, payload.view(), sender);
+            send_segment(snd_una_, {.ack_ = true, .psh_ = last}, payload.view(), sender);
         }
         else
         {
@@ -433,6 +488,33 @@ namespace minimaltcpip
         return resent;
     }
 
+    //  A zero-window probe (RFC 9293 3.8.6.1): as Linux sends it, an ACK at SND.UNA - 1, which carries no data and which
+    //      the peer must answer.  The first goes after the RTO, then each after twice as long, up to MAX_RTO (SHLD-29,
+    //      30).  The connection waits as long as the peer answers (MUST-37).
+
+    step tcp_connection_block::probe(stack_time now, control_block_sender &sender)
+    {
+        if ((now - last_heard_) >= give_up_after())
+        {
+            return time_out();
+        }
+
+        send_segment(tcp_sequence(snd_una_.value() - 1), {.ack_ = true}, byte_view(), sender);
+        persist_interval_ = (2 * persist_interval_ < MAX_RTO) ? 2 * persist_interval_ : MAX_RTO;
+        persist_at_ = now + persist_interval_;
+
+        return {};
+    }
+
+    step tcp_connection_block::time_out() noexcept
+    {
+        step timed_out = end(tcp_ending::TIMED_OUT);
+
+        timed_out.counts_.add(stack_counters::TCP_TIMEOUTS);
+
+        return timed_out;
+    }
+
     milliseconds tcp_connection_block::give_up_after() const noexcept
     {
         const bool syn = (state_ == tcp_state::SYN_SENT) || (state_ == tcp_state::SYN_RECEIVED);
@@ -454,12 +536,32 @@ namespace minimaltcpip
             return {};
         }
 
-        if ((state_ == tcp_state::CLOSED) || (now < retransmit_at_))
+        if (state_ == tcp_state::CLOSED)
         {
             return {};
         }
 
-        return retransmit(now, sender);
+        if (now >= retransmit_at_)
+        {
+            return retransmit(now, sender);
+        }
+
+        if (now >= persist_at_)
+        {
+            return probe(now, sender);
+        }
+
+        if (now >= override_at_)
+        {
+            send_held(now, sender);
+        }
+
+        if (now >= ack_due_)
+        {
+            send_ack(sender);
+        }
+
+        return {};
     }
 
     step tcp_connection_block::on_send_failed(send_failure)
@@ -478,7 +580,12 @@ namespace minimaltcpip
             return time_wait_end_;
 
         default:
-            return retransmit_at_;
+        {
+            const stack_time sending = (override_at_ < retransmit_at_) ? override_at_ : retransmit_at_;
+            const stack_time waiting = (persist_at_ < ack_due_) ? persist_at_ : ack_due_;
+
+            return (waiting < sending) ? waiting : sending;
+        }
         }
     }
 
@@ -491,7 +598,8 @@ namespace minimaltcpip
                 .peer_finished_ = fin_received_,
                 .send_mss_ = send_mss_,
                 .queued_ = send_buffer_.length(),
-                .readable_ = receive_buffer_.length()};
+                .readable_ = receive_buffer_.length(),
+                .urgent_ = urgent()};
     }
 
     tcp_connection_block::send_result tcp_connection_block::send(byte_view data, stack_time now, control_block_sender &sender)
@@ -513,7 +621,7 @@ namespace minimaltcpip
             return minstd::unexpected(tcp_connection_result_code::FULL);
         }
 
-        transmit(false, now, sender);
+        transmit(owed_ack::NONE, now, sender);
 
         return taken;
     }
@@ -532,10 +640,20 @@ namespace minimaltcpip
             return minstd::unexpected(fin_received_ ? tcp_connection_result_code::END : tcp_connection_result_code::EMPTY);
         }
 
-        const bool window_was_closed = (window() == 0);
         const receive_result bytes = receive_buffer_.read();
 
-        if (window_was_closed && receiving())
+        if (urgent() == 0)
+        {
+            rcv_up_.reset();        //  so it can't seem ahead again once sequence numbers wrap
+        }
+
+        const uint32_t known = (rcv_adv_ > rcv_nxt_) ? (rcv_adv_ - rcv_nxt_) : 0;
+
+        open_window();
+
+        //  As Linux does: a closed window opens, and a reader doesn't send an ACK per read.
+
+        if (receiving() && (rcv_wnd_ > known) && (rcv_wnd_ >= 2 * known))
         {
             send_ack(sender);
         }
@@ -575,7 +693,7 @@ namespace minimaltcpip
             state_ = tcp_state::LAST_ACK;
         }
 
-        transmit(false, now, sender);
+        transmit(owed_ack::NONE, now, sender);
 
         return {};
     }
@@ -632,7 +750,8 @@ namespace minimaltcpip
         return {.endpoints_ = endpoints(), .snd_nxt_ = snd_nxt_, .rcv_nxt_ = rcv_nxt_, .ends_ = time_wait_end_};
     }
 
-    //  RFC 9293 3.10.7.4's table: some of it must lie in the window, or be at RCV.NXT when the window is closed.
+    //  RFC 9293 3.10.7.4's table: some of it must lie in the window.  With the window closed, a segment at RCV.NXT is
+    //      still taken for its ACK, RST and URG (MUST-66), though its text can't be.
 
     bool tcp_connection_block::acceptable(const tcp_segment &segment) const noexcept
     {
@@ -640,12 +759,12 @@ namespace minimaltcpip
         const uint32_t open = window();
         const auto in_window = [this, open](tcp_sequence sequence) { return (sequence - rcv_nxt_) < open; };
 
-        if (length == 0)
+        if (open == 0)
         {
-            return (open == 0) ? (segment.sequence() == rcv_nxt_) : in_window(segment.sequence());
+            return segment.sequence() == rcv_nxt_;
         }
 
-        return (open > 0) && (in_window(segment.sequence()) || in_window(segment.sequence() + (length - 1)));
+        return in_window(segment.sequence()) || ((length > 0) && in_window(segment.sequence() + (length - 1)));
     }
 
     //  Never more than the path carries (RFC 9293 3.7.1).
@@ -753,9 +872,22 @@ namespace minimaltcpip
 
     uint16_t tcp_connection_block::window() const noexcept
     {
-        const size_t open = receive_buffer_.window();
+        return static_cast<uint16_t>(rcv_wnd_);
+    }
 
-        return (open < UINT16_MAX) ? static_cast<uint16_t>(open) : UINT16_MAX;
+    //  Receiver silly window avoidance (RFC 9293 3.8.6.2.2, MUST-39): the window opens by at least a segment or half
+    //      the buffer, so the peer isn't asked for a few bytes at a time.  Text only arrives within it, so its right
+    //      edge never moves left (SHLD-14).
+
+    void tcp_connection_block::open_window() noexcept
+    {
+        const size_t free = receive_buffer_.window();
+        const size_t least = (RECEIVE_BUFFER / 2 < send_mss_) ? RECEIVE_BUFFER / 2 : send_mss_;
+
+        if ((free - rcv_wnd_) >= least)
+        {
+            rcv_wnd_ = static_cast<uint32_t>(free);
+        }
     }
 
     //  While sending(), everything from SND.UNA to SND.NXT is data.
@@ -765,9 +897,9 @@ namespace minimaltcpip
         return send_buffer_.length() - (snd_nxt_ - snd_una_);
     }
 
-    //  The next segment's length: what is queued and not yet sent, within the peer's window and the send MSS.
+    //  What is queued and not yet sent, within the peer's window.  None beyond it when the window shrinks (SHLD-15).
 
-    size_t tcp_connection_block::sendable() const noexcept
+    size_t tcp_connection_block::usable() const noexcept
     {
         if (!sending())
         {
@@ -776,24 +908,34 @@ namespace minimaltcpip
 
         const tcp_sequence window_end = snd_una_ + snd_wnd_;
         const size_t open = (window_end > snd_nxt_) ? (window_end - snd_nxt_) : 0;
-        const size_t length = (unsent() < open) ? unsent() : open;
 
-        return (length < send_mss_) ? length : send_mss_;
+        return (unsent() < open) ? unsent() : open;
     }
 
-    //  Sends what the window allows, then a queued FIN once nothing is left to send, and an ACK if 'ack_owed' and no
-    //      segment carried one.  The FIN doesn't wait for the window: the peer acknowledges it when it can.
+    //  The next segment's length, or 0 to wait (RFC 9293 3.7.4, 3.8.6.2.1).  A full-sized one goes when it can (SHLD-28).
+    //      A smaller one waits for everything sent to be acknowledged, unless Nagle is off (SHLD-7), and then goes if it
+    //      holds everything queued, as every send() pushes, or half the largest window the peer has offered.
 
-    void tcp_connection_block::transmit(bool ack_owed, stack_time now, control_block_sender &sender)
+    size_t tcp_connection_block::sendable() const noexcept
+    {
+        const size_t length = (usable() < send_mss_) ? usable() : send_mss_;
+        const bool idle = (snd_nxt_ == snd_una_) || setup_.no_delay_;
+        const bool worth_sending = (length == unsent()) || (2 * length >= max_snd_wnd_);
+
+        return ((length == send_mss_) || (idle && worth_sending)) ? length : 0;
+    }
+
+    //  Sends what sendable() allows, then a queued FIN once nothing is left to send, and the ACK owed if no segment
+    //      carried one.  The FIN doesn't wait for the window: the peer acknowledges it when it can.  With nothing in
+    //      flight, what a small window allows waits no longer than SWS_OVERRIDE (MUST-60), and a closed window is
+    //      probed (MUST-35, 36).
+
+    void tcp_connection_block::transmit(owed_ack ack, stack_time now, control_block_sender &sender)
     {
         for (size_t length = sendable(); length > 0; length = sendable())
         {
-            const tcp_send_buffer<SEND_BUFFER>::payload_type payload = send_buffer_.copy(snd_nxt_ - snd_una_, length);
-
-            send_segment(snd_nxt_, {.ack_ = true}, payload.view(), sender);
-            snd_nxt_ = snd_nxt_ + static_cast<uint32_t>(payload.length());
-            sent_new(now);
-            ack_owed = false;
+            send_data(length, now, sender);
+            ack = owed_ack::NONE;
         }
 
         if (fin_queued_ && sending() && (unsent() == 0))
@@ -802,13 +944,51 @@ namespace minimaltcpip
             snd_nxt_ = snd_nxt_ + 1;
             fin_sent_ = true;
             sent_new(now);
-            ack_owed = false;
+            ack = owed_ack::NONE;
         }
 
-        if (ack_owed)
+        if (ack == owed_ack::NOW)
         {
             send_ack(sender);
         }
+        else if ((ack == owed_ack::LATER) && (ack_due_ == NO_DEADLINE))
+        {
+            ack_due_ = now + DELAYED_ACK;
+        }
+
+        const bool stalled = (snd_nxt_ == snd_una_) && sending() && (unsent() > 0);
+        const bool held = stalled && (usable() > 0);
+        const bool closed = stalled && (usable() == 0);
+
+        override_at_ = !held ? NO_DEADLINE : ((override_at_ == NO_DEADLINE) ? now + SWS_OVERRIDE : override_at_);
+
+        if (!closed)
+        {
+            persist_at_ = NO_DEADLINE;
+        }
+        else if (persist_at_ == NO_DEADLINE)
+        {
+            persist_interval_ = rto_;
+            persist_at_ = now + persist_interval_;
+        }
+    }
+
+    void tcp_connection_block::send_held(stack_time now, control_block_sender &sender)
+    {
+        override_at_ = NO_DEADLINE;
+        send_data((usable() < send_mss_) ? usable() : send_mss_, now, sender);
+        transmit(owed_ack::NONE, now, sender);
+    }
+
+    //  PSH marks the segment that leaves nothing queued (MUST-61).
+
+    void tcp_connection_block::send_data(size_t length, stack_time now, control_block_sender &sender)
+    {
+        const tcp_send_buffer<SEND_BUFFER>::payload_type payload = send_buffer_.copy(snd_nxt_ - snd_una_, length);
+
+        send_segment(snd_nxt_, {.ack_ = true, .psh_ = (length == unsent())}, payload.view(), sender);
+        snd_nxt_ = snd_nxt_ + static_cast<uint32_t>(payload.length());
+        sent_new(now);
     }
 
     void tcp_connection_block::send_segment(tcp_sequence sequence, tcp_control control, byte_view payload, control_block_sender &sender)
@@ -819,6 +999,13 @@ namespace minimaltcpip
                                            .control_ = control,
                                            .window_ = window(),
                                            .mss_ = control.syn_ ? minstd::optional<uint16_t>(setup_.receive_mss_) : minstd::nullopt};
+
+        if (control.ack_)
+        {
+            rcv_adv_ = rcv_nxt_ + rcv_wnd_;
+            ack_due_ = NO_DEADLINE;
+            unacknowledged_ = 0;
+        }
 
         (void)sender.send_tcp(setup_.addresses_, fields, payload);      //  one that isn't sent is as if lost on the way
     }

@@ -131,6 +131,12 @@ namespace minimaltcpip
 			stack_time                     give_up_at_ = NO_DEADLINE;	//  kept by the STACK in FIN-WAIT-2
 		};
 
+		struct tcp_listener_record
+		{
+			tcp_port                       port_;
+			bool                           no_delay_ = false;	   //  for the connections it accepts
+		};
+
 		//  A listener's connections whose handshake has finished, which accept() hasn't handed out.
 
 		struct ready_connections
@@ -229,6 +235,14 @@ namespace minimaltcpip
 		{
 			minstd::optional<ipv4_address>        local_address_;	   //  one in use; else the route's (RFC 9293 MUST-43)
 			minstd::optional<milliseconds>        give_up_after_;	   //  R2 (MUST-21): a SYN is still sent for 3 minutes
+			bool                                  no_delay_ = false;   //  Nagle off (MUST-17)
+		};
+
+		//  How listen_tcp() treats the connections it accepts.
+
+		struct listen_options
+		{
+			bool                                  no_delay_ = false;   //  Nagle off (MUST-17)
 		};
 
 		using echo_state = minimaltcpip::echo_state;
@@ -398,7 +412,8 @@ namespace minimaltcpip
 		//      until it has been accepted and closed.  When none is free, a SYN takes the slot of the oldest connection a
 		//      listener has not finished its handshake with, or is dropped (RFC 4987 3.4).
 
-		listen_tcp_result            listen_tcp( tcp_port        port );
+		listen_tcp_result            listen_tcp( tcp_port                 port,
+                                                 const listen_options&    options );
 
 		//  What changed since the last call, oldest first.  OVERFLOWED: some were lost, so re-check everything.
 
@@ -484,7 +499,7 @@ namespace minimaltcpip
 		control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>                lookups_;
 		control_block_table<udp_socket_block, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
 		control_block_table<tcp_connection_record, control_block_kind::TCP_CONNECTION, MAX_TCP_CONNECTIONS>        connections_;
-		control_block_table<tcp_port, control_block_kind::TCP_LISTENER, MAX_TCP_LISTENERS>        listeners_;
+		control_block_table<tcp_listener_record, control_block_kind::TCP_LISTENER, MAX_TCP_LISTENERS>        listeners_;
 
 		dns_cache               dns_cache_;
 		ipv4_reassembler        reassembler_;
@@ -575,6 +590,7 @@ namespace minimaltcpip
                                                      uint32_t                    link_mtu,
                                                      uint32_t                    path_mtu,
                                                      milliseconds                give_up_after,
+                                                     bool                        no_delay,
                                                      stack_time                  now );
 
 		void                         free_connection( control_block_id        connection );
@@ -597,7 +613,8 @@ namespace minimaltcpip
                                                      stack_time                   now );
 
 		//  Counts and completes what a connection did, given its status before.  RECEIVED is queued when the connection
-		//      becomes readable, whatever the block reported, and SENDABLE when room comes back.
+		//      becomes readable or the urgent pointer moves on, whatever the block reported, and SENDABLE when room comes
+		//      back.
 
 		void                         apply_tcp_step( control_block_id        connection,
                                                      const tcp_status&       before,

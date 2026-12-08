@@ -1583,7 +1583,7 @@ namespace minimaltcpip
         return socket->take_error();
     }
 
-    network_stack::listen_tcp_result network_stack::listen_tcp(tcp_port port)
+    network_stack::listen_tcp_result network_stack::listen_tcp(tcp_port port, const listen_options &options)
     {
         if (port == tcp_port())
         {
@@ -1600,7 +1600,7 @@ namespace minimaltcpip
             return minstd::unexpected(listen_tcp_result_code::NO_FREE_LISTENER);
         }
 
-        const control_block_id which = *listeners_.allocate(port);
+        const control_block_id which = *listeners_.allocate(tcp_listener_record{.port_ = port, .no_delay_ = options.no_delay_});
 
         (void)dispatcher_.bind(dispatch_key::for_tcp_listener(port), which);     //  can't fail: checked free above
 
@@ -1645,7 +1645,7 @@ namespace minimaltcpip
         const ipv4_address local = output_.source_for(*way);
         const tcp_endpoints endpoints = {.local_ = {.ip_address_ = local, .port_ = tcp_ephemeral_port(local, remote)}, .remote_ = remote};
         const control_block_id which = open_connection(endpoints, links_[way->link()].mtu(), output_.path_mtu(*way, remote.ip_address_),
-                                                       options.give_up_after_.value_or(network_stack_limits::TCP_R2), now);
+                                                       options.give_up_after_.value_or(network_stack_limits::TCP_R2), options.no_delay_, now);
         tcp_connection_block &block = connections_.find(which)->block_;
         const tcp_status before = block.status();
         owner_sender sender(*this, which, now);
@@ -1674,7 +1674,7 @@ namespace minimaltcpip
     }
 
     control_block_id network_stack::open_connection(const tcp_endpoints &endpoints, uint32_t link_mtu, uint32_t path_mtu, milliseconds give_up_after,
-                                                    stack_time now)
+                                                    bool no_delay, stack_time now)
     {
         const ipv4_endpoints addresses = {.source_ = endpoints.local_.ip_address_, .destination_ = endpoints.remote_.ip_address_};
         const tcp_ports ports = {.source_ = endpoints.local_.port_, .destination_ = endpoints.remote_.port_};
@@ -1683,7 +1683,8 @@ namespace minimaltcpip
                                                                                    .initial_sequence_ = isn_.initial_sequence(addresses, ports, now),
                                                                                    .receive_mss_ = mss_for(link_mtu),
                                                                                    .path_mss_ = mss_for(path_mtu),
-                                                                                   .give_up_after_ = give_up_after});
+                                                                                   .give_up_after_ = give_up_after,
+                                                                                   .no_delay_ = no_delay});
 
         connections_.find(which)->order_ = ++tcp_order_;
         (void)dispatcher_.bind(dispatch_key::for_tcp(endpoints), which);     //  can't fail: nothing has the four-tuple
@@ -1763,7 +1764,7 @@ namespace minimaltcpip
         }
 
         const control_block_id which = open_connection(endpoints, links_[index].mtu(), output_.path_mtu(*way, endpoints.remote_.ip_address_),
-                                                       network_stack_limits::TCP_R2, now);
+                                                       network_stack_limits::TCP_R2, listeners_.find(listener)->no_delay_, now);
         tcp_connection_record &record = *connections_.find(which);
         const tcp_status before = record.block_.status();
         owner_sender sender(*this, which, now);
@@ -1808,7 +1809,7 @@ namespace minimaltcpip
                 complete({.which_ = connection, .event_ = *taken.event_});
             }
 
-            if (!readable(before) && readable(after))
+            if ((!readable(before) && readable(after)) || (after.urgent_ > before.urgent_))       //  urgent data: MUST-32
             {
                 complete({.which_ = connection, .event_ = completion_event::RECEIVED});
             }

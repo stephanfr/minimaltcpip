@@ -69,6 +69,8 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr uint32_t TCP_R1 = 3;                        //  retransmissions of a segment before the application hears
     inline constexpr milliseconds TCP_R2{100000};                //  a connection's default for giving up (RFC 9293 3.8.3)
     inline constexpr milliseconds TCP_SYN_R2{180000};            //  the least for a SYN: RFC 9293 MUST-23
+    inline constexpr milliseconds TCP_DELAYED_ACK{200};          //  the longest an ACK waits: RFC 9293 MUST-40 allows 0.5 s
+    inline constexpr milliseconds TCP_SWS_OVERRIDE{200};         //  the longest a small window's worth waits (RFC 9293 3.8.6.2.1)
 
     //  DNS
 

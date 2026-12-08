@@ -71,6 +71,7 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr milliseconds TCP_SYN_R2{180000};            //  the least for a SYN: RFC 9293 MUST-23
     inline constexpr milliseconds TCP_DELAYED_ACK{200};          //  the longest an ACK waits: RFC 9293 MUST-40 allows 0.5 s
     inline constexpr milliseconds TCP_SWS_OVERRIDE{200};         //  the longest a small window's worth waits (RFC 9293 3.8.6.2.1)
+    inline constexpr size_t   TCP_OUT_OF_ORDER_RANGES = 4;       //  of text past a gap that a connection keeps
 
     //  DNS
 

@@ -289,13 +289,22 @@ namespace
             return status && (*status == network_stack::address_state::IN_USE);
         }
 
-        //  A segment of the client's that Pump() loses the first 'times_' it goes, found by where its text starts in
-        //      what the client sends from the first Lose() on.
+        //  A segment of the client's that Pump() loses the first 'times_' it goes, or the first time delivers after the
+        //      client's next frame, found by where its text starts in what the client sends from the first Lose() or
+        //      Delay() on.
+
+        enum class Fate : uint32_t
+        {
+            DELIVERED,
+            LOST,
+            LATE
+        };
 
         struct Loss
         {
             size_t                      offset_ = 0;
             uint32_t                    times_ = 0;
+            Fate                        fate_ = Fate::LOST;
         };
 
         minstd::array<Loss, 4> losses_{};
@@ -308,20 +317,26 @@ namespace
             losses_[loss_count_++] = {.offset_ = offset, .times_ = times};
         }
 
-        bool Lost(const ethernet_frame &frame)
+        void Delay(size_t offset)
+        {
+            CHECK_TRUE(loss_count_ < losses_.size());
+            losses_[loss_count_++] = {.offset_ = offset, .times_ = 1, .fate_ = Fate::LATE};
+        }
+
+        Fate FateOf(const ethernet_frame &frame)
         {
             const ipv4_header::parse_result ip = ipv4_header::parse(frame);
 
             if ((loss_count_ == 0) || !ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
             {
-                return false;
+                return Fate::DELIVERED;
             }
 
             const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
 
             if (!segment || segment->payload().empty())
             {
-                return false;
+                return Fate::DELIVERED;
             }
 
             stream_start_ = stream_start_.value_or(segment->sequence());
@@ -331,11 +346,11 @@ namespace
                 if ((losses_[i].times_ > 0) && (losses_[i].offset_ == (segment->sequence() - *stream_start_)))
                 {
                     losses_[i].times_--;
-                    return true;
+                    return losses_[i].fate_;
                 }
             }
 
-            return false;
+            return Fate::DELIVERED;
         }
 
         //  Passes frames each way until neither stack sends any more.
@@ -346,14 +361,36 @@ namespace
             {
                 moved = false;
 
+                minstd::optional<ethernet_frame> late;
+
                 for (LinkEnd::take_result frame = client_nic.Take(); frame; frame = client_nic.Take())
                 {
-                    if (!Lost(*frame))
+                    switch (FateOf(*frame))
                     {
+                    case Fate::DELIVERED:
                         server.input(server_nic, *frame, now);
+
+                        if (late)
+                        {
+                            server.input(server_nic, *late, now);
+                            late.reset();
+                        }
+                        break;
+
+                    case Fate::LATE:
+                        late = *frame;
+                        break;
+
+                    case Fate::LOST:
+                        break;
                     }
 
                     moved = true;
+                }
+
+                if (late)
+                {
+                    server.input(server_nic, *late, now);
                 }
 
                 for (LinkEnd::take_result frame = server_nic.Take(); frame; frame = server_nic.Take())
@@ -1274,15 +1311,16 @@ namespace
         CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
     }
 
-    //  The server drops what arrives past a gap, so each partial ACK brings back one segment, as fast as the server's
-    //      delayed ACKs allow, and the RTO, which only the first partial ACK restarted, sends the rest again.
+    //  The server keeps what arrives past a gap, so one loss is repaired by a fast retransmit, and a second in the same
+    //      window by NewReno's partial ACK, with no RTO.
 
-    TEST(TcpStackTests, LossesInTheWindowAreFoundByFastRetransmitAndRepaired)
+    TEST(TcpStackTests, LossesInTheWindowAreRepairedWithoutATimeout)
     {
         const size_t lost[][2] = {{4, 0}, {3, 6}};
 
         for (const size_t (&segments)[2] : lost)
         {
+            const uint64_t losses = (segments[1] > 0) ? 2 : 1;
             Connection connection = Connected();
             const size_t mss = connection.client_.status().send_mss_;
             const uint32_t fast = client.count(Counter::TCP_FAST_RETRANSMITS);
@@ -1303,14 +1341,36 @@ namespace
             CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
             DeliverAll(connection, SEND_BUFFER);
             CheckRead(connection.server_, 0, SEND_BUFFER, now);
-            CHECK_EQUAL(6, client.count(Counter::TCP_FAST_RETRANSMITS) - fast);
-            CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED) - timed_out);
+            CHECK_EQUAL(losses, client.count(Counter::TCP_FAST_RETRANSMITS) - fast);
+            CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED) - timed_out);
             CHECK_TRUE(connection.client_.status().slow_start_threshold_ < UINT16_MAX);
             connection.client_.abort(now);
             Exchange();
             take_completions(client);
             take_completions(server);
         }
+    }
+
+    TEST(TcpStackTests, SegmentsArrivingOutOfOrderAreTakenWithoutARetransmission)
+    {
+        Connection connection = Connected();
+        const size_t mss = connection.client_.status().send_mss_;
+
+        GrowCongestionWindow(connection, 10 * mss);
+        loss_count_ = 0;
+        stream_start_.reset();
+        Delay(2 * mss);
+        Delay(6 * mss);
+
+        const uint64_t out_of_order = server.count(Counter::TCP_OUT_OF_ORDER);
+
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        DeliverAll(connection, SEND_BUFFER);
+        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CHECK_EQUAL(2, server.count(Counter::TCP_OUT_OF_ORDER) - out_of_order);
+        CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
+        CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
+        CHECK_EQUAL(UINT16_MAX, connection.client_.status().slow_start_threshold_);
     }
 
     TEST(TcpStackTests, ALossWithTooFewSegmentsAfterItWaitsForTheRto)

@@ -30,6 +30,17 @@ namespace
         return bytes;
     }
 
+    //  Writes the stream's bytes [begin, end) to a buffer whose in-order bytes end at 'in_order', and returns how far
+    //      what is in order grew.
+
+    template <size_t CAPACITY, size_t RANGES>
+    size_t WriteAt(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t in_order, size_t begin, size_t end)
+    {
+        const byte_buffer<4096> data = Stream<4096>(begin, end - begin);
+
+        return buffer.write(data.view(), begin - in_order);
+    }
+
     template <size_t CAPACITY>
     void CheckCopy(const tcp_send_buffer<CAPACITY> &buffer, size_t offset, size_t length, size_t position, size_t expected_length)
     {
@@ -40,10 +51,10 @@ namespace
         CHECK_TRUE(copied.view() == expected.view());
     }
 
-    template <size_t CAPACITY>
-    void CheckRead(tcp_receive_buffer<CAPACITY> &buffer, size_t position, size_t expected_length)
+    template <size_t CAPACITY, size_t RANGES>
+    void CheckRead(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t position, size_t expected_length)
     {
-        const typename tcp_receive_buffer<CAPACITY>::read_type bytes = buffer.read();
+        const typename tcp_receive_buffer<CAPACITY, RANGES>::read_type bytes = buffer.read();
         const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position, expected_length);
 
         CHECK_EQUAL(expected_length, bytes.length());
@@ -56,6 +67,9 @@ namespace
     {};
 
     TEST_GROUP(TcpReceiveBufferTests)
+    {};
+
+    TEST_GROUP(TcpReceiveBufferGapTests)
     {};
 #pragma GCC diagnostic pop
 
@@ -227,6 +241,151 @@ namespace
 
             CHECK_EQUAL(written - read, buffer.length());
             CHECK_EQUAL(CAPACITY - buffer.length(), buffer.window());
+
+            if (round % 3 == 0)
+            {
+                const size_t expected = (buffer.length() < 2048) ? buffer.length() : 2048;
+
+                CheckRead(buffer, read, expected);
+                read += expected;
+            }
+        }
+
+        CHECK_TRUE(written > 10 * CAPACITY);
+    }
+
+    TEST(TcpReceiveBufferGapTests, TextPastAGapWaitsInTheWindowUntilTheGapFills)
+    {
+        tcp_receive_buffer<SMALL> buffer;
+
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 4, 8));
+        CHECK_EQUAL(0U, buffer.length());
+        CHECK_EQUAL(SMALL, buffer.window());
+        CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+        CheckRead(buffer, 0, 0);
+
+        CHECK_EQUAL(8U, WriteAt(buffer, 0, 0, 4));
+        CHECK_EQUAL(8U, buffer.length());
+        CHECK_EQUAL(SMALL - 8, buffer.window());
+        CHECK_EQUAL(0U, buffer.ranges_past_a_gap());
+        CheckRead(buffer, 0, 8);
+    }
+
+    TEST(TcpReceiveBufferGapTests, RangesThatOverlapOrTouchJoin)
+    {
+        tcp_receive_buffer<64> buffer;
+
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 4, 6));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 6, 8));
+        CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 10, 12));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 14, 16));
+        CHECK_EQUAL(3U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 5, 11));
+        CHECK_EQUAL(2U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 9, 10));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 12, 14));
+        CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+
+        CHECK_EQUAL(16U, WriteAt(buffer, 0, 0, 4));
+        CHECK_EQUAL(0U, buffer.ranges_past_a_gap());
+        CheckRead(buffer, 0, 16);
+    }
+
+    TEST(TcpReceiveBufferGapTests, PiecesInAnyOrderComeBackInOrder)
+    {
+        //  Four pieces past a gap, each order of them, and then the gap.
+
+        constexpr size_t PIECES[][4] = {{0, 1, 2, 3}, {3, 2, 1, 0}, {1, 3, 0, 2}, {2, 0, 3, 1}, {3, 0, 2, 1}, {0, 2, 1, 3}};
+
+        for (const auto &order : PIECES)
+        {
+            tcp_receive_buffer<64> buffer;
+
+            for (const size_t piece : order)
+            {
+                CHECK_EQUAL(0U, WriteAt(buffer, 0, 3 + piece * 5, 8 + piece * 5));
+            }
+
+            CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+            CHECK_EQUAL(23U, WriteAt(buffer, 0, 0, 3));
+            CheckRead(buffer, 0, 23);
+        }
+    }
+
+    TEST(TcpReceiveBufferGapTests, TextPastTheWindowIsCutOff)
+    {
+        tcp_receive_buffer<SMALL> buffer;
+
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 12, 20));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 16, 20));
+        CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+
+        CHECK_EQUAL(SMALL, WriteAt(buffer, 0, 0, 12));
+        CHECK_EQUAL(0U, buffer.window());
+        CheckRead(buffer, 0, SMALL);
+    }
+
+    TEST(TcpReceiveBufferGapTests, TheFurthestRangeIsForgottenWhenThereAreTooMany)
+    {
+        tcp_receive_buffer<64, 4> buffer;
+
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 18, 20));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 2, 4));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 6, 8));
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 10, 12));
+        CHECK_EQUAL(4U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 14, 16));
+        CHECK_EQUAL(4U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 22, 24));
+        CHECK_EQUAL(4U, buffer.ranges_past_a_gap());
+
+        CHECK_EQUAL(4U, WriteAt(buffer, 0, 0, 2));
+        CHECK_EQUAL(4U, WriteAt(buffer, 4, 4, 6));
+        CHECK_EQUAL(4U, WriteAt(buffer, 8, 8, 10));
+        CHECK_EQUAL(4U, WriteAt(buffer, 12, 12, 14));
+        CHECK_EQUAL(2U, WriteAt(buffer, 16, 16, 18));
+        CHECK_EQUAL(0U, buffer.ranges_past_a_gap());
+        CheckRead(buffer, 0, 18);
+    }
+
+    TEST(TcpReceiveBufferGapTests, FillingTheFirstGapLeavesTheRangesPastTheNext)
+    {
+        tcp_receive_buffer<64> buffer;
+
+        CHECK_EQUAL(4U, WriteAt(buffer, 0, 0, 4));
+        CHECK_EQUAL(0U, WriteAt(buffer, 4, 8, 12));
+        CHECK_EQUAL(0U, WriteAt(buffer, 4, 16, 20));
+        CheckRead(buffer, 0, 4);
+
+        CHECK_EQUAL(8U, WriteAt(buffer, 4, 4, 9));
+        CHECK_EQUAL(1U, buffer.ranges_past_a_gap());
+        CHECK_EQUAL(8U, WriteAt(buffer, 12, 12, 16));
+        CHECK_EQUAL(0U, buffer.ranges_past_a_gap());
+        CheckRead(buffer, 4, 16);
+    }
+
+    TEST(TcpReceiveBufferGapTests, EveryByteComesBackInOrderAcrossTheWrapWhenPairsArriveSwapped)
+    {
+        //  Each round writes the second of two pieces before the first, and every third reads, so pieces past a gap cross
+        //      the end of the ring and are cut off when it is full.
+
+        constexpr size_t CAPACITY = 3000;
+
+        tcp_receive_buffer<CAPACITY> buffer;
+        size_t read = 0;
+        size_t written = 0;
+
+        for (size_t round = 0; round < 100; round++)
+        {
+            const size_t first = 1 + (round * 337) % 700;
+            const size_t second = 1 + (round * 211) % 700;
+
+            CHECK_EQUAL(0U, WriteAt(buffer, written, written + first, written + first + second));
+            written += WriteAt(buffer, written, written, written + first);
+
+            CHECK_EQUAL(written - read, buffer.length());
+            CHECK_EQUAL(0U, buffer.ranges_past_a_gap());
 
             if (round % 3 == 0)
             {

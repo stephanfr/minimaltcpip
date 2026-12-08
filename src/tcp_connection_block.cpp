@@ -383,8 +383,8 @@ namespace minimaltcpip
         return true;
     }
 
-    //  Takes the text from RCV.NXT on, as much as the window offered holds.  False for text past a gap, which is dropped:
-    //      the peer sends it again.
+    //  Takes the text from RCV.NXT on, as much as the window offered holds.  False for text past a gap, which is kept
+    //      in the window until the gap fills, as far as the receive buffer has ranges for it.
 
     bool tcp_connection_block::take_text(const tcp_segment &segment) noexcept
     {
@@ -394,19 +394,21 @@ namespace minimaltcpip
         }
 
         const tcp_sequence first = segment.sequence() + (segment.control().syn_ ? 1 : 0);
+        const uint32_t offset = (first > rcv_nxt_) ? (first - rcv_nxt_) : 0;
+        const uint32_t skipped = (first > rcv_nxt_) ? 0 : (rcv_nxt_ - first);
 
-        if (first > rcv_nxt_)
+        if (offset >= rcv_wnd_)
         {
             return false;
         }
 
-        const size_t written = receive_buffer_.write(segment.payload().subview(rcv_nxt_ - first, rcv_wnd_));
+        const size_t written = receive_buffer_.write(segment.payload().subview(skipped, rcv_wnd_ - offset), offset);
 
         rcv_nxt_ = rcv_nxt_ + static_cast<uint32_t>(written);
         rcv_wnd_ -= static_cast<uint32_t>(written);
         unacknowledged_ += static_cast<uint32_t>(written);
 
-        return true;
+        return offset == 0;
     }
 
     //  Only a FIN that follows everything before it, so not one whose text the window cut off.
@@ -457,7 +459,7 @@ namespace minimaltcpip
     }
 
     //  Text taken in order can wait for more (RFC 9293 3.8.6.3, SHLD-18), but not past 2 * RMSS bytes (SHLD-19).  A FIN,
-    //      and anything not taken, out of order or past the window, is answered at once.
+    //      anything not taken in order, and text that fills all or part of a gap (RFC 5681 4.2) are answered at once.
 
     tcp_connection_block::owed_ack tcp_connection_block::owed(const tcp_segment &segment) const noexcept
     {
@@ -466,7 +468,7 @@ namespace minimaltcpip
             return owed_ack::NONE;
         }
 
-        if (segment.control().fin_ || (rcv_nxt_ != (segment.sequence() + segment.length())))
+        if (segment.control().fin_ || (rcv_nxt_ != (segment.sequence() + segment.length())) || (receive_buffer_.ranges_past_a_gap() > 0))
         {
             return owed_ack::NOW;
         }

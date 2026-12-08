@@ -786,7 +786,7 @@ namespace
         CheckRead(b, 0, 16);
     }
 
-    TEST(TcpDataTests, TextPastAGapIsAcknowledgedAndDropped)
+    TEST(TcpDataTests, TextPastAGapIsKeptUntilTheGapFills)
     {
         Open(a, b);
 
@@ -795,6 +795,12 @@ namespace
         CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
         CHECK_EQUAL(0U, b.status().readable_);
         CHECK_TRUE(b.Quiet());
+
+        check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 10),
+                   delivery::ACCEPTED, completion_event::RECEIVED);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 121);
+        CHECK_EQUAL(20U, b.status().readable_);
+        CheckRead(b, 0, 20);
     }
 
     TEST(TcpDataTests, AnOpenWindowTakesWhatOverlapsIt)
@@ -2000,16 +2006,23 @@ namespace
         CheckSegment(b.Take(), 301, {.ack_ = true}, next + 3000);
     }
 
-    TEST(TcpDelayedAckTests, AFinAndTextPastAGapAreAcknowledgedAtOnce)
+    TEST(TcpDelayedAckTests, AFinTextPastAGapAndTextFillingItAreAcknowledgedAtOnce)
     {
         Text(101, 10);
         CHECK_TRUE(b.Quiet());
 
-        Text(121, 10);
+        //  The text is kept, but a FIN past a gap waits for the peer to send it again.
+
+        Text(121, 10, START, {.ack_ = true, .fin_ = true});
         CheckSegment(b.Take(), 301, {.ack_ = true}, 111);
 
-        Text(111, 10, START, {.ack_ = true, .fin_ = true});
-        CheckSegment(b.Take(), 301, {.ack_ = true}, 122);
+        Text(111, 5);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 116);
+        Text(116, 5);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 131);
+
+        Text(131, 0, START, {.ack_ = true, .fin_ = true});
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 132);
     }
 
     TEST(TcpDelayedAckTests, TextPartlyPastTheWindowIsAcknowledgedAtOnce)
@@ -2785,5 +2798,111 @@ namespace
         Answer(3021, expired);
         CheckWindow(MSS, HALF_OF_FIVE);
         CHECK_TRUE(a.Quiet());
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpOutOfOrderTests)
+    {
+        End a{A_SETUP};
+        End b{B_SETUP};
+
+        void setup() override
+        {
+            Open(a, b);
+        }
+
+        step Text(uint32_t sequence, size_t length)
+        {
+            return b.ReceiveStream({.sequence_ = tcp_sequence(sequence), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}, .window_ = 10000},
+                                   sequence - 101, length);
+        }
+    };
+#pragma GCC diagnostic pop
+
+    TEST(TcpOutOfOrderTests, EachSegmentPastAGapIsAnsweredAtOnceWithTheSameAck)
+    {
+        check_step(Text(101, 10), delivery::ACCEPTED, completion_event::RECEIVED);
+        CHECK_TRUE(b.Quiet());
+
+        for (const uint32_t sequence : {131U, 121U, 141U})
+        {
+            check_step(Text(sequence, 10), delivery::ACCEPTED, minstd::nullopt, Counter::TCP_OUT_OF_ORDER);
+            CheckSegment(b.Take(), 301, {.ack_ = true}, 111);
+        }
+
+        CHECK_EQUAL(10U, b.status().readable_);
+        check_step(Text(111, 10), delivery::ACCEPTED, minstd::nullopt);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 151);
+        CHECK_TRUE(b.Quiet());
+        CheckRead(b, 0, 50);
+    }
+
+    TEST(TcpOutOfOrderTests, TheFurthestRangeIsForgottenAndTakenWhenSentAgain)
+    {
+        for (const uint32_t sequence : {201U, 121U, 141U, 161U, 181U})
+        {
+            Text(sequence, 10);
+            CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+        }
+
+        Text(101, 20);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 131);
+        Text(131, 10);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 151);
+        Text(171, 10);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 151);
+        Text(151, 20);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 191);
+        CHECK_EQUAL(90U, b.status().readable_);
+
+        Text(191, 20);
+        CHECK_TRUE(b.Quiet());
+        CheckRead(b, 0, 110);
+    }
+
+    TEST(TcpOutOfOrderTests, TextPastAGapIsCutOffAtTheWindow)
+    {
+        const uint32_t window_end = 101 + tcp_connection_block::RECEIVE_BUFFER;
+
+        Text(window_end - 10, 20);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
+
+        for (uint32_t next = 101; next < window_end - 10;)
+        {
+            const uint32_t length = ((window_end - 10 - next) < MSS) ? (window_end - 10 - next) : MSS;
+
+            Text(next, length);
+            next += length;
+            CheckSegment(b.Take(), 301, {.ack_ = true}, (next == window_end - 10) ? window_end : next);
+        }
+
+        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+        CHECK_TRUE(b.Quiet());
+        CheckRead(b, 0, tcp_connection_block::RECEIVE_BUFFER);
+    }
+
+    TEST(TcpOutOfOrderTests, TextPastAGapIsCutOffAtTheWindowOfferedNotTheBuffer)
+    {
+        //  A read too small to open the window leaves the buffer more room than the window offered from RCV.NXT, 601.
+
+        Text(101, 500);
+        CheckRead(b, 0, 500);
+
+        const uint32_t window_end = 601 + tcp_connection_block::RECEIVE_BUFFER - 500;
+
+        Text(window_end - 500, 1000);
+        CheckSegment(b.Take(), 301, {.ack_ = true}, 601);
+
+        for (uint32_t next = 601; next < window_end - 500;)
+        {
+            const uint32_t length = ((window_end - 500 - next) < MSS) ? (window_end - 500 - next) : MSS;
+
+            Text(next, length);
+            next += length;
+            CheckSegment(b.Take(), 301, {.ack_ = true}, (next == window_end - 500) ? window_end : next);
+        }
+
+        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 500, b.status().readable_);
     }
 } // namespace

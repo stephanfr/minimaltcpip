@@ -33,7 +33,7 @@ LDLIBS = -lCppUTest -lCppUTestExt -lminimalstdio -lminimalclib -lminimalstdlib
 
 .PRECIOUS: $(TEST_EXE)
 
-test: clean checkdirs $(TEST_EXE) compile-checks
+test: clean checkdirs $(TEST_EXE) compile-checks readme-check
 
 #  Code that must not compile, checked with minimalstdlib's script.  An owner or a result left unused is an error there.
 
@@ -45,6 +45,13 @@ compile-checks:
 	@for file in $(COMPILE_CHECKS); do \
 		$(MINIMALSTDLIB_DIR)/test/compile_checks/run_compile_checks.sh $$file $(CC) $(INCLUDE_DIRS) $(CPP_FLAGS) -Werror=unused-result || exit 1; \
 	done
+
+#  The README's TCP examples, which must be the code its tests run.
+
+.PHONY: readme-check
+
+readme-check:
+	@python3 tools/check_readme.py README.md test/src/network_stack_tcp_test.cpp
 
 $(TEST_EXE): $(TEST_OBJ) $(OBJ)
 	$(LD) $(OBJ) $(TEST_OBJ) $(LDFLAGS) $(LDLIBS) -o $(TEST_EXE)

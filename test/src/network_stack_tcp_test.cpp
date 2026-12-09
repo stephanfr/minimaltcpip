@@ -226,6 +226,129 @@ namespace
         tcp_connection server_;
     };
 
+    //  The README's TCP examples, each between its markers exactly as the README shows it: tools/check_readme.py checks
+    //      that they agree.  What the README leaves to its caller, handle(), serve() and warn(), records here.
+
+    constexpr size_t README_BYTES = 40000;          //  more than a send buffer holds
+
+    byte_buffer<README_BYTES> handled;
+    minstd::optional<tcp_connection> served;
+    uint32_t warnings = 0;
+
+    void handle(byte_view bytes)
+    {
+        handled.append(bytes);
+    }
+
+    void serve(tcp_connection &&connection)
+    {
+        served.emplace(minstd::move(connection));
+    }
+
+    void warn(ipv4_address reporter, uint8_t type, uint8_t code)
+    {
+        CHECK_TRUE(reporter == SERVER);
+        CHECK_EQUAL(icmp_message::TIME_EXCEEDED, type);
+        CHECK_EQUAL(0, code);
+        warnings++;
+    }
+
+    network_stack::connect_tcp_result ReadmeConnect(network_stack &stack, ipv4_address server, stack_time now)
+    {
+        //  README: begin
+        const tcp_endpoint echo_server = {.ip_address_ = server, .port_ = tcp_port(7)};
+
+        network_stack::connect_tcp_result opened = stack.connect_tcp(echo_server, {}, now);
+        //  README: end
+
+        return opened;
+    }
+
+    network_stack::listen_tcp_result ReadmeListen(network_stack &stack)
+    {
+        //  README: begin
+        network_stack::listen_tcp_result listening = stack.listen_tcp(tcp_port(7), {});
+        //  README: end
+
+        return listening;
+    }
+
+    void ReadmeAccept(network_stack::listen_tcp_result &listening)
+    {
+        //  README: begin
+        for (;;)
+        {
+            tcp_listener::accept_result accepted = listening->accept();
+
+            if (!accepted)
+            {
+                break;                                                                   //  EMPTY
+            }
+
+            serve(minstd::move(*accepted));
+        }
+        //  README: end
+    }
+
+    size_t ReadmeSend(tcp_connection &connection, byte_view data, size_t sent, stack_time now)
+    {
+        //  README: begin
+        while (sent < data.length())
+        {
+            const tcp_connection::send_result queued = connection.send(data.subview(sent), now);
+
+            if (!queued)
+            {
+                break;                                                                   //  FULL: wait for SENDABLE
+            }
+
+            sent += *queued;
+        }
+        //  README: end
+
+        return sent;
+    }
+
+    void ReadmeReceive(tcp_connection &connection, stack_time now)
+    {
+        //  README: begin
+        for (;;)
+        {
+            const tcp_connection::receive_result received = connection.receive(now);
+
+            if (!received)
+            {
+                break;                                                                   //  EMPTY, or END
+            }
+
+            handle(received->view());
+        }
+        //  README: end
+    }
+
+    void ReadmeClose(tcp_connection &connection, stack_time now)
+    {
+        //  README: begin
+        (void)connection.shutdown(now);                                                  //  a FIN after what is queued
+
+        //  ... read until END, then:
+
+        connection.close();
+        //  README: end
+    }
+
+    void ReadmeError(tcp_connection &connection)
+    {
+        //  README: begin
+        const tcp_connection::error_result error = connection.take_error();
+
+        if (error && (error->reason_ == tcp_error_reason::ICMP_ERROR))
+        {
+            warn(error->reporter_, error->type_, error->code_);
+        }
+        //  README: end
+    }
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(TcpStackTests)
@@ -1701,5 +1824,102 @@ namespace
         CHECK_TRUE(network_stack::to_string(Ending::TIMED_OUT) == "timed out");
         CHECK_TRUE(network_stack::to_string(Ending::ABORTED) == "aborted");
         CHECK_TRUE(network_stack::to_string(Ending::ADDRESS_LOST) == "address lost");
+    }
+
+    //  The README's examples: a client and an echo server, a send loop that waits for SENDABLE, and an error.
+
+    TEST(TcpStackTests, TheReadmesClientAndServerExchangeAnEchoAndClose)
+    {
+        network_stack::listen_tcp_result listening = ReadmeListen(server);
+        tcp_connection connection = Started(ReadmeConnect(client, SERVER, now));
+
+        CHECK_TRUE(listening.has_value());
+        Pump();
+        check_only_completion(client, connection.id(), Event::CONNECTED);
+        check_only_completion(server, listening->id(), Event::ACCEPTABLE);
+
+        ReadmeAccept(listening);
+        CHECK_TRUE(served.has_value());
+
+        tcp_connection echo = minstd::move(*served);
+        const byte_buffer<README_BYTES> request = Stream<README_BYTES>(0, 3000);
+
+        served.reset();
+        CHECK_EQUAL(3000U, ReadmeSend(connection, request.view(), 0, now));
+        Exchange();
+        check_only_completion(server, echo.id(), Event::RECEIVED);
+
+        handled.clear();
+        ReadmeReceive(echo, now);
+        CHECK_TRUE(handled.view() == request.view());
+        CHECK_EQUAL(3000U, ReadmeSend(echo, handled.view(), 0, now));
+        CHECK_TRUE(echo.shutdown(now).has_value());
+        Exchange();
+
+        handled.clear();
+        ReadmeReceive(connection, now);
+        CHECK_TRUE(handled.view() == request.view());
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.receive(now).result_code()));
+
+        ReadmeClose(connection, now);
+        Exchange();
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(echo.receive(now).result_code()));
+        CheckState(echo, State::TIME_WAIT, Ending::CLOSED);
+        echo.close();
+        CHECK_EQUAL(1, network_stack_test_access::owners(client));
+        CHECK_EQUAL(2, network_stack_test_access::owners(server));
+        CHECK_EQUAL(1U, network_stack_test_access::time_wait_size(server));
+    }
+
+    TEST(TcpStackTests, TheReadmesSendLoopStopsWhenFullAndGoesOnAfterSendable)
+    {
+        Connection connection = Connected();
+        const byte_buffer<README_BYTES> data = Stream<README_BYTES>(0, README_BYTES);
+        size_t sent = 0;
+        uint32_t sendable = 0;
+
+        handled.clear();
+
+        for (uint32_t rounds = 0; sent < data.length(); rounds++)
+        {
+            CHECK_TRUE(rounds < 20);
+            sent = ReadmeSend(connection.client_, data.view(), sent, now);
+
+            if (sent < data.length())
+            {
+                CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(connection.client_.send(data.view().subview(sent), now).result_code()));
+            }
+
+            Exchange();
+            ReadmeReceive(connection.server_, now);
+            Exchange();
+
+            const completion_log done = take_completions(client);
+
+            for (size_t i = 0; i < done.size(); i++)
+            {
+                sendable += ((done[i].which_ == connection.client_.id()) && (done[i].event_ == Event::SENDABLE)) ? 1 : 0;
+            }
+        }
+
+        Exchange();
+        ReadmeReceive(connection.server_, now);
+        CHECK_TRUE(sendable > 0);
+        CHECK_TRUE(handled.view() == data.view());
+    }
+
+    TEST(TcpStackTests, TheReadmesErrorExampleWarnsOfAnIcmpError)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(10U, *Send(connection.client_, 0, 10));
+        client.input(client_nic, ErrorAbout(TakeFromClient(), icmp_message::TIME_EXCEEDED, 0), now);
+        check_only_completion(client, connection.client_.id(), Event::ERROR_REPORTED);
+
+        warnings = 0;
+        ReadmeError(connection.client_);
+        CHECK_EQUAL(1U, warnings);
+        ReadmeError(connection.client_);
+        CHECK_EQUAL(1U, warnings);
     }
 } // namespace

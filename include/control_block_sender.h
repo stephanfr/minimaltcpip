@@ -1,0 +1,67 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <result>
+#include <string_view>
+
+#include "icmp.h"
+#include "ipv4_address.h"
+#include "net_bytes.h"
+#include "tcp.h"
+#include "udp.h"
+
+namespace minimaltcpip
+{
+    //  What a control block sends with.  A failure at once is only returned, never also reported to on_send_failed().
+
+    class control_block_sender
+    {
+    public:
+        enum class send_result_code : uint32_t
+        {
+            SUCCESS = 0,            //  handed to the interface, or held while ARP resolves the next hop
+            BAD_DESTINATION,        //  not a host that can be sent to, nor a broadcast its sender may use
+            NO_ROUTE,
+            TOO_LONG,
+            NOT_SENT,               //  the interface refused it
+        };
+
+        using send_result = minstd::status_result<send_result_code>;
+
+        static minstd::string_view to_string( send_result_code code ) noexcept
+        {
+            switch (code)
+            {
+            case send_result_code::SUCCESS:
+                return "success";
+            case send_result_code::BAD_DESTINATION:
+                return "bad destination";
+            case send_result_code::NO_ROUTE:
+                return "no route";
+            case send_result_code::TOO_LONG:
+                return "too long";
+            case send_result_code::NOT_SENT:
+                return "not sent";
+            }
+
+            return "unknown";
+        }
+
+        virtual send_result send_udp( udp_port source_port, const udp_endpoint &destination, byte_view payload ) = 0;
+
+        virtual send_result send_echo_request( ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length ) = 0;
+
+        //  From 'addresses.source_', which must be one of the stack's: a connection's segments always come from its address.
+
+        virtual send_result send_tcp( const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload ) = 0;
+
+    protected:
+        ~control_block_sender() = default;
+    };
+} // namespace minimaltcpip

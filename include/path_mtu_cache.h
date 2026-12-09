@@ -1,0 +1,71 @@
+// Copyright 2026 Stephan Friedl. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <array>
+#include <result>
+
+#include "ipv4_address.h"
+#include "network_stack_limits.h"
+#include "stack_time.h"
+
+namespace minimaltcpip
+{
+    //  Path MTUs learned from ICMP "fragmentation needed" (RFC 1191), one per destination host on each link.  An entry only
+    //      goes down until it expires, when the path may have grown again (RFC 1191 6.3).  When full, a new destination
+    //      takes the place of the entry that expires first.  Single-threaded.  An entry past its time is used until the
+    //      next poll().
+
+    class path_mtu_cache
+    {
+    private:
+        //  Aligned because GCC 13 zero-fills an array of these with 16-byte stores, which fault under strict alignment at
+        //      an address that is only 8-byte aligned.
+
+        struct alignas(16) entry
+        {
+            bool used_ = false;
+            uint32_t link_ = 0;
+            ipv4_address destination_;
+            uint32_t mtu_ = 0;
+            stack_time expires_;
+        };
+
+    public:
+        static constexpr uint32_t ENTRIES = network_stack_limits::PATH_MTU_CACHE_ENTRIES;
+        static constexpr milliseconds LIFETIME = network_stack_limits::PATH_MTU_LIFETIME;
+        static constexpr uint32_t MIN_MTU = 68; //  RFC 791
+
+        //  What a router said: its next hop's MTU, 0 from a router older than RFC 1191, and the length of the datagram it
+        //      refused.  Name the fields, as they share a type.
+
+        struct report
+        {
+            uint32_t next_hop_mtu_;
+            uint32_t refused_length_;
+        };
+
+        using mtu_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
+
+        mtu_result mtu_for(uint32_t link, ipv4_address destination) const noexcept;
+
+        //  Lowers the destination's path MTU to the router's next hop MTU, or, when the router gives none or one no smaller
+        //      than the datagram it refused, to the plateau below that datagram (RFC 1191 7); never below MIN_MTU.  A report
+        //      that would raise it changes nothing.
+
+        void learn(uint32_t link, ipv4_address destination, const report &reported, stack_time now) noexcept;
+
+        void forget(uint32_t link) noexcept;
+
+        void poll(stack_time now) noexcept;
+        stack_time next_deadline() const noexcept;
+
+    private:
+        minstd::array<entry, ENTRIES> entries_;
+    };
+} // namespace minimaltcpip

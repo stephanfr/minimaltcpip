@@ -398,4 +398,92 @@ namespace
 
         CHECK_TRUE(written > 10 * CAPACITY);
     }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpBufferFlagTests)
+    {};
+#pragma GCC diagnostic pop
+
+    TEST(TcpBufferFlagTests, AnAppendShortOfRoomIsToldOnceThereIsRoom)
+    {
+        tcp_send_buffer<SMALL> buffer;
+        const byte_buffer<64> data = Stream(0, 20);
+
+        CHECK_EQUAL(10U, buffer.append(data.view().first(10)));
+        CHECK_FALSE(buffer.take_wants_room());
+
+        CHECK_EQUAL(6U, buffer.append(data.view().subview(10, 10)));
+        CHECK_FALSE(buffer.take_wants_room());          //  no room yet
+
+        buffer.acknowledge(4);
+
+        CHECK_TRUE(buffer.take_wants_room());
+        CHECK_FALSE(buffer.take_wants_room());
+    }
+
+    TEST(TcpBufferFlagTests, ASealedSendBufferTakesNothingAndWantsNoRoom)
+    {
+        tcp_send_buffer<SMALL> buffer;
+        const byte_buffer<64> data = Stream(0, 20);
+
+        CHECK_EQUAL(SMALL, buffer.append(data.view()));
+
+        buffer.seal();
+        buffer.acknowledge(4);
+
+        CHECK_TRUE(buffer.sealed());
+        CHECK_EQUAL(0U, buffer.append(data.view()));
+        CHECK_FALSE(buffer.take_wants_room());
+        CheckCopy(buffer, 0, SMALL, 4, SMALL - 4);
+    }
+
+    TEST(TcpBufferFlagTests, AReaderThatFindsNothingWaitsUntilTaken)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_TRUE(buffer.take_reader_waiting());       //  before any read
+        CHECK_FALSE(buffer.take_reader_waiting());
+
+        CHECK_EQUAL(10U, WriteAt(buffer, 0, 0, 10));
+        CheckRead(buffer, 0, 10);                       //  leaves nothing
+        CHECK_TRUE(buffer.take_reader_waiting());
+
+        CHECK_EQUAL(4U, WriteAt(buffer, 10, 10, 14));
+        CHECK_FALSE(buffer.take_reader_waiting());
+
+        CheckRead(buffer, 10, 4);
+        CheckRead(buffer, 14, 0);
+        CHECK_TRUE(buffer.take_reader_waiting());
+    }
+
+    TEST(TcpBufferFlagTests, AFinishedBufferSaysSo)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_FALSE(buffer.finished());
+
+        buffer.finish();
+
+        CHECK_TRUE(buffer.finished());
+    }
+
+    TEST(TcpBufferFlagTests, AWindowUpdateIsDueOnceReadsFreeTheSpaceSet)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_FALSE(buffer.window_update_due());        //  until the stack sets where
+
+        CHECK_EQUAL(12U, WriteAt(buffer, 0, 0, 12));
+        buffer.set_window_update_at(10);
+        CHECK_FALSE(buffer.window_update_due());
+
+        (void)buffer.read();
+
+        CHECK_TRUE(buffer.window_update_due());
+
+        buffer.set_window_update_at(SIZE_MAX);
+
+        CHECK_FALSE(buffer.window_update_due());
+    }
 } // namespace

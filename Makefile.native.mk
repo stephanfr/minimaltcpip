@@ -19,7 +19,9 @@ CPP_OBJ := $(CPP_SRC:$(CPP_SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o)
 CPP_DEP := $(CPP_OBJ:.o=.d)
 DEPFLAGS := -MMD -MP
 
-INCLUDE_DIRS := -Iinclude -I$(MINIMALCLIB_DIR)/include -I$(MINIMALSTDIO_DIR)/include -I$(MINIMALSTDLIB_DIR)/include $(INCLUDE_DIRS)
+#  CONFIG_DIR holds a minimaltcpip_config.h, if the limits are to differ from the defaults.
+
+INCLUDE_DIRS := $(if $(CONFIG_DIR),-I$(CONFIG_DIR)) -Iinclude -I$(MINIMALCLIB_DIR)/include -I$(MINIMALSTDIO_DIR)/include -I$(MINIMALSTDLIB_DIR)/include $(INCLUDE_DIRS)
 
 #  Made afresh, so the object of a source that was renamed or removed doesn't stay in it
 

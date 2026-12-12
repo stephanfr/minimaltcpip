@@ -81,7 +81,7 @@ namespace
         CheckEmpty();
     }
 
-    TEST(UdpSocketBlockTests, ReceivedIsReportedOnlyWhenTheQueueWasEmpty)
+    TEST(UdpSocketBlockTests, ReceivedIsReportedOnlyOnceAReceiveFoundOrLeftTheQueueEmpty)
     {
         check_step(Input(1), delivery::ACCEPTED, completion_event::RECEIVED);
         check_step(Input(2), delivery::ACCEPTED, minstd::nullopt);
@@ -95,6 +95,11 @@ namespace
         CheckEmpty();
 
         check_step(Input(4), delivery::ACCEPTED, completion_event::RECEIVED);
+
+        //  Taking the last one is enough, without a receive that finds nothing.
+
+        CheckReceives(4);
+        check_step(Input(5), delivery::ACCEPTED, completion_event::RECEIVED);
     }
 
     TEST(UdpSocketBlockTests, KeepsItsOrderAsTheQueueWraps)

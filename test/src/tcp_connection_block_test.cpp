@@ -152,13 +152,50 @@ namespace
             return Receive(fields, text.view(), now);
         }
 
+        //  A send as the stack gives it, CLOSED once the connection closed, and what the stack's next poll does with it.
+
+        tcp_connection_block::send_result Send(byte_view data, stack_time now = START)
+        {
+            if (block_.status().state_ == tcp_state::CLOSED)
+            {
+                return minstd::unexpected(tcp_connection_result_code::CLOSED);
+            }
+
+            const tcp_connection_block::send_result taken = block_.write(data);
+
+            block_.send_written(now, sender_);
+
+            return taken;
+        }
+
         //  Queues the stream's bytes from 'position'.
 
         tcp_connection_block::send_result Send(size_t position, size_t length, stack_time now = START)
         {
             const byte_buffer<tcp_connection_block::SEND_BUFFER> bytes = Stream(position, length);
 
-            return block_.send(bytes.view(), now, sender_);
+            return Send(bytes.view(), now);
+        }
+
+        //  A read as the stack gives it, CLOSED once the connection failed, and the window it offers after.
+
+        tcp_connection_block::receive_result Read()
+        {
+            const tcp_ending ending = block_.status().ending_;
+
+            if ((ending != tcp_ending::OPEN) && (ending != tcp_ending::CLOSED))
+            {
+                return minstd::unexpected(tcp_connection_result_code::CLOSED);
+            }
+
+            const tcp_connection_block::receive_result bytes = block_.read();
+
+            if (bytes)
+            {
+                block_.offer_window(sender_);
+            }
+
+            return bytes;
         }
 
         step Accept(const sent_segment &syn, stack_time now = START)
@@ -271,8 +308,8 @@ namespace
     {
         size_t read = 0;
 
-        for (tcp_connection_block::receive_result bytes = end.block().receive(end.sender()); bytes.has_value();
-             bytes = end.block().receive(end.sender()))
+        for (tcp_connection_block::receive_result bytes = end.Read(); bytes.has_value();
+             bytes = end.Read())
         {
             const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position + read, bytes.value().length());
 
@@ -586,7 +623,7 @@ namespace
         Open(a, b);
 
         const byte_buffer<16> hello = Stream<16>(0, 5);
-        const tcp_connection_block::send_result sent = a.block().send(hello.view(), START, a.sender());
+        const tcp_connection_block::send_result sent = a.Send(hello.view());
 
         CHECK_EQUAL(5U, sent.value());
         CHECK_EQUAL(5U, a.status().queued_);
@@ -611,7 +648,7 @@ namespace
         CHECK_TRUE(a.Quiet());
 
         CheckRead(b, 0, 5);
-        CheckCode(Code::EMPTY, b.block().receive(b.sender()).result_code());
+        CheckCode(Code::EMPTY, b.Read().result_code());
         CHECK_EQUAL(0U, b.status().readable_);
         CHECK_TRUE(b.Quiet());
 
@@ -725,7 +762,7 @@ namespace
         CHECK_EQUAL(10000U, a.Send(0, 10000).value());
         CHECK_EQUAL(tcp_connection_block::SEND_BUFFER - 10000, a.Send(0, 10000).value());
         CheckCode(Code::FULL, a.Send(0, 1).result_code());
-        CHECK_EQUAL(0U, a.block().send(byte_view(), START, a.sender()).value());
+        CHECK_EQUAL(0U, a.Send(byte_view()).value());
         CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.status().queued_);
         CHECK_TRUE(a.Quiet());
     }
@@ -867,7 +904,7 @@ namespace
 
         for (const size_t window : {network_stack_limits::MAX_TCP_READ, 2 * network_stack_limits::MAX_TCP_READ})
         {
-            CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+            CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
 
             const sent_segment &update = b.Take();
 
@@ -875,7 +912,7 @@ namespace
             CHECK_EQUAL(window, static_cast<size_t>(update.fields_.window_));
         }
 
-        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
         CHECK_TRUE(b.Quiet());
     }
 
@@ -908,7 +945,7 @@ namespace
     TEST(TcpDataTests, AConnectionThatFailedHasNothingToReadOrSend)
     {
         CheckCode(Code::CLOSED, a.Send(0, 10).result_code());
-        CheckCode(Code::EMPTY, a.block().receive(a.sender()).result_code());
+        CheckCode(Code::EMPTY, a.Read().result_code());
 
         Open(a, b);
         CHECK_EQUAL(10U, a.Send(0, 10).value());
@@ -916,7 +953,7 @@ namespace
 
         b.Receive({.sequence_ = tcp_sequence(111), .control_ = {.rst_ = true}});
         CHECK_EQUAL(10U, b.status().readable_);
-        CheckCode(Code::CLOSED, b.block().receive(b.sender()).result_code());
+        CheckCode(Code::CLOSED, b.Read().result_code());
         CheckCode(Code::CLOSED, b.Send(0, 10).result_code());
     }
 #pragma GCC diagnostic push
@@ -1100,7 +1137,7 @@ namespace
 
         check_step(b.Receive(a_fin), delivery::ACCEPTED, completion_event::RECEIVED);
         CheckState(b, State::CLOSE_WAIT);
-        CheckCode(Code::END, b.block().receive(b.sender()).result_code());
+        CheckCode(Code::END, b.Read().result_code());
 
         const sent_segment &b_ack = b.Take();
 
@@ -1251,7 +1288,7 @@ namespace
         check_step(a.Receive(b.Take()), delivery::ACCEPTED, completion_event::SETTLED);
         CheckState(a, State::TIME_WAIT, Ending::CLOSED);
         CheckRead(a, 0, 100);
-        CheckCode(Code::END, a.block().receive(a.sender()).result_code());
+        CheckCode(Code::END, a.Read().result_code());
 
         Deliver(a, b);
         CheckState(b, State::CLOSED, Ending::CLOSED);
@@ -1284,7 +1321,7 @@ namespace
 
         //  At RCV.NXT, once a read has opened the window: a closed one takes no FIN.
 
-        CHECK_TRUE(b.block().receive(b.sender()).has_value());
+        CHECK_TRUE(b.Read().has_value());
         b.Take();
         check_step(b.Receive({.sequence_ = tcp_sequence(static_cast<uint32_t>(111 + room)), .acknowledgment_ = tcp_sequence(301),
                               .control_ = {.ack_ = true, .fin_ = true}}),
@@ -1362,7 +1399,7 @@ namespace
                    delivery::ACCEPTED, completion_event::CONNECTED);
         CheckState(a, State::CLOSE_WAIT);
         CheckSegment(a.Take(), 101, {.ack_ = true}, 302);
-        CheckCode(Code::END, a.block().receive(a.sender()).result_code());
+        CheckCode(Code::END, a.Read().result_code());
     }
 
     TEST(TcpClosingTests, StatusNamesTheEndpointsAndWhetherThePeerHasFinished)
@@ -1392,7 +1429,7 @@ namespace
         CheckState(a, State::CLOSED, Ending::ADDRESS_LOST);
         CHECK_TRUE(a.Quiet());
         CHECK_TRUE(a.block().next_deadline() == NO_DEADLINE);
-        CheckCode(Code::CLOSED, a.block().receive(a.sender()).result_code());
+        CheckCode(Code::CLOSED, a.Read().result_code());
 
         //  Once ended, or in TIME-WAIT, nothing changes.
 
@@ -1447,7 +1484,7 @@ namespace
         a.block().abort(a.sender());
         CheckSegment(a.Take(), 101, {.rst_ = true});
         CheckState(a, State::CLOSED, Ending::ABORTED);
-        CheckCode(Code::CLOSED, a.block().receive(a.sender()).result_code());
+        CheckCode(Code::CLOSED, a.Read().result_code());
 
         //  In SYN-SENT, LAST-ACK and TIME-WAIT it just ends; TIME-WAIT had already ended CLOSED.
 
@@ -1790,7 +1827,7 @@ namespace
 
         for (int read = 0; read < 3; read++)
         {
-            CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+            CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
             CHECK_TRUE(b.Quiet());
         }
 
@@ -1804,7 +1841,7 @@ namespace
         CheckSegment(b.Take(), 301, {.ack_ = true}, next.value());
         CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 3 * network_stack_limits::MAX_TCP_READ, b.status().readable_);
 
-        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
 
         const sent_segment &update = b.Take();
 
@@ -1839,7 +1876,7 @@ namespace
 
         //  A read moves it right by what it took, though A only hears of that with B's next segment.
 
-        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.block().receive(b.sender()).value().length());
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
         CHECK_TRUE(b.Quiet());
         b.Receive({.sequence_ = tcp_sequence(100), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}});
 

@@ -335,13 +335,17 @@ namespace minimaltcpip
             return;
         }
 
+        failed_sends failed;
+
         for (held_datagram &held : held_)
         {
             if (held.used_ && (held.link_ == link))
             {
-                drop(held, send_failure::NOT_SENT);
+                drop(held, send_failure::NOT_SENT, failed);
             }
         }
+
+        failed.report(listener_);
 
         neighbours_[link].clear();
         routes_.forget(link);
@@ -365,6 +369,8 @@ namespace minimaltcpip
             return;
         }
 
+        failed_sends failed;
+
         neighbours_[link].poll(
             now,
             [&](ipv4_address address)
@@ -372,12 +378,14 @@ namespace minimaltcpip
             [&](ipv4_address address)
             {
                 statistics_.increment(stack_counters::ARP_FAILURES);
-                drop_held(route_entry(link, address), send_failure::UNRESOLVED);
+                drop_held(route_entry(link, address), send_failure::UNRESOLVED, failed);
 
                 //  A redirected gateway that is gone: back to the configured one (RFC 1122 3.3.1.4).
 
                 routes_.forget_gateway(link, address);
             });
+
+        failed.report(listener_);
     }
 
     void ipv4_output::poll(stack_time now)
@@ -387,13 +395,17 @@ namespace minimaltcpip
 
         //  A datagram whose resolution was evicted from a full cache, rather than failed, ends here.
 
+        failed_sends failed;
+
         for (held_datagram &held : held_)
         {
             if (held.used_ && (now >= held.expires_))
             {
-                drop(held, send_failure::UNRESOLVED);
+                drop(held, send_failure::UNRESOLVED, failed);
             }
         }
+
+        failed.report(listener_);
     }
 
     stack_time ipv4_output::next_deadline() const noexcept
@@ -548,6 +560,7 @@ namespace minimaltcpip
     void ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner)
     {
         held_datagram &place = (owner == NO_OWNER) ? held_[REPLY_PLACE] : place_for(way);
+        failed_sends failed;
 
         if (place.used_)
         {
@@ -555,7 +568,7 @@ namespace minimaltcpip
 
             if (place.owner_ != owner)
             {
-                listener_.on_send_failed(place.owner_, send_failure::NOT_SENT);
+                failed.add(place.owner_, send_failure::NOT_SENT);
             }
         }
 
@@ -566,48 +579,52 @@ namespace minimaltcpip
         place.expires_ = now + HOLD_TIME;
         place.owner_ = owner;
         place.datagram_ = datagram;
+
+        failed.report(listener_);
     }
 
     //  The hop has just resolved, so each goes straight out, oldest first, unless the MTU shrank while it was held.
 
     void ipv4_output::release(const route_entry &way, stack_time now)
     {
+        failed_sends failed;
+
         for (size_t sent = 0; sent < held_.size(); sent++)
         {
             const held_result oldest = oldest_for(way);
 
             if (!oldest)
             {
-                return;
+                break;
             }
 
             const control_block_id owner = oldest->owner_;
 
             oldest->used_ = false;
 
-            //  Its owner isn't the one sending it now, so it can be told at once.
-
             if (!send(way, oldest->datagram_, now, owner))
             {
-                listener_.on_send_failed(owner, send_failure::NOT_SENT);
+                failed.add(owner, send_failure::NOT_SENT);
             }
         }
+
+        failed.report(listener_);
     }
 
-    void ipv4_output::drop(held_datagram &held, send_failure failure)
+    void ipv4_output::drop(held_datagram &held, send_failure failure, failed_sends &failed)
     {
         held.used_ = false;
         statistics_.increment(stack_counters::HELD_FRAMES_DROPPED);
-        listener_.on_send_failed(held.owner_, failure);
+        failed.add(held.owner_, failure);
     }
 
-    void ipv4_output::drop_held(const route_entry &way, send_failure failure)
+    void ipv4_output::drop_held(const route_entry &way, send_failure failure, failed_sends &failed)
     {
         for (held_datagram &held : held_)
         {
             if (waits_for(held, way))
             {
-                drop(held, failure);
+                drop(held, failure, failed);
             }
         }
     }

@@ -92,4 +92,68 @@ namespace
         ring.extend(8);
         CheckHeld(ring, 0, 10);
     }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(ByteRingSealTests)
+    {};
+#pragma GCC diagnostic pop
+
+    TEST(ByteRingSealTests, ASealedRingAddsNothingAndStillGivesWhatItHolds)
+    {
+        byte_ring<SMALL> ring;
+        const byte_buffer<SMALL> head = Bytes(0, 4);
+        const byte_buffer<SMALL> more = Bytes(4, 4);
+
+        CHECK_EQUAL(4U, ring.put_past_end(4, more.view()));
+        CHECK_EQUAL(4U, ring.append(head.view()));
+        CHECK_FALSE(ring.sealed());
+
+        ring.seal();
+
+        CHECK_TRUE(ring.sealed());
+        CHECK_EQUAL(0U, ring.append(more.view()));
+        CHECK_EQUAL(0U, ring.put_past_end(0, more.view()));
+        CHECK_EQUAL(0U, ring.extend(4));
+        CheckHeld(ring, 0, 4);
+
+        ring.consume(4);
+
+        CHECK_EQUAL(0U, ring.length());
+        CHECK_EQUAL(SMALL, ring.remaining());
+        CHECK_TRUE(ring.sealed());
+    }
+
+    //  The indices run to twice the capacity, which needn't be a power of two.
+
+    TEST(ByteRingSealTests, AnOddCapacityWrapsWithoutLosingAByte)
+    {
+        constexpr size_t ODD = 7;
+        byte_ring<ODD> ring;
+        uint8_t next_in = 0;
+        uint8_t next_out = 0;
+
+        for (uint32_t round = 0; round < 100; round++)
+        {
+            byte_buffer<ODD> piece;
+
+            for (size_t i = 0; i < 1 + (round % 5); i++)
+            {
+                piece.append(static_cast<uint8_t>(next_in + i));
+            }
+
+            next_in = static_cast<uint8_t>(next_in + ring.append(piece.view()));
+
+            const byte_buffer<ODD> out = ring.copy<ODD>(0, 1 + (round % 3));
+
+            for (size_t i = 0; i < out.length(); i++)
+            {
+                CHECK_EQUAL(static_cast<uint8_t>(next_out + i), out.view()[i]);
+            }
+
+            ring.consume(out.length());
+            next_out = static_cast<uint8_t>(next_out + out.length());
+            CHECK_EQUAL(static_cast<uint8_t>(next_in - next_out), ring.length());
+        }
+    }
 } // namespace

@@ -424,6 +424,7 @@ namespace minimaltcpip
 
         rcv_nxt_ = rcv_nxt_ + 1;
         fin_received_ = true;
+        receive_buffer_.finish();
 
         return true;
     }
@@ -441,7 +442,7 @@ namespace minimaltcpip
         }
     }
 
-    //  The sequence number of the next byte receive() gives.
+    //  The sequence number of the next byte read() gives.
 
     tcp_sequence tcp_connection_block::read_point() const noexcept
     {
@@ -794,14 +795,9 @@ namespace minimaltcpip
                 .slow_start_threshold_ = ssthresh_};
     }
 
-    tcp_connection_block::send_result tcp_connection_block::send(byte_view data, stack_time now, control_block_sender &sender)
+    tcp_connection_block::send_result tcp_connection_block::write(byte_view data) noexcept
     {
-        if (state_ == tcp_state::CLOSED)
-        {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
-        }
-
-        if (fin_queued_)
+        if (send_buffer_.sealed())
         {
             return minstd::unexpected(tcp_connection_result_code::CLOSING);
         }
@@ -810,47 +806,104 @@ namespace minimaltcpip
 
         if ((taken == 0) && !data.empty())
         {
-            return minstd::unexpected(tcp_connection_result_code::FULL);
+            return minstd::unexpected(send_buffer_.sealed() ? tcp_connection_result_code::CLOSING : tcp_connection_result_code::FULL);
         }
-
-        transmit(owed_ack::NONE, now, sender);
 
         return taken;
     }
 
-    //  A reset flushes what was received (RFC 9293 3.10.7.4).
+    //  The FIN is looked at before the bytes, so none before it is missed, and again after a read that found none, which
+    //      left the flag that has the stack say RECEIVED: either the stack sees the flag or this sees the FIN.
 
-    tcp_connection_block::receive_result tcp_connection_block::receive(control_block_sender &sender)
+    tcp_connection_block::receive_result tcp_connection_block::read() noexcept
     {
-        if (failed())
+        for (;;)
         {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
+            const bool finished = receive_buffer_.finished();
+            tcp_receive_buffer<RECEIVE_BUFFER>::read_type bytes = receive_buffer_.read();
+
+            if (bytes.length() > 0)
+            {
+                return bytes;
+            }
+
+            if (finished)
+            {
+                (void)receive_buffer_.take_reader_waiting();       //  nothing more can come to be read
+
+                return minstd::unexpected(tcp_connection_result_code::END);
+            }
+
+            if (!receive_buffer_.finished())
+            {
+                return minstd::unexpected(tcp_connection_result_code::EMPTY);
+            }
+        }
+    }
+
+    bool tcp_connection_block::window_update_due() const noexcept
+    {
+        return receive_buffer_.window_update_due();
+    }
+
+    void tcp_connection_block::send_written(stack_time now, control_block_sender &sender)
+    {
+        if (unsent() > 0)
+        {
+            transmit(owed_ack::NONE, now, sender);
+        }
+    }
+
+    bool tcp_connection_block::take_wants_room() noexcept
+    {
+        return send_buffer_.take_wants_room();
+    }
+
+    bool tcp_connection_block::take_reader_waiting() noexcept
+    {
+        return receive_buffer_.take_reader_waiting();
+    }
+
+    //  As Linux does: a closed window opens, and a reader doesn't send an ACK per read.  The reader may free more while
+    //      this runs, so the threshold it checks is set before the window is looked at again.
+
+    void tcp_connection_block::offer_window(control_block_sender &sender)
+    {
+        do
+        {
+            if (urgent() == 0)
+            {
+                rcv_up_.reset();        //  so it can't seem ahead again once sequence numbers wrap
+            }
+
+            const uint32_t known = (rcv_adv_ > rcv_nxt_) ? (rcv_adv_ - rcv_nxt_) : 0;
+
+            open_window();
+
+            if (receiving() && (rcv_wnd_ > known) && (rcv_wnd_ >= 2 * known))
+            {
+                send_ack(sender);
+            }
+
+            receive_buffer_.set_window_update_at(window_update_at());
+        } while (receive_buffer_.window_update_due());
+    }
+
+    //  The free space at which offer_window() would tell the peer, which sending the ACK moves past what is free.
+
+    size_t tcp_connection_block::window_update_at() const noexcept
+    {
+        if (!receiving())
+        {
+            return SIZE_MAX;
         }
 
-        if (receive_buffer_.length() == 0)
-        {
-            return minstd::unexpected(fin_received_ ? tcp_connection_result_code::END : tcp_connection_result_code::EMPTY);
-        }
+        const size_t least = (RECEIVE_BUFFER / 2 < send_mss_) ? RECEIVE_BUFFER / 2 : send_mss_;
+        const size_t known = (rcv_adv_ > rcv_nxt_) ? (rcv_adv_ - rcv_nxt_) : 0;
+        const size_t opened = rcv_wnd_ + least;
+        const size_t larger = (known + 1 > 2 * known) ? known + 1 : 2 * known;
 
-        const receive_result bytes = receive_buffer_.read();
-
-        if (urgent() == 0)
-        {
-            rcv_up_.reset();        //  so it can't seem ahead again once sequence numbers wrap
-        }
-
-        const uint32_t known = (rcv_adv_ > rcv_nxt_) ? (rcv_adv_ - rcv_nxt_) : 0;
-
-        open_window();
-
-        //  As Linux does: a closed window opens, and a reader doesn't send an ACK per read.
-
-        if (receiving() && (rcv_wnd_ > known) && (rcv_wnd_ >= 2 * known))
-        {
-            send_ack(sender);
-        }
-
-        return bytes;
+        return (opened > larger) ? opened : larger;
     }
 
     tcp_connection_block::shutdown_result tcp_connection_block::shutdown(stack_time now, control_block_sender &sender)
@@ -875,6 +928,7 @@ namespace minimaltcpip
         //  In SYN-RECEIVED, the FIN waits for the handshake to finish.
 
         fin_queued_ = true;
+        send_buffer_.seal();
 
         if (state_ == tcp_state::ESTABLISHED)
         {
@@ -1114,7 +1168,7 @@ namespace minimaltcpip
 
     //  The next segment's length, or 0 to wait (RFC 9293 3.7.4, 3.8.6.2.1).  A full-sized one goes when it can (SHLD-28).
     //      A smaller one waits for everything sent to be acknowledged, unless Nagle is off (SHLD-7), and then goes if it
-    //      holds everything queued, as every send() pushes, or half the largest window the peer has offered.
+    //      holds everything queued, as every write pushes, or half the largest window the peer has offered.
 
     size_t tcp_connection_block::sendable() const noexcept
     {

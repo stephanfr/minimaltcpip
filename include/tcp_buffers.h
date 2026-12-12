@@ -17,7 +17,11 @@
 namespace minimaltcpip
 {
     //  What a connection has to send, from SND.UNA: the bytes sent and not yet acknowledged, then those not yet sent.
-    //      Each stays until it is acknowledged, so it can be sent again.  Single-threaded.
+    //      Each stays until it is acknowledged, so it can be sent again.
+    //
+    //      The application appends, on one task at a time, and may do so without the stack's lock; the stack does the
+    //      rest.  An append that finds too little room asks to hear when there is more: take_wants_room() tells the
+    //      stack, which never misses one.
 
     template <size_t CAPACITY>
     class tcp_send_buffer
@@ -35,11 +39,46 @@ namespace minimaltcpip
             return ring_.remaining();
         }
 
-        //  Queues as much of 'data' as fits, and returns how much that was: maybe less, or 0 when full.
+        //  Queues as much of 'data' as fits, and returns how much that was: maybe less, or 0 when full or sealed.
 
         size_t append(byte_view data) noexcept
         {
-            return ring_.append(data);
+            size_t taken = ring_.append(data);
+
+            //  Room the stack freed after the flag is set is taken here; room it freed before was seen by the append.
+
+            while ((taken < data.length()) && !ring_.sealed())
+            {
+                __atomic_store_n(&wants_room_, 1U, __ATOMIC_SEQ_CST);
+
+                if (ring_.remaining() == 0)
+                {
+                    break;
+                }
+
+                taken += ring_.append(data.subview(taken, data.length() - taken));
+            }
+
+            return taken;
+        }
+
+        bool sealed() const noexcept
+        {
+            return ring_.sealed();
+        }
+
+        //  Takes no more: a FIN follows what is already queued.
+
+        void seal() noexcept
+        {
+            ring_.seal();
+        }
+
+        //  Whether an append found too little room and there is room now, clearing it if so.
+
+        bool take_wants_room() noexcept
+        {
+            return (ring_.remaining() > 0) && !ring_.sealed() && (__atomic_exchange_n(&wants_room_, 0U, __ATOMIC_SEQ_CST) != 0);
         }
 
         //  What a segment carries: at most 'length' bytes from 'offset' after SND.UNA, and no more than a segment holds.
@@ -58,11 +97,16 @@ namespace minimaltcpip
 
     private:
         byte_ring<CAPACITY>     ring_;
+        uint32_t                wants_room_ = 0;
     };
 
     //  What a connection has received and the application hasn't read: in order, then up to RANGES ranges past a gap,
     //      held in the free space until the gap fills.  Its free space is the window the connection offers.
-    //      Single-threaded.
+    //
+    //      The application reads, on one task at a time, and may do so without the stack's lock; the stack does the
+    //      rest.  A read that finds nothing leaves a flag for take_reader_waiting(), so the stack tells the reader when
+    //      there is more, and window_update_due() tells the reader when it has freed enough that the stack should
+    //      offer a wider window.
 
     template <size_t CAPACITY, size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
     class tcp_receive_buffer
@@ -96,6 +140,37 @@ namespace minimaltcpip
         size_t ranges_past_a_gap() const noexcept
         {
             return range_count_;
+        }
+
+        //  The peer's FIN came after everything in order.
+
+        bool finished() const noexcept
+        {
+            return __atomic_load_n(&finished_, __ATOMIC_SEQ_CST) != 0;
+        }
+
+        void finish() noexcept
+        {
+            __atomic_store_n(&finished_, 1U, __ATOMIC_SEQ_CST);
+        }
+
+        //  Whether a read left nothing since this last returned true, clearing it.  True before the first read.
+
+        bool take_reader_waiting() noexcept
+        {
+            return (__atomic_load_n(&reader_waiting_, __ATOMIC_SEQ_CST) != 0) && (__atomic_exchange_n(&reader_waiting_, 0U, __ATOMIC_SEQ_CST) != 0);
+        }
+
+        //  The stack sets the free space at which it would offer more, and checks window() against it after setting it.
+
+        void set_window_update_at(size_t free) noexcept
+        {
+            __atomic_store_n(&window_update_at_, static_cast<uint32_t>((free < NO_WINDOW_UPDATE) ? free : NO_WINDOW_UPDATE), __ATOMIC_SEQ_CST);
+        }
+
+        bool window_update_due() const noexcept
+        {
+            return window() >= __atomic_load_n(&window_update_at_, __ATOMIC_SEQ_CST);
         }
 
         //  Writes the bytes that start 'offset' past RCV.NXT, as many as fit, and returns how far what is in order grew:
@@ -135,17 +210,41 @@ namespace minimaltcpip
 
         read_type read() noexcept
         {
+            read_type bytes = take();
+
+            //  Bytes the stack added after the flag is set get a take_reader_waiting(); those added before are taken here.
+
+            if (ring_.length() == 0)
+            {
+                __atomic_store_n(&reader_waiting_, 1U, __ATOMIC_SEQ_CST);
+
+                if (bytes.length() == 0)
+                {
+                    bytes = take();
+                }
+            }
+
+            return bytes;
+        }
+
+    private:
+        static constexpr uint32_t NO_WINDOW_UPDATE = UINT32_MAX;
+
+        byte_ring<CAPACITY>                 ring_;
+        uint32_t                            finished_ = 0;
+        uint32_t                            reader_waiting_ = 1;
+        uint32_t                            window_update_at_ = NO_WINDOW_UPDATE;
+        minstd::array<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
+        size_t                              range_count_ = 0;
+
+        read_type take() noexcept
+        {
             const read_type bytes = ring_.template copy<MAX_READ>(0, MAX_READ);
 
             ring_.consume(bytes.length());
 
             return bytes;
         }
-
-    private:
-        byte_ring<CAPACITY>                 ring_;
-        minstd::array<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
-        size_t                              range_count_ = 0;
 
         //  Adds 'added' to the ranges, joining any it overlaps or touches, and forgets the furthest if there are too many.
 

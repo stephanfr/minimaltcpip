@@ -37,6 +37,107 @@ namespace minimaltcpip
             return stack.owners_;
         }
 
+        static uint32_t signal_index(control_block_id id)
+        {
+            return network_stack::signal_index(id);
+        }
+
+        //  The owner a signal index is for, given the low 24 bits of its generation.
+
+        static control_block_id id_at(uint32_t index, uint32_t generation)
+        {
+            struct kind_slots
+            {
+                control_block_kind        kind_;
+                uint32_t                  slots_;
+            };
+
+            constexpr kind_slots KINDS[] = {{control_block_kind::ECHO, network_stack::MAX_ECHOES},
+                                            {control_block_kind::LOOKUP, network_stack::MAX_LOOKUPS},
+                                            {control_block_kind::UDP_SOCKET, network_stack::MAX_UDP_SOCKETS},
+                                            {control_block_kind::BINDING, network_stack::MAX_BINDINGS},
+                                            {control_block_kind::TCP_CONNECTION, network_stack::MAX_TCP_CONNECTIONS},
+                                            {control_block_kind::TCP_LISTENER, network_stack::MAX_TCP_LISTENERS}};
+
+            for (const kind_slots &kind : KINDS)
+            {
+                for (uint32_t slot = 0; slot < kind.slots_; slot++)
+                {
+                    const control_block_id id = {.kind_ = kind.kind_, .slot_ = slot, .generation_ = generation};
+
+                    if (network_stack::signal_index(id) == index)
+                    {
+                        return id;
+                    }
+                }
+            }
+
+            return control_block_id();
+        }
+
+        //  An owner, and the events signalled for it.
+
+        struct signalled
+        {
+            control_block_id        which_;
+            completion_events       events_;
+        };
+
+        //  Whoever's events a slot holds, taken: empty events when there are none.
+
+        static signalled take_slot(network_stack &stack, uint32_t index)
+        {
+            using signals = completion_signals<network_stack::MAX_OWNERS>;
+
+            uint32_t &slot = stack.signals_.events_[index];
+            const uint32_t word = slot;
+
+            slot = word & ~signals::PAYLOAD_MASK;
+
+            return {.which_ = id_at(index, word >> signals::PAYLOAD_BITS), .events_ = completion_events(signals::payload_of(word))};
+        }
+
+        static completion_events take_events(network_stack &stack, control_block_id id)
+        {
+            return stack.signals_.take_events(network_stack::signal_index(id), id.generation_);
+        }
+
+        //  That each echo, lookup and owned connection has published the state its status gives.
+
+        static bool published_states_agree(const network_stack &stack)
+        {
+            bool agrees = true;
+
+            auto agree = [&](control_block_id which, uint32_t state)
+            {
+                agrees = agrees && (stack.signals_.published(network_stack::signal_index(which), which.generation_) == state);
+            };
+
+            stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
+                                   { agree(which, static_cast<uint32_t>(echo.status().state_)); });
+            stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
+                                    { agree(which, static_cast<uint32_t>(lookup.status().state_)); });
+            stack.connections_.for_each([&](control_block_id which, const network_stack::tcp_connection_record &record)
+                                        {
+                                            if (record.keeper_ == network_stack::tcp_keeper::OWNER)
+                                            {
+                                                agree(which, network_stack::packed(record.block_.status()));
+                                            } });
+
+            for (uint32_t index = 0; index < network_stack::MAX_BINDINGS; index++)
+            {
+                const control_block_id which = stack.binding_id(index);
+                const binding::address_status_result status = stack.address_status_for(which);
+
+                if (status)
+                {
+                    agree(which, network_stack::BINDING_BOUND | static_cast<uint32_t>(*status));
+                }
+            }
+
+            return agrees;
+        }
+
         static size_t time_wait_size(const network_stack &stack)
         {
             return stack.time_wait_.size();

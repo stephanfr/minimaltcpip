@@ -17,8 +17,8 @@
 
 namespace minimaltcpip
 {
-    //  Told when an interface has frames or its link changed.  May be called from any task with a spinlock held: it
-    //      only wakes its consumer.
+    //  Told when an interface has frames or its link changed, or a connection was written or read without the stack's
+    //      lock.  May be called from any task with a spinlock held: it only wakes its consumer.
 
     class network_activity_listener
     {

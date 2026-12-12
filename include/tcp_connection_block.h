@@ -57,7 +57,7 @@ namespace minimaltcpip
         EMPTY,                      //  nothing to read yet
         END,                        //  the peer has finished, and everything it sent has been read
         CLOSING,                    //  shutdown() was called
-        CLOSED,                     //  not open; from receive(), only once it ended other than by closing both ways
+        CLOSED,                     //  not open; from a read, only once it ended other than by closing both ways
     };
 
     //  What a connection starts with.  Each pair is this end's, then the peer's.
@@ -108,6 +108,14 @@ namespace minimaltcpip
         size_t                  urgent_ = 0;                //  to read before the urgent pointer: more than readable_ until it all arrives
         uint32_t                congestion_window_ = 0;     //  0 until the handshake finishes
         uint32_t                slow_start_threshold_ = 0;
+    };
+
+    //  A connection's state and how it ended, the part of its tcp_status read without the lock.
+
+    struct tcp_progress
+    {
+        tcp_state               state_ = tcp_state::CLOSED;
+        tcp_ending              ending_ = tcp_ending::OPEN;
     };
 
     //  One connection, as RFC 9293 3.10 runs it.  The stack gives it what arrives and the time, and sends what it asks.
@@ -206,15 +214,27 @@ namespace minimaltcpip
 
         tcp_status status() const noexcept;
 
-        //  Queues as much of 'data' as fits and returns how much that was, or FULL.  Queued before the handshake
-        //      finishes, it is sent once it does.
+        //  The application's task calls write() and read() without the stack's lock: one task writing and one reading,
+        //      while the stack runs on another.  write() queues as much of 'data' as fits and returns how much that was,
+        //      or FULL; send_written() sends it, after the handshake if queued before.  read() gives the oldest bytes
+        //      received, EMPTY, or END, and leaves the window to offer_window(), which window_update_due() says is worth
+        //      calling.  read() gives CLOSED only through the stack, which checks how the connection ended.
 
-        send_result send(byte_view data, stack_time now, control_block_sender &sender);
+        send_result write(byte_view data) noexcept;
+        receive_result read() noexcept;
+        bool window_update_due() const noexcept;
 
-        //  The oldest bytes received, EMPTY, or END.  A read that opens the window tells the peer when the window it
-        //      knows of would at least double.
+        //  Offers the window read() freed, telling the peer once the window it knows of would at least double.
 
-        receive_result receive(control_block_sender &sender);
+        void offer_window(control_block_sender &sender);
+        void send_written(stack_time now, control_block_sender &sender);
+
+        //  Whether the application should hear SENDABLE or RECEIVED: a write found too little room and now there is
+        //      some, or a read found nothing and now there is something to read.  Each is true once per such read or
+        //      write, and clears it.
+
+        bool take_wants_room() noexcept;
+        bool take_reader_waiting() noexcept;
 
         //  A FIN after what is queued: this end sends no more, but still reads.  In SYN-SENT, with nothing to say
         //      goodbye to, the connection just ends.
@@ -328,6 +348,7 @@ namespace minimaltcpip
         bool failed() const noexcept;
         uint16_t window() const noexcept;
         void open_window() noexcept;
+        size_t window_update_at() const noexcept;
         size_t unsent() const noexcept;
         uint32_t flight() const noexcept;
         size_t usable() const noexcept;

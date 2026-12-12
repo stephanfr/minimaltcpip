@@ -135,6 +135,52 @@ namespace
         uint32_t count_ = 0;
     };
 
+    //  Records each failure, and for the first sends one more datagram, from a new owner, to 'hop'.
+
+    class ResendingListener : public send_failure_listener
+    {
+    public:
+        explicit ResendingListener(ipv4_address hop)
+            : hop_(hop)
+        {
+        }
+
+        void through(ipv4_output &output)
+        {
+            output_ = minstd::reference_wrapper<ipv4_output>(output);
+        }
+
+        void on_send_failed(control_block_id owner, send_failure failure) override
+        {
+            recorded_.on_send_failed(owner, failure);
+
+            if (output_ && !resent_)
+            {
+                resent_ = true;
+
+                ipv4_output &output = output_->get();
+                const ipv4_output::route_result way = output.route(hop_, Destinations::HOSTS_AND_BROADCASTS);
+                byte_buffer<8> payload;
+
+                payload.append_zeros(8);
+                CHECK_TRUE(way.has_value());
+                CHECK_TRUE(output.send(*way,
+                                       udp_datagram_for({.source_ = NEAR_ADDRESS, .destination_ = hop_}, output.next_identification(),
+                                                        {.source_ = udp_port(5000), .destination_ = udp_port(6000)}, payload.view()),
+                                       NOW, RESENDER).has_value());
+            }
+        }
+
+        static constexpr control_block_id RESENDER = {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = 3, .generation_ = 11};
+
+        RecordingListener recorded_;
+
+    private:
+        ipv4_address hop_;
+        minstd::optional<minstd::reference_wrapper<ipv4_output>> output_;
+        bool resent_ = false;
+    };
+
     //  Two links, each with an address and a gateway.
 
     struct Ipv4OutputFixture : public Utest
@@ -677,6 +723,49 @@ namespace
 
         Learn(SILENT);
         CHECK_EQUAL(1 + ipv4_output::MAX_HELD_FRAMES, near_nic.count_);
+    }
+
+    //  The listener is told once the place is taken over, so what it sends takes another place, whose owner is told in
+    //      turn, and nothing is lost without its owner hearing.
+
+    TEST(Ipv4OutputHoldTests, AListenerThatSendsAgainLosesNothingUnheard)
+    {
+        const auto hop = [](uint32_t index)
+        { return ipv4_address(FIRST_NEWER.value() + index); };
+        const auto owner = [](uint32_t index)
+        { return control_block_id{.kind_ = control_block_kind::ECHO, .slot_ = index, .generation_ = 1}; };
+        constexpr uint32_t PLACES = ipv4_output::MAX_HELD_FRAMES;
+
+        ResendingListener resender(hop(PLACES + 1));
+        ipv4_output resending{links, statistics, resender};
+
+        resender.through(resending);
+
+        const auto send = [&](uint32_t index)
+        {
+            const ipv4_output::route_result way = resending.route(hop(index), Destinations::HOSTS_AND_BROADCASTS);
+
+            CHECK_TRUE(way.has_value());
+            CHECK_TRUE(resending.send(*way, Datagram(hop(index)), NOW, owner(index)).has_value());
+        };
+
+        for (uint32_t i = 0; i <= PLACES; i++)
+        {
+            send(i);
+        }
+
+        CHECK_EQUAL(2, resender.recorded_.count_);
+        CHECK_TRUE(resender.recorded_.reports_[0].owner_ == owner(0));
+        CHECK_TRUE(resender.recorded_.reports_[1].owner_ == owner(1));
+
+        near_nic.count_ = 0;
+
+        for (uint32_t i = 2; i <= PLACES + 1; i++)
+        {
+            resending.learn_neighbour(NEAR, hop(i), PEER_MAC, NOW, true);
+        }
+
+        CHECK_EQUAL(PLACES, near_nic.count_);
     }
 
     TEST(Ipv4OutputHoldTests, EachOwnerIsToldWhenItsHopNeverAnswers)

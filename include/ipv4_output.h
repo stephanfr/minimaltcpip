@@ -27,8 +27,8 @@
 
 namespace minimaltcpip
 {
-    //  Told that a datagram held for ARP was dropped.  It must not send anything: it can be called during a send, though
-    //      never for the owner that is sending.
+    //  Told that a datagram held for ARP was dropped, once the datagrams still held are settled: it may send, even from
+    //      within a send, and what it sends is held or dropped like any other.  Never for the owner that is sending.
 
     class send_failure_listener
     {
@@ -272,6 +272,38 @@ namespace minimaltcpip
 
         using held_result = minstd::reference_result<minstd::simple_success_or_failure, held_datagram>;
 
+        //  The owners of the datagrams an operation dropped, told only once it has finished with the held places.
+
+        class failed_sends
+        {
+        public:
+            void add( control_block_id owner, send_failure failure ) noexcept
+            {
+                if (count_ < failed_.size())
+                {
+                    failed_[count_++] = {.owner_ = owner, .failure_ = failure};
+                }
+            }
+
+            void report( send_failure_listener &listener ) const
+            {
+                for (size_t i = 0; i < count_; i++)
+                {
+                    listener.on_send_failed(failed_[i].owner_, failed_[i].failure_);
+                }
+            }
+
+        private:
+            struct failed_send
+            {
+                control_block_id        owner_;
+                send_failure            failure_ = send_failure::NOT_SENT;
+            };
+
+            minstd::array<failed_send, HELD_PLACES>        failed_{};       //  each place drops at most once
+            size_t                                         count_ = 0;
+        };
+
         static bool              waits_for( const held_datagram &held, const route_entry &way ) noexcept;
 
         held_result              oldest_for( const route_entry &way ) noexcept;
@@ -284,8 +316,8 @@ namespace minimaltcpip
 
         void                     release( const route_entry &way, stack_time now );
 
-        void                     drop( held_datagram &held, send_failure failure );
+        void                     drop( held_datagram &held, send_failure failure, failed_sends &failed );
 
-        void                     drop_held( const route_entry &way, send_failure failure );
+        void                     drop_held( const route_entry &way, send_failure failure, failed_sends &failed );
     };
 } // namespace minimaltcpip

@@ -33,7 +33,7 @@ LDLIBS = -lCppUTest -lCppUTestExt -lminimalstdio -lminimalclib -lminimalstdlib
 
 .PRECIOUS: $(TEST_EXE)
 
-test: clean checkdirs $(TEST_EXE) compile-checks readme-check
+test: clean checkdirs $(TEST_EXE) configs compile-checks readme-check
 
 #  Code that must not compile, checked with minimalstdlib's script.  An owner or a result left unused is an error there.
 
@@ -53,9 +53,42 @@ compile-checks:
 readme-check:
 	@python3 tools/check_readme.py README.md test/src/network_stack_tcp_test.cpp
 
+#  The library again, built with each test/<config>/minimaltcpip_config.h, and the tests that check what its limits do.
+
+CONFIGS := small_config long_link_config
+
+.PHONY: configs $(CONFIGS)
+
+configs: $(CONFIGS)
+
+define CONFIG_RULES
+$(1)_ROOT := $$(TEST_BUILD_ROOT)/$(1)
+$(1)_OBJ := $$(patsubst $$(SRC_ROOT)/%.cpp,$$($(1)_ROOT)/src/%.o,$$(CPP_SRC)) \
+	$$(patsubst test/$(1)/%.cpp,$$($(1)_ROOT)/%.o,$$(wildcard test/$(1)/*.cpp)) $$($(1)_ROOT)/cpputest_main.o
+$(1)_COMPILE = @mkdir -p $$(dir $$@) && $$(CC) -Itest/$(1) -I$$(CPP_TEST_SRC_ROOT) $$(INCLUDE_DIRS) $$(CPP_FLAGS) $$(TEST_CPP_FLAGS) \
+	$$(TEST_OPTIMIZATION_FLAGS) -c $$< -o $$@
+
+$(1): $$($(1)_ROOT)/$(1).exe
+
+$$($(1)_ROOT)/$(1).exe: $$($(1)_OBJ)
+	$$(LD) $$($(1)_OBJ) $$(LDFLAGS) $$(LDLIBS) -o $$@
+	$$(TEST_RUNNER) ./$$@
+
+$$($(1)_ROOT)/src/%.o: $$(SRC_ROOT)/%.cpp
+	$$($(1)_COMPILE)
+
+$$($(1)_ROOT)/%.o: test/$(1)/%.cpp
+	$$($(1)_COMPILE)
+
+$$($(1)_ROOT)/cpputest_main.o: $$(CPP_TEST_SRC_ROOT)/cpputest_main.cpp
+	$$($(1)_COMPILE)
+endef
+
+$(foreach config,$(CONFIGS),$(eval $(call CONFIG_RULES,$(config))))
+
 $(TEST_EXE): $(TEST_OBJ) $(OBJ)
 	$(LD) $(OBJ) $(TEST_OBJ) $(LDFLAGS) $(LDLIBS) -o $(TEST_EXE)
-	./$(TEST_EXE)
+	$(TEST_RUNNER) ./$(TEST_EXE)
 
 $(TEST_BUILD_ROOT)/src/%.o: $(SRC_ROOT)/%.cpp
 	@mkdir -p $(dir $@)
@@ -76,7 +109,7 @@ clean:
 #  Coverage and sanitizer builds.  Target-specific variables propagate to prerequisites, so every object and the link
 #      pick them up.  Use '=' (deferred), not ':='.
 
-.PHONY: coverage asan
+.PHONY: coverage asan tsan
 
 coverage: TEST_CPP_FLAGS = $(COVERAGE_CPP_FLAGS)
 coverage: TEST_OPTIMIZATION_FLAGS = $(COVERAGE_OPTIMIZATION_FLAGS)
@@ -88,3 +121,13 @@ asan: TEST_CPP_FLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 asan: TEST_OPTIMIZATION_FLAGS = -O1
 asan: LDFLAGS += -fsanitize=address,undefined
 asan: test
+
+#  The whole suite under ThreadSanitizer, the threaded stress tests included.  -no-pie and setarch -R keep the program
+#      out of TSan's shadow memory on hosts that randomise mmap with 32 bits.  The other deps' libraries aren't
+#      instrumented, so what they touch goes unchecked.
+
+tsan: TEST_CPP_FLAGS += -fsanitize=thread -fno-omit-frame-pointer
+tsan: TEST_OPTIMIZATION_FLAGS = -O1
+tsan: LDFLAGS += -fsanitize=thread -no-pie
+tsan: TEST_RUNNER = TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" setarch $$(uname -m) -R
+tsan: test

@@ -11,6 +11,7 @@
 #include <result>
 
 #include "arp.h"
+#include "completion_signals.h"
 #include "control_block.h"
 #include "dhcp.h"
 #include "dns_lookup.h"
@@ -64,6 +65,14 @@ namespace minimaltcpip
         dhcp_client::statistics          statistics_;
     };
 
+    //  Whether an interface is still bound through a binding, and its address state, read without the lock.
+
+    struct binding_progress
+    {
+        bool                    bound_ = false;           //  false once closed, moved from or released
+        address_state           address_ = address_state::NONE;
+    };
+
     enum class binding_result_code : uint32_t
     {
         SUCCESS = 0,
@@ -94,6 +103,26 @@ namespace minimaltcpip
 
         void                                close();
 
+        //  The next three, the state() of an echo or lookup, and the progress() of a connection or binding, need no lock
+        //      and are safe from any task or core.  A task that waits for this owner reads
+        //      completions() with its status, under the lock, then sleeps until it moves.  Another owner of the same
+        //      slot can move it too, so a waiter may wake for nothing and checks again.  0 once closed.
+
+        uint32_t                            completions() const noexcept;
+
+        //  What was completed for this owner since its last take, as a set: repeats collapse, so nothing is lost to an
+        //      overflow.  Empty once closed.
+
+        completion_events                   take_events() noexcept;
+
+        //  Below network_stack::MAX_OWNERS, and no other open owner has it, for a caller that keeps one wait queue per
+        //      owner and wakes those that network_stack::take_signalled() names.
+
+        uint32_t                            signal_index() const noexcept
+        {
+            return signal_index_;
+        }
+
     protected:
 #ifdef INCLUDE_TEST_HELPERS
         friend class network_stack_test_access;
@@ -106,8 +135,13 @@ namespace minimaltcpip
 
         //  Empty once closed.
 
+        //  The state the stack published for this owner: 0, which is each kind's CLOSED, once closed.
+
+        uint32_t                                                          published_state() const noexcept;
+
         minstd::optional<minstd::reference_wrapper<network_stack>>        stack_;
         control_block_id                                                  id_;
+        uint32_t                                                          signal_index_ = 0;
     };
 
     //  An open UDP port, from network_stack::open_udp().
@@ -150,14 +184,17 @@ namespace minimaltcpip
                                                    byte_view                payload,
                                                    stack_time               now );
 
-        //  The oldest datagram.  A read that leaves some behind reports RECEIVED again, so one read per RECEIVED reads
-        //      them all.
+        //  Neither takes the stack's lock, so one task may receive while the network task runs.  A socket has at most
+        //      one receiving task, and neither call may race close().
 
-        receive_result                      receive();
+        //  The oldest datagram, or EMPTY, valid until the next receive() or close().  RECEIVED comes once a receive has
+        //      found or left nothing, not after one that left some, so receive until EMPTY.
+
+        receive_result                      receive() noexcept;
 
         //  The latest ICMP error about what the socket sent, once.  EMPTY when there is none.
 
-        error_result                        take_error();
+        error_result                        take_error() noexcept;
 
     private:
         friend class network_stack;
@@ -178,7 +215,7 @@ namespace minimaltcpip
     //
     //      if (opened)
     //      {
-    //          (void)opened->send(request, now);      //  sent once the handshake finishes
+    //          (void)opened->send(request);      //  sent once the handshake finishes
     //      }
 
     class [[nodiscard]] tcp_connection : public control_block_owner
@@ -192,17 +229,20 @@ namespace minimaltcpip
         tcp_connection( tcp_connection && ) noexcept = default;
         tcp_connection &operator=( tcp_connection && ) noexcept = default;
 
-        //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
-        //      room again.
+        //  Neither takes the stack's lock, so one task may send while another receives and the network task runs.  Each
+        //      connection has at most one sending task and one receiving task, and neither call may race close().
 
-        send_result                         send( byte_view         data,
-                                                  stack_time        now );
+        //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
+        //      room again.  The network task sends it at its next poll().
+
+        send_result                         send( byte_view         data ) noexcept;
 
         //  The oldest bytes received, up to MAX_TCP_READ, EMPTY, or END once the peer has finished and all it sent has
-        //      been read.  A read that leaves something to read reports RECEIVED again.  One that opens the window tells
-        //      the peer once the window it knows of would at least double.
+        //      been read.  The bytes lie in the connection's buffer, valid until the next receive() or close(): the next
+        //      one frees them, and the network task offers the peer their room.  RECEIVED comes once a receive has found
+        //      nothing, not after one that left something, so receive until EMPTY.
 
-        receive_result                      receive( stack_time        now );
+        receive_result                      receive() noexcept;
 
         //  A FIN after what is queued: this end sends no more, and can still read.
 
@@ -215,6 +255,10 @@ namespace minimaltcpip
         //  A closed state once it is closed.
 
         tcp_status                          status() const;
+
+        //  The state and ending of status(), without the lock.
+
+        tcp_progress                        progress() const noexcept;
 
         //  The latest error, once.  EMPTY when there is none.
 
@@ -278,6 +322,13 @@ namespace minimaltcpip
 
         lookup_status                       status() const;
 
+        //  The state of status(), without the lock.
+
+        lookup_state                        state() const noexcept
+        {
+            return static_cast<lookup_state>(published_state());
+        }
+
     private:
         friend class network_stack;
 
@@ -298,6 +349,13 @@ namespace minimaltcpip
         //  CLOSED once it is closed.
 
         echo_status                         status() const;
+
+        //  The state of status(), without the lock.
+
+        echo_state                          state() const noexcept
+        {
+            return static_cast<echo_state>(published_state());
+        }
 
     private:
         friend class network_stack;
@@ -331,6 +389,10 @@ namespace minimaltcpip
         configuration_result                configuration() const;
 
         address_status_result               address_status() const;
+
+        //  Without the lock.
+
+        binding_progress                    progress() const noexcept;
 
         dhcp_status_result                  dhcp() const;
 

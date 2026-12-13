@@ -221,6 +221,26 @@ namespace
         CHECK_EQUAL(0, checksum_finish(checksum_add(checksum_add(0, data.view().first(8)), data.view().subview(8))));
     }
 
+    TEST(InternetChecksumTests, TwoPiecesSumAsTheyWouldTogetherWhereverTheyAreSplit)
+    {
+        byte_buffer<32> data;
+
+        for (size_t i = 0; i < 31; i++)
+        {
+            data.append(static_cast<uint8_t>(0xFF - 7 * i));
+        }
+
+        for (size_t length = 0; length <= data.length(); length++)
+        {
+            for (size_t split = 0; split <= length; split++)
+            {
+                const byte_pieces pieces(data.view().first(split), data.view().subview(split, length - split));
+
+                CHECK_EQUAL(internet_checksum(data.view().first(length)), checksum_finish(checksum_add(0, pieces)));
+            }
+        }
+    }
+
     TEST(EthernetFrameTests, AReceivedFrameIsCutOffAtCapacity)
     {
         static minstd::array<uint8_t, ethernet_frame::CAPACITY + 1> received;
@@ -458,14 +478,17 @@ namespace
         CHECK_EQUAL(PEER.value(), received->target_address().value());
     }
 
-    TEST(ArpPacketTests, RequestsAreBroadcastAndRepliesGoToTheTarget)
+    TEST(ArpPacketTests, OnlyARequestForAnUnknownHostIsBroadcast)
     {
         const arp_addresses addresses = {.sender_mac_address_ = HOST_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = PEER_MAC, .target_ip_address_ = PEER};
-        const ethernet_header request = ethernet_header::parse(arp_packet{arp_packet_test_access::REQUEST, addresses}.to_frame()).value();
+        const arp_addresses unknown = {.sender_mac_address_ = HOST_MAC, .sender_ip_address_ = HOST, .target_mac_address_ = mac_address(), .target_ip_address_ = PEER};
+        const ethernet_header request = ethernet_header::parse(arp_packet{arp_packet_test_access::REQUEST, unknown}.to_frame()).value();
+        const ethernet_header refresh = ethernet_header::parse(arp_packet{arp_packet_test_access::REQUEST, addresses}.to_frame()).value();
         const ethernet_header reply = ethernet_header::parse(arp_packet{arp_packet_test_access::REPLY, addresses}.to_frame()).value();
 
         CHECK_TRUE(request.destination() == ETHERNET_BROADCAST);
         CHECK_TRUE(request.source() == HOST_MAC);
+        CHECK_TRUE(refresh.destination() == PEER_MAC);
         CHECK_TRUE(reply.destination() == PEER_MAC);
         CHECK_TRUE(reply.source() == HOST_MAC);
     }
@@ -609,6 +632,8 @@ namespace
         {
             cache.poll(now, [&](ipv4_address address)
                        { requests++; CHECK_EQUAL(PEER.value(), address.value()); },
+                       [](ipv4_address, const mac_address &)
+                       { FAIL("only a resolved entry is refreshed"); },
                        [&](ipv4_address address)
                        { failures++; CHECK_EQUAL(PEER.value(), address.value()); });
         }
@@ -616,6 +641,55 @@ namespace
         CHECK_EQUAL(arp_cache_test_access::MAX_REQUESTS - 1, requests);
         CHECK_EQUAL(1U, failures);
         CHECK_EQUAL(NO_DEADLINE, cache.next_deadline());
+    }
+
+    //  When 'cache', whose one entry is PEER's, asks PEER again before the entry expires.
+
+    uint32_t RefreshesUntilExpiry(arp_cache &cache)
+    {
+        uint32_t refreshes = 0;
+
+        for (stack_time now = cache.next_deadline(); now != NO_DEADLINE; now = cache.next_deadline())
+        {
+            cache.poll(now, [](ipv4_address)
+                       { FAIL("the entry is still good"); },
+                       [&](ipv4_address address, const mac_address &hardware)
+                       {
+                           refreshes++;
+                           CHECK_EQUAL(PEER.value(), address.value());
+                           CHECK_TRUE(hardware == PEER_MAC);
+                           CHECK_TRUE(cache.lookup(PEER, now, Use::OTHERS).has_value()); },
+                       [](ipv4_address)
+                       { FAIL("the entry was resolved"); });
+        }
+
+        return refreshes;
+    }
+
+    TEST(ArpCacheTests, OnlyAnEntryOfOursInUseIsRefreshed)
+    {
+        arp_cache used;
+
+        used.update(PEER, PEER_MAC, At(0), true);
+        CHECK_TRUE(used.lookup(PEER, At(1), Use::OURS).has_value());
+        CHECK_EQUAL(At(0) + arp_cache_test_access::LIFETIME - arp_cache::MAX_REQUESTS * arp_cache::RETRY_INTERVAL, used.next_deadline());
+        CHECK_EQUAL(arp_cache::MAX_REQUESTS, RefreshesUntilExpiry(used));
+
+        arp_cache others;
+
+        others.update(PEER, PEER_MAC, At(0), true);
+        CHECK_TRUE(others.lookup(PEER, At(1), Use::OTHERS).has_value());
+        CHECK_EQUAL(0U, RefreshesUntilExpiry(others));
+
+        //  Hearing from the host starts again, and it isn't used after that.
+
+        arp_cache idle;
+
+        idle.update(PEER, PEER_MAC, At(0), true);
+        CHECK_TRUE(idle.lookup(PEER, At(1), Use::OURS).has_value());
+        idle.update(PEER, PEER_MAC, At(2), false);
+        CHECK_EQUAL(At(2) + arp_cache_test_access::LIFETIME, idle.next_deadline());
+        CHECK_EQUAL(0U, RefreshesUntilExpiry(idle));
     }
 
     TEST(ArpCacheTests, EvictsTheLeastRecentlyUsedWhenFull)

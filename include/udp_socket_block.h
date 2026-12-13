@@ -13,6 +13,7 @@
 #include "control_block.h"
 #include "control_block_sender.h"
 #include "ipv4_address.h"
+#include "latest_value.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "ring_queue.h"
@@ -51,7 +52,9 @@ namespace minimaltcpip
         EMPTY,
     };
 
-    //  An open port's queue of datagrams, and the latest error about what was sent from it.
+    //  An open port's queue of datagrams, and the latest error about what was sent from it.  The stack adds to them,
+    //      and the socket's owner takes from them with receive() and take_error(), without the stack's lock: one
+    //      receiving task, besides the stack.
 
     class udp_socket_block
     {
@@ -61,7 +64,7 @@ namespace minimaltcpip
 
         static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
 
-        using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
+        using receive_result = minstd::reference_result<receive_udp_result_code, const received_datagram>;
         using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
         explicit udp_socket_block( udp_port port ) noexcept
@@ -69,7 +72,7 @@ namespace minimaltcpip
         {
         }
 
-        //  RECEIVED only when the queue was empty; the stack reports it again after a read that leaves some.
+        //  RECEIVED once a receive() has found or left the queue empty.
 
         step                             on_input( const udp_input              &input,
                                                    control_block_sender         &sender );
@@ -92,24 +95,21 @@ namespace minimaltcpip
             return port_;
         }
 
-        //  The oldest datagram, or EMPTY.
+        //  The oldest datagram, or EMPTY.  It is the caller's to read until the next receive(), which lets it go.
 
-        receive_result                   receive();
-
-        bool                             has_datagrams() const noexcept
-        {
-            return !queue_.empty();
-        }
+        receive_result                   receive() noexcept;
 
         //  The latest error, once, or EMPTY.
 
-        error_result                     take_error();
+        error_result                     take_error() noexcept;
 
     private:
 
         udp_port                                              port_;
-        minstd::optional<udp_error>                           error_;
-        ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
+        latest_value<udp_error>                               error_;
+        ring_queue<received_datagram, QUEUE_DEPTH + 1>        queue_;                    //  one more for what is being read
+        uint32_t                                              reading_ = 0;              //  the receiver's: it has the front
+        uint32_t                                              receiver_waiting_ = 1;
     };
 
     static_assert(control_block<udp_socket_block>);

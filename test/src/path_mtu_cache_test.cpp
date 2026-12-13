@@ -84,9 +84,7 @@ namespace
         CHECK_EQUAL(1492U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 1500}));
         CHECK_EQUAL(1006U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 1492}));
         CHECK_EQUAL(1006U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 1007}));
-        CHECK_EQUAL(508U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 1006}));
-        CHECK_EQUAL(296U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 508}));
-        CHECK_EQUAL(68U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 296}));
+        CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 1006}));
         CHECK_EQUAL(32000U, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 65535}));
 
         //  An MTU no smaller than the datagram it refused can't be right either.
@@ -98,11 +96,12 @@ namespace
 
     TEST(PathMtuCacheTests, NeverBelowTheSmallestMtu)
     {
+        CHECK_EQUAL(552U, LearnedFrom({.next_hop_mtu_ = 68, .refused_length_ = 1500}));
         CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = 20, .refused_length_ = 1500}));
-        CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = 67, .refused_length_ = 1500}));
+        CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = path_mtu_cache::MIN_MTU - 1, .refused_length_ = 1500}));
         CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 68}));
         CHECK_EQUAL(path_mtu_cache::MIN_MTU, LearnedFrom({.next_hop_mtu_ = 0, .refused_length_ = 0}));
-        CHECK_EQUAL(69U, LearnedFrom({.next_hop_mtu_ = 69, .refused_length_ = 1500}));
+        CHECK_EQUAL(path_mtu_cache::MIN_MTU + 1, LearnedFrom({.next_hop_mtu_ = path_mtu_cache::MIN_MTU + 1, .refused_length_ = 1500}));
     }
 
     TEST(PathMtuCacheTests, AnEntryExpiresAtTheEndOfItsLifetime)

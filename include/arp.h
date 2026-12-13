@@ -71,7 +71,7 @@ namespace minimaltcpip
         static minstd::string_view to_string(parse_result_code      code) noexcept;
 
         //  The frame that carries this packet: from the sender's mac_address ip_address, to the broadcast ip_address for a
-        //      REQUEST and to the target's for anything else.
+        //      REQUEST that doesn't know the target's, and to the target's for anything else.
 
         ethernet_frame to_frame() const noexcept;
 
@@ -152,6 +152,7 @@ namespace minimaltcpip
             ipv4_address        ip_address_;
             mac_address         mac_address_;
             stack_time          deadline_;                  //  RESOLVED: when it expires; RESOLVING: when the next request is due
+            stack_time          refresh_at_;                //  RESOLVED: when to ask the host itself again, if it is in use
             stack_time          used_;
             uint32_t            requests_ = 0;
         };
@@ -186,10 +187,15 @@ namespace minimaltcpip
 
         //  request(ip_address) for each request due again; failed(ip_address) for each that ran out of requests, which is
         //      then forgotten.  Expired entries are freed.
+        //
+        //      refresh(ip_address, mac_address) for an entry of ours about to expire that was used since the host was last
+        //      heard from: a request to the host itself, so sending never has to stop for ARP (RFC 1122 2.3.2.1).  The
+        //      entry stays good meanwhile, and expires if none is answered.
 
-        template <typename Request, typename Failed>
+        template <typename Request, typename Refresh, typename Failed>
         void poll( stack_time               now,
                    Request                  &&request,
+                   Refresh                  &&refresh,
                    Failed                   &&failed )
         {
             for (entry &slot : entries_)
@@ -197,6 +203,12 @@ namespace minimaltcpip
                 if ((slot.state_ == entry_state::RESOLVED) && (now >= slot.deadline_))
                 {
                     slot.state_ = entry_state::FREE;
+                }
+                else if (wants_refresh(slot) && (now >= slot.refresh_at_))
+                {
+                    slot.requests_++;
+                    slot.refresh_at_ = now + RETRY_INTERVAL;
+                    refresh(slot.ip_address_, slot.mac_address_);
                 }
                 else if ((slot.state_ == entry_state::RESOLVING) && (now >= slot.deadline_))
                 {
@@ -240,6 +252,7 @@ namespace minimaltcpip
         //  Constants
 
         static constexpr milliseconds LIFETIME = network_stack_limits::ARP_LIFETIME;
+        static constexpr milliseconds REFRESH_AFTER = LIFETIME - MAX_REQUESTS * RETRY_INTERVAL;
 
         //  Data members
 
@@ -253,6 +266,8 @@ namespace minimaltcpip
 
         entry           &allocate( stack_time       now,
                                    entry_use        use ) noexcept;
+
+        static bool     wants_refresh( const entry  &slot ) noexcept;
 
         static void     mark_used( entry            &slot,
                                    stack_time       now,

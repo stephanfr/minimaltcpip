@@ -44,21 +44,39 @@ namespace
     template <size_t CAPACITY>
     void CheckCopy(const tcp_send_buffer<CAPACITY> &buffer, size_t offset, size_t length, size_t position, size_t expected_length)
     {
-        const typename tcp_send_buffer<CAPACITY>::payload_type copied = buffer.copy(offset, length);
+        byte_buffer<tcp_segment::MAX_PAYLOAD> copied;
+
+        copied.append(buffer.payload(offset, length));
+
         const byte_buffer<tcp_segment::MAX_PAYLOAD> expected = Stream<tcp_segment::MAX_PAYLOAD>(position, expected_length);
 
         CHECK_EQUAL(expected_length, copied.length());
         CHECK_TRUE(copied.view() == expected.view());
     }
 
+    //  One read, or two where the ring wraps.  Returns how much is still being read: what the last one gave.
+
     template <size_t CAPACITY, size_t RANGES>
-    void CheckRead(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t position, size_t expected_length)
+    size_t CheckRead(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t position, size_t expected_length)
     {
-        const typename tcp_receive_buffer<CAPACITY, RANGES>::read_type bytes = buffer.read();
+        byte_buffer<network_stack_limits::MAX_TCP_READ> bytes;
+
+        byte_view last = buffer.read();
+
+        bytes.append(last);
+
+        if (bytes.length() < expected_length)
+        {
+            last = buffer.read();
+            bytes.append(last);
+        }
+
         const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position, expected_length);
 
         CHECK_EQUAL(expected_length, bytes.length());
         CHECK_TRUE(bytes.view() == expected.view());
+
+        return last.length();
     }
 
 #pragma GCC diagnostic push
@@ -204,7 +222,31 @@ namespace
 
         CheckRead(buffer, 0, SMALL);
         CHECK_EQUAL(0U, buffer.length());
+        CHECK_EQUAL(0U, buffer.window());
+
+        CheckRead(buffer, SMALL, 0);
         CHECK_EQUAL(SMALL, buffer.window());
+    }
+
+    TEST(TcpReceiveBufferTests, WhatAReadGaveStaysUntilTheNextRead)
+    {
+        tcp_receive_buffer<SMALL> buffer;
+        const byte_buffer<64> first = Stream(0, 10);
+        const byte_buffer<64> second = Stream(10, SMALL);
+
+        CHECK_EQUAL(10U, buffer.write(first.view()));
+
+        const byte_view held = buffer.read();
+
+        //  More fills the free space, and none of what is held.
+
+        CHECK_EQUAL(0U, buffer.length());
+        CHECK_EQUAL(SMALL - 10, buffer.write(second.view()));
+        CHECK_EQUAL(0U, buffer.window());
+        CHECK_TRUE(held == first.view());
+
+        CheckRead(buffer, 10, SMALL - 10);
+        CHECK_EQUAL(10U, buffer.window());
     }
 
     TEST(TcpReceiveBufferTests, AReadTakesAtMostMaxReadInOrder)
@@ -216,7 +258,7 @@ namespace
 
         CheckRead(buffer, 0, 2048);
         CheckRead(buffer, 2048, 2048);
-        CHECK_EQUAL(8192U - 904, buffer.window());
+        CHECK_EQUAL(8192U - 904 - 2048, buffer.window());
         CheckRead(buffer, 4096, 904);
         CheckRead(buffer, 0, 0);
         CHECK_EQUAL(8192U, buffer.window());
@@ -231,6 +273,7 @@ namespace
 
         tcp_receive_buffer<CAPACITY> buffer;
         size_t read = 0;
+        size_t held = 0;
         size_t written = 0;
 
         for (size_t round = 0; round < 100; round++)
@@ -240,13 +283,13 @@ namespace
             written += buffer.write(data.view());
 
             CHECK_EQUAL(written - read, buffer.length());
-            CHECK_EQUAL(CAPACITY - buffer.length(), buffer.window());
+            CHECK_EQUAL(CAPACITY - buffer.length() - held, buffer.window());
 
             if (round % 3 == 0)
             {
                 const size_t expected = (buffer.length() < 2048) ? buffer.length() : 2048;
 
-                CheckRead(buffer, read, expected);
+                held = CheckRead(buffer, read, expected);
                 read += expected;
             }
         }
@@ -349,6 +392,43 @@ namespace
         CheckRead(buffer, 0, 18);
     }
 
+    TEST(TcpReceiveBufferGapTests, TheRangesWrittenToLastComeFirstUpToAsManyAsAnAckReports)
+    {
+        tcp_receive_buffer<200, 8> buffer;
+
+        const auto CheckLatest = [&buffer](size_t count, const size_t(&ranges)[4][2])
+        {
+            const auto latest = buffer.latest_ranges();
+
+            for (size_t i = 0; i < 4; i++)
+            {
+                CHECK_EQUAL(i < count, latest[i].has_value());
+
+                if (latest[i])
+                {
+                    CHECK_EQUAL(ranges[i][0], latest[i]->begin_);
+                    CHECK_EQUAL(ranges[i][1], latest[i]->end_);
+                }
+            }
+        };
+
+        CheckLatest(0, {});
+
+        for (const size_t begin : {40, 20, 60, 100, 80})
+        {
+            CHECK_EQUAL(0U, WriteAt(buffer, 0, begin, begin + 10));
+        }
+
+        CheckLatest(4, {{80, 90}, {100, 110}, {60, 70}, {20, 30}});
+
+        //  One that joins two is as recent as what joined them, and text that fills the first gap moves the rest.
+
+        CHECK_EQUAL(0U, WriteAt(buffer, 0, 30, 40));
+        CheckLatest(4, {{20, 50}, {80, 90}, {100, 110}, {60, 70}});
+        CHECK_EQUAL(50U, WriteAt(buffer, 0, 0, 20));
+        CheckLatest(3, {{30, 40}, {50, 60}, {10, 20}});
+    }
+
     TEST(TcpReceiveBufferGapTests, FillingTheFirstGapLeavesTheRangesPastTheNext)
     {
         tcp_receive_buffer<64> buffer;
@@ -397,5 +477,96 @@ namespace
         }
 
         CHECK_TRUE(written > 10 * CAPACITY);
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+    TEST_GROUP(TcpBufferFlagTests)
+    {};
+#pragma GCC diagnostic pop
+
+    TEST(TcpBufferFlagTests, AnAppendShortOfRoomIsToldOnceThereIsRoom)
+    {
+        tcp_send_buffer<SMALL> buffer;
+        const byte_buffer<64> data = Stream(0, 20);
+
+        CHECK_EQUAL(10U, buffer.append(data.view().first(10)));
+        CHECK_FALSE(buffer.take_wants_room());
+
+        CHECK_EQUAL(6U, buffer.append(data.view().subview(10, 10)));
+        CHECK_FALSE(buffer.take_wants_room());          //  no room yet
+
+        buffer.acknowledge(4);
+
+        CHECK_TRUE(buffer.take_wants_room());
+        CHECK_FALSE(buffer.take_wants_room());
+    }
+
+    TEST(TcpBufferFlagTests, ASealedSendBufferTakesNothingAndWantsNoRoom)
+    {
+        tcp_send_buffer<SMALL> buffer;
+        const byte_buffer<64> data = Stream(0, 20);
+
+        CHECK_EQUAL(SMALL, buffer.append(data.view()));
+
+        buffer.seal();
+        buffer.acknowledge(4);
+
+        CHECK_TRUE(buffer.sealed());
+        CHECK_EQUAL(0U, buffer.append(data.view()));
+        CHECK_FALSE(buffer.take_wants_room());
+        CheckCopy(buffer, 0, SMALL, 4, SMALL - 4);
+    }
+
+    TEST(TcpBufferFlagTests, AReaderThatFindsNothingWaitsUntilTaken)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_TRUE(buffer.take_reader_waiting());       //  before any read
+        CHECK_FALSE(buffer.take_reader_waiting());
+
+        CHECK_EQUAL(10U, WriteAt(buffer, 0, 0, 10));
+        CheckRead(buffer, 0, 10);                       //  leaves nothing
+        CHECK_TRUE(buffer.take_reader_waiting());
+
+        CHECK_EQUAL(4U, WriteAt(buffer, 10, 10, 14));
+        CHECK_FALSE(buffer.take_reader_waiting());
+
+        CheckRead(buffer, 10, 4);
+        CheckRead(buffer, 14, 0);
+        CHECK_TRUE(buffer.take_reader_waiting());
+    }
+
+    TEST(TcpBufferFlagTests, AFinishedBufferSaysSo)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_FALSE(buffer.finished());
+
+        buffer.finish();
+
+        CHECK_TRUE(buffer.finished());
+    }
+
+    TEST(TcpBufferFlagTests, AWindowUpdateIsDueOnceReadsFreeTheSpaceSet)
+    {
+        tcp_receive_buffer<SMALL, 2> buffer;
+
+        CHECK_FALSE(buffer.window_update_due());        //  until the stack sets where
+
+        CHECK_EQUAL(12U, WriteAt(buffer, 0, 0, 12));
+        buffer.set_window_update_at(10);
+        CHECK_FALSE(buffer.window_update_due());
+
+        CHECK_EQUAL(12U, buffer.read().length());
+        CHECK_FALSE(buffer.window_update_due());
+
+        CHECK_TRUE(buffer.read().empty());
+
+        CHECK_TRUE(buffer.window_update_due());
+
+        buffer.set_window_update_at(SIZE_MAX);
+
+        CHECK_FALSE(buffer.window_update_due());
     }
 } // namespace

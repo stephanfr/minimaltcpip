@@ -31,7 +31,7 @@ namespace minimaltcpip
     {
         NOTHING = 0,
         ACKNOWLEDGE,                //  with SND.NXT and RCV.NXT, as the connection would have
-        REOPEN,                     //  a SYN past RCV.NXT: the entry is gone, so a listener can take it (RFC 9293 MAY-2)
+        REOPEN,                     //  a SYN past RCV.NXT, which a listener can take (RFC 9293 MAY-2): then remove() the entry
     };
 
     //  The connections in TIME-WAIT (RFC 9293 3.10.7.4), so a closed connection needs no slot or buffers.  When it is
@@ -52,6 +52,8 @@ namespace minimaltcpip
         //  In place of any entry for the same connection.
 
         void add(const tcp_time_wait_entry &entry) noexcept;
+
+        void remove(const tcp_endpoints &endpoints) noexcept;
 
         find_result find(const tcp_endpoints &endpoints) const noexcept;
 

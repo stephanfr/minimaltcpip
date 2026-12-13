@@ -180,41 +180,62 @@ namespace
         return segment->sequence();
     }
 
+    //  Through status() and the lock-free progress() alike.
+
     void CheckState(const tcp_connection &connection, State state, Ending ending = Ending::OPEN)
     {
         CHECK_EQUAL(static_cast<int>(state), static_cast<int>(connection.status().state_));
         CHECK_EQUAL(static_cast<int>(ending), static_cast<int>(connection.status().ending_));
+        CHECK_EQUAL(static_cast<int>(state), static_cast<int>(connection.progress().state_));
+        CHECK_EQUAL(static_cast<int>(ending), static_cast<int>(connection.progress().ending_));
     }
 
     //  Reads 'length' bytes of the stream from 'position', then checks what the next read gives.
 
-    void CheckRead(tcp_connection &connection, size_t position, size_t length, stack_time now, Code next = Code::EMPTY)
+    void CheckRead(tcp_connection &connection, size_t position, size_t length, Code next = Code::EMPTY)
     {
         size_t read = 0;
 
         while (read < length)
         {
-            const tcp_connection::receive_result bytes = connection.receive(now);
+            const tcp_connection::receive_result bytes = connection.receive();
 
             CHECK_TRUE(bytes.has_value());
             CHECK_TRUE(bytes->length() > 0);
 
             for (size_t i = 0; i < bytes->length(); i++)
             {
-                CHECK_EQUAL((position + read + i) % 251, bytes->view()[i]);
+                CHECK_EQUAL((position + read + i) % 251, (*bytes)[i]);
             }
 
             read += bytes->length();
         }
 
         CHECK_EQUAL(length, read);
-        CHECK_EQUAL(static_cast<int>(next), static_cast<int>(connection.receive(now).result_code()));
+        CHECK_EQUAL(static_cast<int>(next), static_cast<int>(connection.receive().result_code()));
     }
 
-    void CheckCompletion(const completion &done, control_block_id which, Event event)
+    class CountingListener : public network_activity_listener
+    {
+    public:
+        void activity() override
+        {
+            count_++;
+        }
+
+        uint32_t Count() const
+        {
+            return count_;
+        }
+
+    private:
+        uint32_t count_ = 0;
+    };
+
+    void CheckCompletion(const completion_log::entry &done, control_block_id which, Event event)
     {
         CHECK_TRUE(done.which_ == which);
-        CHECK_EQUAL(static_cast<int>(event), static_cast<int>(done.event_));
+        CHECK_TRUE(done.events_ == completion_events().add(event));
     }
 
     //  A connection, its listener, and the end the listener handed out.
@@ -290,12 +311,12 @@ namespace
         //  README: end
     }
 
-    size_t ReadmeSend(tcp_connection &connection, byte_view data, size_t sent, stack_time now)
+    size_t ReadmeSend(tcp_connection &connection, byte_view data, size_t sent)
     {
         //  README: begin
         while (sent < data.length())
         {
-            const tcp_connection::send_result queued = connection.send(data.subview(sent), now);
+            const tcp_connection::send_result queued = connection.send(data.subview(sent));
 
             if (!queued)
             {
@@ -309,19 +330,19 @@ namespace
         return sent;
     }
 
-    void ReadmeReceive(tcp_connection &connection, stack_time now)
+    void ReadmeReceive(tcp_connection &connection)
     {
         //  README: begin
         for (;;)
         {
-            const tcp_connection::receive_result received = connection.receive(now);
+            const tcp_connection::receive_result received = connection.receive();
 
             if (!received)
             {
-                break;                                                                   //  EMPTY, or END
+                break;                                                                   //  EMPTY: wait for RECEIVED, or END
             }
 
-            handle(received->view());
+            handle(*received);
         }
         //  README: end
     }
@@ -393,6 +414,8 @@ namespace
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(server));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(client));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(server));
         }
 
         static network_stack::configuration Configuration(ipv4_address address)
@@ -543,6 +566,7 @@ namespace
 
         void Exchange()
         {
+            Poll();
             Pump();
 
             for (uint32_t rounds = 0;; rounds++)
@@ -642,11 +666,30 @@ namespace
             return {.listener_ = minstd::move(listener), .client_ = minstd::move(connecting), .server_ = minstd::move(accepted)};
         }
 
+        //  Polls both stacks now, as their network tasks do once woken.
+
+        void Poll()
+        {
+            client.poll(now);
+            server.poll(now);
+        }
+
+        //  Queues the stream's bytes from 'position', and polls to send them.
+
         tcp_connection::send_result Send(tcp_connection &connection, size_t position, size_t length)
+        {
+            const tcp_connection::send_result queued = Queue(connection, position, length);
+
+            Poll();
+
+            return queued;
+        }
+
+        tcp_connection::send_result Queue(tcp_connection &connection, size_t position, size_t length)
         {
             const byte_buffer<SEND_BUFFER> bytes = Stream(position, length);
 
-            return connection.send(bytes.view(), now);
+            return connection.send(bytes.view());
         }
 
         //  Polls both stacks through every deadline, RTOs included, until the server has 'length' bytes to read.
@@ -674,7 +717,7 @@ namespace
                 CHECK_TRUE(rounds < 10);
                 CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
                 Exchange();
-                CheckRead(connection.server_, 0, SEND_BUFFER, now);
+                CheckRead(connection.server_, 0, SEND_BUFFER);
                 Exchange();
             }
 
@@ -765,29 +808,12 @@ namespace
         CHECK_EQUAL(100, *Send(connection.client_, 0, 100));
         Pump();
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
-        CheckRead(connection.server_, 0, 100, now);
+        CheckRead(connection.server_, 0, 100);
 
         CHECK_EQUAL(5000, *Send(connection.server_, 7, 5000));
         Exchange();
         check_only_completion(client, connection.client_.id(), Event::RECEIVED);
-        CheckRead(connection.client_, 7, 5000, now);
-    }
-
-    TEST(TcpStackTests, ReceivedComesOnceForEachReadThatLeavesSomething)
-    {
-        Connection connection = Connected();
-
-        CHECK_EQUAL(3000, *Send(connection.client_, 0, 3000));
-        Pump();
-        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
-
-        const tcp_connection::receive_result first = connection.server_.receive(now);
-
-        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, first->length());
-        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
-
-        CheckRead(connection.server_, network_stack_limits::MAX_TCP_READ, 3000 - network_stack_limits::MAX_TCP_READ, now);
-        check_no_completions(server);
+        CheckRead(connection.client_, 7, 5000);
     }
 
     TEST(TcpStackTests, DataSentBeforeTheHandshakeIsReportedWhenTheConnectionIsAccepted)
@@ -802,7 +828,7 @@ namespace
         tcp_connection accepted = Started(listener.accept());
 
         check_only_completion(server, accepted.id(), Event::RECEIVED);
-        CheckRead(accepted, 0, 100, now);
+        CheckRead(accepted, 0, 100);
     }
 
     TEST(TcpStackTests, AcceptHandsOutConnectionsInTheOrderTheirHandshakesFinished)
@@ -869,7 +895,7 @@ namespace
 
         server.input(server_nic, sent, now);
         Exchange();
-        CheckRead(connection.server_, 0, 10, now);
+        CheckRead(connection.server_, 0, 10);
         take_completions(client);
         take_completions(server);
 
@@ -927,7 +953,7 @@ namespace
         path_mtu_ = PATH_MTU;
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
 
         CHECK_EQUAL(PATH_MSS, connection.client_.status().send_mss_);
         CHECK_EQUAL(PATH_MSS, other.status().send_mss_);
@@ -1008,7 +1034,7 @@ namespace
         //  A send that finds room enough asks for nothing.
 
         CHECK_EQUAL(100, *Send(connection.client_, SEND_BUFFER, 100));
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
         Pump();
         check_no_completions(client);
     }
@@ -1023,6 +1049,121 @@ namespace
         check_only_completion(client, connection.client_.id(), Event::SENDABLE);
     }
 
+    TEST(TcpStackTests, ASendGoesOutAtTheNextPoll)
+    {
+        Connection connection = Connected();
+        CountingListener listener;
+
+        client.set_activity_listener(listener);
+
+        CHECK_EQUAL(3000, *Queue(connection.client_, 0, 3000));
+        CHECK_EQUAL(0U, client_nic.Pending());
+        CHECK_EQUAL(1U, listener.Count());
+
+        client.poll(now);
+        CHECK_TRUE(client_nic.Pending() > 0);
+        Exchange();
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+        CheckRead(connection.server_, 0, 3000);
+
+        CHECK_EQUAL(0, *Queue(connection.client_, 0, 0));
+        CHECK_EQUAL(1U, listener.Count());              //  nothing queued, nothing to do
+
+        client.clear_activity_listener();
+    }
+
+    TEST(TcpStackTests, AReceiveOffersTheWindowAtTheNextPoll)
+    {
+        Connection connection = Connected();
+        CountingListener listener;
+
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        DeliverAll(connection, SEND_BUFFER);
+        CHECK_EQUAL(0U, connection.server_.status().readable_ - SEND_BUFFER);
+        CHECK_EQUAL(100, *Send(connection.client_, SEND_BUFFER, 100));          //  held back by the closed window
+        Pump();
+        take_completions(client);
+        take_completions(server);
+
+        server.set_activity_listener(listener);
+
+        CheckRead(connection.server_, 0, SEND_BUFFER);
+        CHECK_TRUE(listener.Count() > 0);               //  from each read past the point, until the network task catches up
+        CHECK_EQUAL(0U, server_nic.Pending());
+
+        server.poll(now);
+        CHECK_EQUAL(1U, server_nic.Pending());          //  the window update
+        Exchange();
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+        CheckRead(connection.server_, SEND_BUFFER, 100);
+
+        server.clear_activity_listener();
+    }
+
+    TEST(TcpStackTests, AReceiverHearsOfDataOnceAReceiveLeftNothing)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(3000, *Send(connection.client_, 0, 3000));
+        Exchange();
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+
+        CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, connection.server_.receive()->length());
+        check_no_completions(server);
+
+        CHECK_EQUAL(1000, *Send(connection.client_, 3000, 1000));
+        Exchange();
+        check_no_completions(server);
+
+        CheckRead(connection.server_, network_stack_limits::MAX_TCP_READ, 4000 - network_stack_limits::MAX_TCP_READ);
+        CHECK_EQUAL(1000, *Send(connection.client_, 4000, 1000));
+        Exchange();
+        check_only_completion(server, connection.server_.id(), Event::RECEIVED);
+        CheckRead(connection.server_, 4000, 1000);
+    }
+
+    TEST(TcpStackTests, ASenderHearsOfRoomOnceASendFoundTooLittle)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(SEND_BUFFER - 100, *Queue(connection.client_, 0, SEND_BUFFER - 100));
+        CHECK_EQUAL(100, *Queue(connection.client_, SEND_BUFFER - 100, 1000));
+        CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(Queue(connection.client_, SEND_BUFFER, 100).result_code()));
+        check_no_completions(client);
+
+        client.poll(now);
+        Exchange();
+        check_only_completion(client, connection.client_.id(), Event::SENDABLE);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
+    }
+
+    TEST(TcpStackTests, SendsAndReceivesTellHowTheConnectionEnded)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(100, *Queue(connection.client_, 0, 100));
+        CHECK_TRUE(connection.client_.shutdown(now).has_value());
+        CHECK_EQUAL(static_cast<int>(Code::CLOSING), static_cast<int>(Queue(connection.client_, 100, 1).result_code()));
+        Exchange();
+        CheckRead(connection.server_, 0, 100, Code::END);
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive().result_code()));
+
+        CHECK_EQUAL(100, *Send(connection.server_, 0, 100));
+        Exchange();
+        connection.client_.abort(now);
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(connection.client_.receive().result_code()));     //  a reset flushes it
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Queue(connection.client_, 0, 1).result_code()));
+        Pump();
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(connection.server_.receive().result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Queue(connection.server_, 0, 1).result_code()));
+
+        connection.server_.close();
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(connection.server_.receive().result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Queue(connection.server_, 0, 1).result_code()));
+        take_completions(client);
+        take_completions(server);
+    }
+
     TEST(TcpStackTests, ClosingBothWaysSettlesBothEnds)
     {
         Connection connection = Connected();
@@ -1030,7 +1171,7 @@ namespace
         CHECK_TRUE(connection.client_.shutdown(now).has_value());
         Pump();
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
-        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive(now).result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive().result_code()));
         CheckState(connection.client_, State::FIN_WAIT_2);
 
         CHECK_TRUE(connection.server_.shutdown(now).has_value());
@@ -1038,10 +1179,10 @@ namespace
 
         const completion_log finished = take_completions(client);
 
-        CHECK_EQUAL(2, finished.size());
-        CheckCompletion(finished[0], connection.client_.id(), Event::SETTLED);
-        CheckCompletion(finished[1], connection.client_.id(), Event::RECEIVED);
-        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.client_.receive(now).result_code()));
+        CHECK_EQUAL(1, finished.size());
+        CHECK_TRUE(finished[0].which_ == connection.client_.id());
+        CHECK_TRUE(finished[0].events_ == completion_events().add(Event::SETTLED).add(Event::RECEIVED));
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.client_.receive().result_code()));
         check_only_completion(server, connection.server_.id(), Event::SETTLED);
         CheckState(connection.client_, State::TIME_WAIT, Ending::CLOSED);
         CheckState(connection.server_, State::CLOSED, Ending::CLOSED);
@@ -1284,8 +1425,8 @@ namespace
         CHECK_EQUAL(1000U, *Send(established.client_, 0, 1000));
         CHECK_EQUAL(1000U, *Send(established.server_, 0, 1000));
         Exchange();
-        CheckRead(established.server_, 0, 1000, now);
-        CheckRead(established.client_, 0, 1000, now);
+        CheckRead(established.server_, 0, 1000);
+        CheckRead(established.client_, 0, 1000);
     }
 
     TEST(TcpStackTests, ClosingAListenerResetsTheConnectionsItHasNotHandedOut)
@@ -1317,7 +1458,7 @@ namespace
             closed.close();
 
             CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Send(closed, 0, 1).result_code()));
-            CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(closed.receive(now).result_code()));
+            CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(closed.receive().result_code()));
             CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(closed.shutdown(now).result_code()));
             CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(closed.take_error().result_code()));
             CheckState(closed, State::CLOSED);
@@ -1341,7 +1482,7 @@ namespace
         Close(client, connection.client_);
         Pump();
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
-        CheckRead(connection.server_, 0, 3000, now, Code::END);
+        CheckRead(connection.server_, 0, 3000, Code::END);
         take_completions(server);
 
         //  The stack finishes the close without telling anyone, and keeps only a TIME-WAIT entry.
@@ -1362,12 +1503,12 @@ namespace
         CHECK_TRUE(connection.client_.shutdown(now).has_value());
         Pump();
         take_completions(server);
-        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive(now).result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive().result_code()));
 
         CHECK_EQUAL(500, *Send(connection.server_, 0, 500));
         Pump();
         check_only_completion(client, connection.client_.id(), Event::RECEIVED);
-        CheckRead(connection.client_, 0, 500, now);
+        CheckRead(connection.client_, 0, 500);
         CheckState(connection.client_, State::FIN_WAIT_2);
     }
 
@@ -1386,6 +1527,24 @@ namespace
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(client));
     }
 
+    //  What the last receive() gave is still held, but it isn't unread.
+
+    TEST(TcpStackTests, ClosingOnceEverythingHasBeenReadSendsAFin)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(100, *Send(connection.server_, 0, 100));
+        Pump();
+        CHECK_EQUAL(100U, connection.client_.receive()->length());
+        Close(client, connection.client_);
+        CHECK_EQUAL(0, client.count(Counter::TCP_RESETS_SENT));
+
+        Pump();
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive().result_code()));
+        CheckState(connection.server_, State::CLOSE_WAIT);
+        take_completions(server);
+    }
+
     TEST(TcpStackTests, DataArrivingAfterCloseResetsThePeer)
     {
         Connection connection = Connected();
@@ -1399,6 +1558,33 @@ namespace
         check_only_completion(server, connection.server_.id(), Event::SETTLED);
         CheckState(connection.server_, State::CLOSED, Ending::RESET);
         CHECK_EQUAL(1, client.count(Counter::TCP_RESETS_SENT));
+    }
+
+    //  Its peer answers every probe but never reads, and would otherwise keep one of the few slots for good.
+
+    TEST(TcpStackTests, AClosedConnectionGivesUpOnAPeerThatTakesNothing)
+    {
+        Connection connection = Connected();
+        const stack_time closed = now;
+
+        (void)Send(connection.client_, 0, SEND_BUFFER);
+        DeliverAll(connection, SEND_BUFFER);
+        (void)Send(connection.client_, 0, 1000);
+        Close(client, connection.client_);
+        take_completions(server);
+
+        while ((connection.server_.status().state_ != State::CLOSED) && (now < closed + 10 * network_stack_limits::TCP_R2))
+        {
+            now = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+            Poll();
+            Pump();
+        }
+
+        CheckState(connection.server_, State::CLOSED, Ending::RESET);
+        CHECK_TRUE(now >= closed + network_stack_limits::TCP_R2);
+        CHECK_TRUE(now <= closed + network_stack_limits::TCP_R2 + 2 * network_stack_limits::TCP_MAX_RTO);
+        CHECK_EQUAL(1U, client.count(Counter::TCP_TIMEOUTS));
+        CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
     TEST(TcpStackTests, AClosedConnectionWaitsInFinWait2ForAMinute)
@@ -1512,6 +1698,31 @@ namespace
         server_nic.Drop();
     }
 
+    TEST(TcpStackTests, AReopenedConnectionStartsPastTheOldOnesSequenceNumbers)
+    {
+        Connection connection = Connected();
+        const tcp_endpoints ends = connection.server_.status().endpoints_;
+
+        //  No time passes, so the ISN clock stays behind what the server sends.
+
+        CHECK_EQUAL(10000U, *Send(connection.server_, 0, 10000));
+        Pump();
+        Close(server, connection.server_);
+        Pump();
+        CHECK_TRUE(connection.client_.shutdown(now).has_value());
+        Pump();
+
+        const tcp_time_wait_entry old = *network_stack_test_access::time_wait_entry(server, ends);
+
+        server.input(server_nic, tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, {.ports_ = {.source_ = ends.remote_.port_, .destination_ = HTTP}, .sequence_ = old.rcv_nxt_ + 100000, .control_ = {.syn_ = true}}, byte_view()).to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC}), now);
+
+        const LinkEnd::take_result answer = server_nic.Take();
+        const ipv4_header::parse_result datagram = ipv4_header::parse(*answer);
+
+        CHECK_TRUE(tcp_segment::parse(*datagram)->sequence() > old.snd_nxt_);
+        server_nic.Drop();
+    }
+
     TEST(TcpStackTests, AConnectionClosedBeforeItsHandshakeLeavesNothingBehind)
     {
         const tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
@@ -1618,7 +1829,7 @@ namespace
         CHECK_EQUAL(15U, connection.server_.status().urgent_);        //  everything before the pointer, the first 10 bytes too
         CHECK_EQUAL(20U, connection.server_.status().readable_);
 
-        CheckRead(connection.server_, 0, 20, now);
+        CheckRead(connection.server_, 0, 20);
         CHECK_EQUAL(0U, connection.server_.status().urgent_);
     }
 
@@ -1648,10 +1859,10 @@ namespace
 
         //  Reading opens it, and the rest follows.
 
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
         Exchange();
         CHECK_EQUAL(0U, connection.client_.status().queued_);
-        CheckRead(connection.server_, SEND_BUFFER, SEND_BUFFER, now);
+        CheckRead(connection.server_, SEND_BUFFER, SEND_BUFFER);
         take_completions(client);
         take_completions(server);
     }
@@ -1674,24 +1885,30 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUpToTheLargestWindow)
+    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUntilTheSendBufferIsWhatLimitsSending)
     {
         Connection connection = Connected();
         const uint32_t mss = connection.client_.status().send_mss_;
 
-        CHECK_EQUAL(3 * mss, connection.client_.status().congestion_window_);
-        GrowCongestionWindow(connection, UINT16_MAX);
-        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
-        Exchange();
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
-        CHECK_EQUAL(UINT16_MAX, connection.client_.status().congestion_window_);
+        CHECK_EQUAL(14600U, connection.client_.status().congestion_window_);
+        GrowCongestionWindow(connection, SEND_BUFFER + mss);
+
+        for (int rounds = 0; rounds < 10; rounds++)
+        {
+            CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+            Exchange();
+            CheckRead(connection.server_, 0, SEND_BUFFER);
+            Exchange();
+        }
+
+        CHECK_TRUE(connection.client_.status().congestion_window_ <= 2 * SEND_BUFFER + mss);
         CHECK_EQUAL(UINT16_MAX, connection.client_.status().slow_start_threshold_);
         CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
         CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
     }
 
     //  The server keeps what arrives past a gap, so one loss is repaired by a fast retransmit, and a second in the same
-    //      window by NewReno's partial ACK, with no RTO.
+    //      window in the same recovery, with no RTO.
 
     TEST(TcpStackTests, LossesInTheWindowAreRepairedWithoutATimeout)
     {
@@ -1719,7 +1936,7 @@ namespace
 
             CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
             DeliverAll(connection, SEND_BUFFER);
-            CheckRead(connection.server_, 0, SEND_BUFFER, now);
+            CheckRead(connection.server_, 0, SEND_BUFFER);
             CHECK_EQUAL(losses, client.count(Counter::TCP_FAST_RETRANSMITS) - fast);
             CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED) - timed_out);
             CHECK_TRUE(connection.client_.status().slow_start_threshold_ < UINT16_MAX);
@@ -1745,7 +1962,7 @@ namespace
 
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
         CHECK_EQUAL(2, server.count(Counter::TCP_OUT_OF_ORDER) - out_of_order);
         CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
         CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
@@ -1761,7 +1978,7 @@ namespace
         Lose(8 * mss);
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
         CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
         CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
     }
@@ -1775,7 +1992,7 @@ namespace
         Lose(4 * mss, 2);
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
-        CheckRead(connection.server_, 0, SEND_BUFFER, now);
+        CheckRead(connection.server_, 0, SEND_BUFFER);
         CHECK_EQUAL(1, client.count(Counter::TCP_FAST_RETRANSMITS));
         CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
     }
@@ -1845,25 +2062,25 @@ namespace
         const byte_buffer<README_BYTES> request = Stream<README_BYTES>(0, 3000);
 
         served.reset();
-        CHECK_EQUAL(3000U, ReadmeSend(connection, request.view(), 0, now));
+        CHECK_EQUAL(3000U, ReadmeSend(connection, request.view(), 0));
         Exchange();
         check_only_completion(server, echo.id(), Event::RECEIVED);
 
         handled.clear();
-        ReadmeReceive(echo, now);
+        ReadmeReceive(echo);
         CHECK_TRUE(handled.view() == request.view());
-        CHECK_EQUAL(3000U, ReadmeSend(echo, handled.view(), 0, now));
+        CHECK_EQUAL(3000U, ReadmeSend(echo, handled.view(), 0));
         CHECK_TRUE(echo.shutdown(now).has_value());
         Exchange();
 
         handled.clear();
-        ReadmeReceive(connection, now);
+        ReadmeReceive(connection);
         CHECK_TRUE(handled.view() == request.view());
-        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.receive(now).result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.receive().result_code()));
 
         ReadmeClose(connection, now);
         Exchange();
-        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(echo.receive(now).result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(echo.receive().result_code()));
         CheckState(echo, State::TIME_WAIT, Ending::CLOSED);
         echo.close();
         CHECK_EQUAL(1, network_stack_test_access::owners(client));
@@ -1883,27 +2100,27 @@ namespace
         for (uint32_t rounds = 0; sent < data.length(); rounds++)
         {
             CHECK_TRUE(rounds < 20);
-            sent = ReadmeSend(connection.client_, data.view(), sent, now);
+            sent = ReadmeSend(connection.client_, data.view(), sent);
 
             if (sent < data.length())
             {
-                CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(connection.client_.send(data.view().subview(sent), now).result_code()));
+                CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(connection.client_.send(data.view().subview(sent)).result_code()));
             }
 
             Exchange();
-            ReadmeReceive(connection.server_, now);
+            ReadmeReceive(connection.server_);
             Exchange();
 
             const completion_log done = take_completions(client);
 
             for (size_t i = 0; i < done.size(); i++)
             {
-                sendable += ((done[i].which_ == connection.client_.id()) && (done[i].event_ == Event::SENDABLE)) ? 1 : 0;
+                sendable += ((done[i].which_ == connection.client_.id()) && done[i].events_.contains(Event::SENDABLE)) ? 1 : 0;
             }
         }
 
         Exchange();
-        ReadmeReceive(connection.server_, now);
+        ReadmeReceive(connection.server_);
         CHECK_TRUE(sendable > 0);
         CHECK_TRUE(handled.view() == data.view());
     }
@@ -1921,5 +2138,73 @@ namespace
         CHECK_EQUAL(1U, warnings);
         ReadmeError(connection.client_);
         CHECK_EQUAL(1U, warnings);
+    }
+
+    TEST(TcpStackTests, ReadingABufferFilledBeforeTheAcceptOpensTheWindowAtOnce)
+    {
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
+        tcp_connection connecting = Connect();
+
+        Pump();
+        (void)Queue(connecting, 0, SEND_BUFFER);
+        Exchange();
+
+        tcp_connection accepted = Started(listener.accept());
+
+        CHECK_EQUAL(SEND_BUFFER, accepted.status().readable_);
+        CHECK_EQUAL(1000U, *Queue(connecting, SEND_BUFFER, 1000));
+        Poll();
+        Pump();
+        CHECK_EQUAL(SEND_BUFFER, accepted.status().readable_);
+
+        CheckRead(accepted, 0, SEND_BUFFER);
+        Poll();
+        Pump();
+        CheckRead(accepted, SEND_BUFFER, 1000);
+    }
+
+    TEST(TcpStackTests, AForgedTinyPathMtuDoesNotStopNewConnections)
+    {
+        Connection connection = Connected();
+
+        path_mtu_ = 68;
+        (void)Send(connection.client_, 0, 1000);
+        Pump();
+        path_mtu_ = path_mtu_cache::MIN_MTU;        //  what the path really carries
+
+        tcp_connection second = Connect();
+
+        Pump();
+
+        tcp_connection accepted = Started(connection.listener_.accept());
+
+        CHECK_EQUAL(path_mtu_cache::MIN_MTU - 40, second.status().send_mss_);
+        (void)Send(second, 0, 1000);
+        Exchange();
+        CheckRead(accepted, 0, 1000);
+    }
+
+    TEST(TcpStackTests, AnArpEntryInUseIsRefreshedBeforeItExpires)
+    {
+        Connection connection = Connected();
+        const stack_time start = now;
+
+        while (now < start + 2 * network_stack_limits::ARP_LIFETIME)
+        {
+            const stack_time before = now;
+
+            CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+            DeliverAll(connection, SEND_BUFFER);
+            CheckRead(connection.server_, 0, SEND_BUFFER);
+            Exchange();
+
+            now = before + milliseconds(2000);
+            Poll();
+            Pump();
+        }
+
+        CHECK_EQUAL(0U, client.count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0U, server.count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0U, client.count(Counter::TCP_FAST_RETRANSMITS));
     }
 } // namespace

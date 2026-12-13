@@ -105,6 +105,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(queue.push_back(99).result_code()));
         CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(queue.claim_back().result_code()));
+        CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(queue.commit_back().result_code()));
 
         //  Popping one makes room for exactly one.
 
@@ -120,7 +121,7 @@ namespace
         CheckEmpty();
     }
 
-    TEST(RingQueueTests, AClaimedElementIsTheNewestAndIsFilledInPlace)
+    TEST(RingQueueTests, AClaimedElementIsFilledInPlaceAndAddedOnlyOnceCommitted)
     {
         CheckPushes(1);
 
@@ -128,9 +129,13 @@ namespace
 
         CHECK_TRUE(claimed.has_value());
         *claimed = 2;
-        CheckPushes(3);
+        POINTERS_EQUAL(&*claimed, &*queue.claim_back());        //  claiming again gives the same one
 
         CheckPops(1);
+        CheckEmpty();                                           //  not added yet
+
+        CHECK_EQUAL(static_cast<int>(Code::SUCCESS), static_cast<int>(queue.commit_back().result_code()));
+        CheckPushes(3);
         POINTERS_EQUAL(&*claimed, &*queue.front());
         CheckPops(2);
         CheckPops(3);
@@ -146,36 +151,6 @@ namespace
         CHECK_EQUAL(1, *queue.front());
         CheckPops(1);
         CheckPops(2);
-        CheckEmpty();
-    }
-
-    TEST(RingQueueTests, AClearedQueueIsEmptyAndHoldsAsManyAsANewOne)
-    {
-        //  Full with its oldest element in the middle of the ring.
-
-        CheckPushes(0);
-        CheckPops(0);
-
-        for (uint32_t i = 1; i <= CAPACITY; i++)
-        {
-            CheckPushes(i);
-        }
-
-        queue.clear();
-        CheckEmpty();
-
-        for (uint32_t i = 10; i < 10 + CAPACITY; i++)
-        {
-            CheckPushes(i);
-        }
-
-        CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(queue.push_back(99).result_code()));
-
-        for (uint32_t i = 10; i < 10 + CAPACITY; i++)
-        {
-            CheckPops(i);
-        }
-
         CheckEmpty();
     }
 

@@ -15,6 +15,7 @@
 
 #include "control_block.h"
 #include "network_stack.h"
+#include "network_stack_test_access.h"
 
 namespace minimaltcpip
 {
@@ -84,18 +85,20 @@ namespace minimaltcpip
         });
     }
 
-    //  What take_completions() drained, oldest first.
+    //  The owners take_completions() found signalled, lowest signal index first, each with every event signalled for it.
 
     class completion_log
     {
     public:
 
-        static constexpr size_t CAPACITY = network_stack_limits::COMPLETION_CAPACITY;
+        using entry = network_stack_test_access::signalled;
 
-        void add( const completion &done )
+        static constexpr size_t CAPACITY = network_stack::MAX_OWNERS;
+
+        void add( const entry &signalled )
         {
             CHECK_TRUE(size_ < CAPACITY);
-            completions_[size_++] = done;
+            entries_[size_++] = signalled;
         }
 
         size_t size() const noexcept
@@ -103,40 +106,53 @@ namespace minimaltcpip
             return size_;
         }
 
-        const completion &operator[]( size_t index ) const
+        const entry &operator[]( size_t index ) const
         {
             CHECK_TRUE(index < size_);
-            return completions_[index];
+            return entries_[index];
+        }
+
+        bool contains( control_block_id which, completion_event event ) const
+        {
+            for (size_t i = 0; i < size_; i++)
+            {
+                if ((entries_[i].which_ == which) && entries_[i].events_.contains(event))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
     private:
 
-        minstd::array<completion, CAPACITY>        completions_;
-        size_t                                     size_ = 0;
+        minstd::array<entry, CAPACITY>        entries_;
+        size_t                                size_ = 0;
     };
 
-    //  Everything the stack has completed since the last call.  Fails the test if any was lost.
+    //  Every owner signalled since the last call, and what for, taking their events.  An owner that took its events
+    //      itself is left out.  Also checks each owner's published state.
 
     inline completion_log take_completions( network_stack &stack )
     {
         completion_log log;
 
-        for (;;)
-        {
-            const network_stack::take_completion_result taken = stack.take_completion();
+        stack.take_signalled().for_each([&](uint32_t index)
+                                        {
+                                            const completion_log::entry taken = network_stack_test_access::take_slot(stack, index);
 
-            if (!taken)
-            {
-                CHECK_EQUAL_TEXT(static_cast<int>(network_stack::take_completion_result_code::EMPTY), static_cast<int>(taken.result_code()),
-                                 "the completion queue overflowed");
-                return log;
-            }
+                                            if (!taken.events_.empty())
+                                            {
+                                                log.add(taken);
+                                            } });
 
-            log.add(*taken);
-        }
+        CHECK_TRUE_TEXT(network_stack_test_access::published_states_agree(stack), "an owner's published state is stale");
+
+        return log;
     }
 
-    //  That 'which' completed with 'event', and nothing else did, since the last call.
+    //  That 'which' completed 'event', and nothing else completed, since the last call.
 
     inline void check_only_completion( network_stack &stack, control_block_id which, completion_event event )
     {
@@ -146,7 +162,7 @@ namespace minimaltcpip
         CHECK_EQUAL(static_cast<int>(which.kind_), static_cast<int>(log[0].which_.kind_));
         CHECK_EQUAL(which.slot_, log[0].which_.slot_);
         CHECK_EQUAL(which.generation_, log[0].which_.generation_);
-        CHECK_EQUAL(static_cast<int>(event), static_cast<int>(log[0].event_));
+        CHECK_TRUE(log[0].events_ == completion_events().add(event));
     }
 
     inline void check_no_completions( network_stack &stack )

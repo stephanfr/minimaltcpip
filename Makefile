@@ -10,8 +10,8 @@ else
 include Makefile.aarch64.mk
 endif
 
-.PHONY: test coverage asan format
-test coverage asan:
+.PHONY: test coverage asan tsan format
+test coverage asan tsan:
 	@$(MAKE) -f Makefile.test.mk $@
 
 FORMAT_FILES ?= include/network_stack.h

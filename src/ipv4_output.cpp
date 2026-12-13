@@ -181,7 +181,7 @@ namespace minimaltcpip
         }
     }
 
-    ipv4_output::send_result ipv4_output::send(const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner)
+    ipv4_output::send_result ipv4_output::send_outgoing(const route_entry &way, ipv4_datagram &datagram, stack_time now, control_block_id owner)
     {
         const link_result bound = bound_link(way.link());
 
@@ -192,7 +192,7 @@ namespace minimaltcpip
 
         const mac_address our_mac = bound->device().address();
         const arp_cache::entry_use use = (owner == NO_OWNER) ? arp_cache::entry_use::OTHERS : arp_cache::entry_use::OURS;
-        minstd::simple_result sent;
+        send_result sent;
 
         if (over_mtu(way, datagram.destination(), datagram.length()))
         {
@@ -202,11 +202,11 @@ namespace minimaltcpip
 
         if (is_broadcast_hop(way))
         {
-            sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}));
+            sent = send_frame(way.link(), datagram.addressed({.source_ = our_mac, .destination_ = ETHERNET_BROADCAST}));
         }
         else if (const arp_cache::lookup_result hardware = neighbours_[way.link()].lookup(way.next_hop(), now, use))
         {
-            sent = send_frame(way.link(), datagram.to_frame({.source_ = our_mac, .destination_ = *hardware}));
+            sent = send_frame(way.link(), datagram.addressed({.source_ = our_mac, .destination_ = *hardware}));
         }
         else
         {
@@ -214,12 +214,7 @@ namespace minimaltcpip
             start_arp(way, now, use);
         }
 
-        if (!sent)
-        {
-            return minstd::unexpected(send_result_code::NOT_SENT);
-        }
-
-        return {};
+        return sent;
     }
 
     void ipv4_output::send_arp_reply(uint32_t link, const mac_address &target_hardware, ipv4_address target)
@@ -237,7 +232,7 @@ namespace minimaltcpip
                                                        .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REPLIES_SENT);
-        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
+        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
     }
 
     minstd::simple_result ipv4_output::send_arp_probe(uint32_t link, ipv4_address address)
@@ -254,14 +249,16 @@ namespace minimaltcpip
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
 
-        const minstd::simple_result sent = send_frame(link, packet.to_frame());
+        const send_result sent = send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));
 
-        if (sent)
+        if (!sent)
         {
-            statistics_.increment(stack_counters::ARP_PROBES_SENT);
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        return sent;
+        statistics_.increment(stack_counters::ARP_PROBES_SENT);
+
+        return {};
     }
 
     void ipv4_output::send_arp_announcement(uint32_t link, ipv4_address address)
@@ -279,7 +276,7 @@ namespace minimaltcpip
                                                          .target_ip_address_ = address}};
 
         statistics_.increment(stack_counters::ARP_ANNOUNCEMENTS_SENT);
-        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
+        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
     }
 
     void ipv4_output::learn_neighbour(uint32_t link, ipv4_address address, const mac_address &hardware, stack_time now, bool create)
@@ -335,13 +332,17 @@ namespace minimaltcpip
             return;
         }
 
+        failed_sends failed;
+
         for (held_datagram &held : held_)
         {
             if (held.used_ && (held.link_ == link))
             {
-                drop(held, send_failure::NOT_SENT);
+                drop(held, send_failure::NOT_SENT, failed);
             }
         }
+
+        failed.report(listener_);
 
         neighbours_[link].clear();
         routes_.forget(link);
@@ -365,19 +366,25 @@ namespace minimaltcpip
             return;
         }
 
+        failed_sends failed;
+
         neighbours_[link].poll(
             now,
             [&](ipv4_address address)
-            { send_arp_request(link, address); },
+            { send_arp_request(link, address, mac_address()); },
+            [&](ipv4_address address, const mac_address &hardware)
+            { send_arp_request(link, address, hardware); },
             [&](ipv4_address address)
             {
                 statistics_.increment(stack_counters::ARP_FAILURES);
-                drop_held(route_entry(link, address), send_failure::UNRESOLVED);
+                drop_held(route_entry(link, address), send_failure::UNRESOLVED, failed);
 
                 //  A redirected gateway that is gone: back to the configured one (RFC 1122 3.3.1.4).
 
                 routes_.forget_gateway(link, address);
             });
+
+        failed.report(listener_);
     }
 
     void ipv4_output::poll(stack_time now)
@@ -387,13 +394,17 @@ namespace minimaltcpip
 
         //  A datagram whose resolution was evicted from a full cache, rather than failed, ends here.
 
+        failed_sends failed;
+
         for (held_datagram &held : held_)
         {
             if (held.used_ && (now >= held.expires_))
             {
-                drop(held, send_failure::UNRESOLVED);
+                drop(held, send_failure::UNRESOLVED, failed);
             }
         }
+
+        failed.report(listener_);
     }
 
     stack_time ipv4_output::next_deadline() const noexcept
@@ -457,12 +468,15 @@ namespace minimaltcpip
                (!configuration.ip_address_.is_unspecified() && way.next_hop().is_subnet_broadcast_of(configuration.ip_address_, configuration.prefix_length_));
     }
 
-    minstd::simple_result ipv4_output::send_frame(uint32_t link, const ethernet_frame &frame)
+    ipv4_output::send_result ipv4_output::send_frame(uint32_t link, const ethernet_frame &frame)
     {
-        if (!links_[link].device().transmit(frame))
+        const link_device::transmit_result taken = links_[link].device().transmit(frame);
+
+        if (!taken)
         {
             statistics_.increment(stack_counters::TRANSMIT_FAILURES);
-            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+
+            return minstd::unexpected((taken.result_code() == link_device::transmit_result_code::FULL) ? send_result_code::BUSY : send_result_code::NOT_SENT);
         }
 
         if (frame.ethertype() == ethernet_header::ETHERTYPE_IPV4)
@@ -473,22 +487,22 @@ namespace minimaltcpip
         return {};
     }
 
-    void ipv4_output::send_arp_request(uint32_t link, ipv4_address target)
+    void ipv4_output::send_arp_request(uint32_t link, ipv4_address target, const mac_address &target_hardware)
     {
         const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].device().address(),
                                                          .sender_ip_address_ = links_[link].config_.ip_address_,
-                                                         .target_mac_address_ = mac_address(),
+                                                         .target_mac_address_ = target_hardware,
                                                          .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REQUESTS_SENT);
-        (void)send_frame(link, packet.to_frame());          //  counted there if it fails; ARP retries
+        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
     }
 
     void ipv4_output::start_arp(const route_entry &way, stack_time now, arp_cache::entry_use use)
     {
         if (neighbours_[way.link()].resolve(way.next_hop(), now, use))
         {
-            send_arp_request(way.link(), way.next_hop());
+            send_arp_request(way.link(), way.next_hop(), mac_address());
         }
     }
 
@@ -548,6 +562,7 @@ namespace minimaltcpip
     void ipv4_output::hold(const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner)
     {
         held_datagram &place = (owner == NO_OWNER) ? held_[REPLY_PLACE] : place_for(way);
+        failed_sends failed;
 
         if (place.used_)
         {
@@ -555,7 +570,7 @@ namespace minimaltcpip
 
             if (place.owner_ != owner)
             {
-                listener_.on_send_failed(place.owner_, send_failure::NOT_SENT);
+                failed.add(place.owner_, send_failure::NOT_SENT);
             }
         }
 
@@ -566,48 +581,52 @@ namespace minimaltcpip
         place.expires_ = now + HOLD_TIME;
         place.owner_ = owner;
         place.datagram_ = datagram;
+
+        failed.report(listener_);
     }
 
     //  The hop has just resolved, so each goes straight out, oldest first, unless the MTU shrank while it was held.
 
     void ipv4_output::release(const route_entry &way, stack_time now)
     {
+        failed_sends failed;
+
         for (size_t sent = 0; sent < held_.size(); sent++)
         {
             const held_result oldest = oldest_for(way);
 
             if (!oldest)
             {
-                return;
+                break;
             }
 
             const control_block_id owner = oldest->owner_;
 
             oldest->used_ = false;
 
-            //  Its owner isn't the one sending it now, so it can be told at once.
-
             if (!send(way, oldest->datagram_, now, owner))
             {
-                listener_.on_send_failed(owner, send_failure::NOT_SENT);
+                failed.add(owner, send_failure::NOT_SENT);
             }
         }
+
+        failed.report(listener_);
     }
 
-    void ipv4_output::drop(held_datagram &held, send_failure failure)
+    void ipv4_output::drop(held_datagram &held, send_failure failure, failed_sends &failed)
     {
         held.used_ = false;
         statistics_.increment(stack_counters::HELD_FRAMES_DROPPED);
-        listener_.on_send_failed(held.owner_, failure);
+        failed.add(held.owner_, failure);
     }
 
-    void ipv4_output::drop_held(const route_entry &way, send_failure failure)
+    void ipv4_output::drop_held(const route_entry &way, send_failure failure, failed_sends &failed)
     {
         for (held_datagram &held : held_)
         {
             if (waits_for(held, way))
             {
-                drop(held, failure);
+                drop(held, failure, failed);
             }
         }
     }

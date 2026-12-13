@@ -16,6 +16,13 @@ namespace minimaltcpip
         constexpr uint8_t OPTION_NO_OPERATION = 1;
         constexpr uint8_t OPTION_MSS = 2;
         constexpr uint8_t MSS_OPTION_LENGTH = 4;
+        constexpr uint8_t OPTION_WINDOW_SCALE = 3;
+        constexpr uint8_t WINDOW_SCALE_OPTION_LENGTH = 3;
+        constexpr uint8_t OPTION_SACK_PERMITTED = 4;
+        constexpr uint8_t SACK_PERMITTED_OPTION_LENGTH = 2;
+        constexpr uint8_t OPTION_SACK = 5;
+        constexpr uint8_t SACK_HEADER_LENGTH = 2;
+        constexpr uint8_t SACK_BLOCK_LENGTH = 8;
 
         constexpr uint8_t URG = 0x20;
         constexpr uint8_t ACK = 0x10;
@@ -38,6 +45,25 @@ namespace minimaltcpip
         {
             return static_cast<uint8_t>((control.urg_ ? URG : 0) | (control.ack_ ? ACK : 0) | (control.psh_ ? PSH : 0) | (control.rst_ ? RST : 0) |
                                         (control.syn_ ? SYN : 0) | (control.fin_ ? FIN : 0));
+        }
+
+        //  Of a kind known here, its length is the kind's.
+
+        bool is_option_length(uint8_t kind, size_t length) noexcept
+        {
+            switch (kind)
+            {
+            case OPTION_MSS:
+                return length == MSS_OPTION_LENGTH;
+            case OPTION_WINDOW_SCALE:
+                return length == WINDOW_SCALE_OPTION_LENGTH;
+            case OPTION_SACK_PERMITTED:
+                return length == SACK_PERMITTED_OPTION_LENGTH;
+            case OPTION_SACK:
+                return (length >= SACK_HEADER_LENGTH) && (((length - SACK_HEADER_LENGTH) % SACK_BLOCK_LENGTH) == 0);
+            default:
+                return length >= 2;
+            }
         }
     } // namespace
 
@@ -92,14 +118,27 @@ namespace minimaltcpip
 
             const size_t length = (at + 1 < header_length) ? data[at + 1] : 0;
 
-            if ((length < 2) || (at + length > header_length) || ((kind == OPTION_MSS) && (length != MSS_OPTION_LENGTH)))
+            if (!is_option_length(kind, length) || (at + length > header_length))
             {
                 return minstd::unexpected(parse_result_code::BAD_OPTION);
             }
 
-            if (kind == OPTION_MSS)
+            switch (kind)
             {
+            case OPTION_MSS:
                 segment.mss_ = data.be16(at + 2);
+                break;
+            case OPTION_WINDOW_SCALE:
+                segment.window_shift_ = data[at + 2];
+                break;
+            case OPTION_SACK_PERMITTED:
+                segment.sack_permitted_ = true;
+                break;
+            case OPTION_SACK:
+                segment.sack_ = data.subview(at + SACK_HEADER_LENGTH, length - SACK_HEADER_LENGTH);
+                break;
+            default:
+                break;
             }
 
             at += length;
@@ -115,6 +154,30 @@ namespace minimaltcpip
         segment.payload_ = data.subview(header_length);
 
         return segment;
+    }
+
+    tcp_sack_blocks tcp_segment::sack() const noexcept
+    {
+        tcp_sack_blocks blocks;
+
+        for (size_t at = 0; at < sack_.length(); at += SACK_BLOCK_LENGTH)
+        {
+            blocks.append({.begin_ = tcp_sequence(sack_.be32(at)), .end_ = tcp_sequence(sack_.be32(at + 4))});
+        }
+
+        return blocks;
+    }
+
+    size_t tcp_segment_fields::header_length() const noexcept
+    {
+        if (control_.syn_)
+        {
+            //  Each is padded to a multiple of 4.
+
+            return tcp_segment::HEADER_SIZE + (mss_ ? 4 : 0) + (sack_permitted_ ? 4 : 0) + (window_shift_ ? 4 : 0);
+        }
+
+        return tcp_segment::HEADER_SIZE + ((sack_.size() > 0) ? (2 + SACK_HEADER_LENGTH + sack_.size() * SACK_BLOCK_LENGTH) : 0);
     }
 
     minstd::string_view tcp_segment::to_string(parse_result_code code) noexcept
@@ -139,12 +202,11 @@ namespace minimaltcpip
     }
 
     ipv4_datagram tcp_segment_for(const ipv4_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
-                                  byte_view payload) noexcept
+                                  byte_pieces payload) noexcept
     {
-        const bool with_mss = fields.control_.syn_ && fields.mss_.has_value();
-        const size_t header_length = tcp_segment::HEADER_SIZE + (with_mss ? MSS_OPTION_LENGTH : 0);
+        const size_t header_length = fields.header_length();
 
-        payload = payload.first(ipv4_datagram::MAX_CONTENTS - header_length);
+        payload = payload.cut(ipv4_datagram::MAX_CONTENTS - header_length);
 
         byte_buffer<tcp_segment::MAX_HEADER_SIZE> header;
 
@@ -158,11 +220,41 @@ namespace minimaltcpip
         header.append_be16(0);
         header.append_be16(fields.urgent_pointer_);
 
-        if (with_mss)
+        if (fields.control_.syn_ && fields.mss_)
         {
             header.append(OPTION_MSS);
             header.append(MSS_OPTION_LENGTH);
             header.append_be16(*fields.mss_);
+        }
+
+        if (fields.control_.syn_ && fields.sack_permitted_)
+        {
+            header.append(OPTION_NO_OPERATION);
+            header.append(OPTION_NO_OPERATION);
+            header.append(OPTION_SACK_PERMITTED);
+            header.append(SACK_PERMITTED_OPTION_LENGTH);
+        }
+
+        if (fields.control_.syn_ && fields.window_shift_)
+        {
+            header.append(OPTION_NO_OPERATION);
+            header.append(OPTION_WINDOW_SCALE);
+            header.append(WINDOW_SCALE_OPTION_LENGTH);
+            header.append(*fields.window_shift_);
+        }
+
+        if (!fields.control_.syn_ && (fields.sack_.size() > 0))
+        {
+            header.append(OPTION_NO_OPERATION);
+            header.append(OPTION_NO_OPERATION);
+            header.append(OPTION_SACK);
+            header.append(static_cast<uint8_t>(SACK_HEADER_LENGTH + fields.sack_.size() * SACK_BLOCK_LENGTH));
+
+            for (size_t i = 0; i < fields.sack_.size(); i++)
+            {
+                header.append_be32(fields.sack_[i].begin_.value());
+                header.append_be32(fields.sack_[i].end_.value());
+            }
         }
 
         //  The header is of even length, so the payload's sum carries on from it.

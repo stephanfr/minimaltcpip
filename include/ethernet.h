@@ -132,6 +132,33 @@ namespace minimaltcpip
             }
         }
 
+        //  One built in place, with no addresses yet: append() its payload, then address() it.
+
+        static ethernet_frame unaddressed(uint16_t ethertype) noexcept
+        {
+            return ethernet_frame(ethertype);
+        }
+
+        //  What doesn't fit is cut off.
+
+        void append(const byte_pieces &payload) noexcept
+        {
+            bytes_.append(payload);
+        }
+
+        //  Finishes the frame, or sends it to another address: the addresses, and zeros up to ETHERNET_MIN_FRAME.
+
+        void address(const link_addresses &link) noexcept
+        {
+            bytes_.put(0, link.destination_.bytes());
+            bytes_.put(mac_address::LENGTH, link.source_.bytes());
+
+            if (bytes_.length() < ETHERNET_MIN_FRAME)
+            {
+                bytes_.append_zeros(ETHERNET_MIN_FRAME - bytes_.length());
+            }
+        }
+
         //  A frame as received, cut off at CAPACITY.
 
         explicit ethernet_frame(byte_view received) noexcept
@@ -164,6 +191,12 @@ namespace minimaltcpip
         byte_view payload() const && = delete;
 
     private:
+        explicit ethernet_frame(uint16_t ethertype) noexcept
+        {
+            bytes_.append_zeros(ethernet_header::ETHERTYPE_OFFSET);
+            bytes_.append_be16(ethertype);
+        }
+
         byte_buffer<CAPACITY> bytes_;
     };
 

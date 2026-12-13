@@ -167,13 +167,13 @@ namespace minimaltcpip
     struct ipv4_contents
     {
         byte_view header_;
-        byte_view data_;
+        byte_pieces data_;
     };
 
-    //  An IPv4 datagram to send, without the Ethernet header: built whole, then put in a frame once the next hop's
-    //      hardware address is known.
+    //  An IPv4 datagram to send: built whole in its frame, which is addressed once the next hop's hardware address is
+    //      known.
     //
-    //      send(datagram.to_frame({.source_ = our_mac, .destination_ = next_hop_mac}));
+    //      transmit(datagram.addressed({.source_ = our_mac, .destination_ = next_hop_mac}));
 
     class ipv4_datagram
     {
@@ -188,28 +188,32 @@ namespace minimaltcpip
 
         ipv4_datagram(uint8_t protocol, const ipv4_endpoints &endpoints, uint16_t identification, const ipv4_contents &contents) noexcept;
 
+        //  The frame it is in, valid while the datagram is, or a copy of it.
+
+        const ethernet_frame &addressed(const link_addresses &link) noexcept;
         ethernet_frame to_frame(const link_addresses &link) const noexcept;
 
         byte_view bytes() const & noexcept
         {
-            return bytes_.view();
+            return frame_.payload().first(frame_.payload().be16(LENGTH_OFFSET));      //  a short one's frame is padded
         }
 
         byte_view bytes() const && = delete;
 
         size_t length() const noexcept
         {
-            return bytes_.length();
+            return bytes().length();
         }
 
         ipv4_address destination() const noexcept
         {
-            return ipv4_address(bytes_.view().be32(DESTINATION_OFFSET));
+            return ipv4_address(bytes().be32(DESTINATION_OFFSET));
         }
 
     private:
+        static constexpr size_t LENGTH_OFFSET = 2;
         static constexpr size_t DESTINATION_OFFSET = 16;
 
-        byte_buffer<CAPACITY> bytes_;
+        ethernet_frame frame_;
     };
 } // namespace minimaltcpip

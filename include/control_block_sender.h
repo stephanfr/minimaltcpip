@@ -30,6 +30,7 @@ namespace minimaltcpip
             NO_ROUTE,
             TOO_LONG,
             NOT_SENT,               //  the interface refused it
+            BUSY,                   //  the interface is full for now; only a TCP segment's sender is told it apart
         };
 
         using send_result = minstd::status_result<send_result_code>;
@@ -48,6 +49,8 @@ namespace minimaltcpip
                 return "too long";
             case send_result_code::NOT_SENT:
                 return "not sent";
+            case send_result_code::BUSY:
+                return "busy";
             }
 
             return "unknown";
@@ -59,7 +62,7 @@ namespace minimaltcpip
 
         //  From 'addresses.source_', which must be one of the stack's: a connection's segments always come from its address.
 
-        virtual send_result send_tcp( const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload ) = 0;
+        virtual send_result send_tcp( const ipv4_endpoints &addresses, const tcp_segment_fields &fields, const byte_pieces &payload ) = 0;
 
     protected:
         ~control_block_sender() = default;

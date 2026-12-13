@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <optional>
 #include <result>
 #include <string_view>
@@ -76,6 +77,60 @@ namespace minimaltcpip
         uint32_t value_ = 0;
     };
 
+    //  Sequence numbers from begin_ up to, but not including, end_.
+
+    struct tcp_sequence_range
+    {
+        tcp_sequence begin_;
+        tcp_sequence end_;
+
+        constexpr bool operator==(const tcp_sequence_range &) const noexcept = default;
+    };
+
+    //  What an ACK reports was received past a gap (RFC 2018), the most recent first.  One more than fit is dropped.
+
+    class tcp_sack_blocks
+    {
+    public:
+        static constexpr size_t MAX_BLOCKS = 4;             //  that the option space of a header holds
+
+        size_t size() const noexcept
+        {
+            return count_;
+        }
+
+        const tcp_sequence_range &operator[](size_t index) const noexcept
+        {
+            return blocks_[index];
+        }
+
+        void append(const tcp_sequence_range &block) noexcept
+        {
+            if (count_ < MAX_BLOCKS)
+            {
+                blocks_[count_++] = block;
+            }
+        }
+
+    private:
+        minstd::array<tcp_sequence_range, MAX_BLOCKS> blocks_;
+        size_t count_ = 0;
+    };
+
+    //  The least that fits a window in the header's 16 bits (RFC 7323 2.2).
+
+    constexpr uint8_t tcp_window_shift_for(size_t window) noexcept
+    {
+        uint8_t shift = 0;
+
+        while ((window >> shift) > UINT16_MAX)
+        {
+            shift++;
+        }
+
+        return shift;
+    }
+
     //  The control bits, in the order they are on the wire.  Name the ones set: {.ack_ = true, .rst_ = true}.
 
     struct tcp_control
@@ -131,13 +186,13 @@ namespace minimaltcpip
             TOO_SHORT,
             BAD_HEADER_LENGTH, //  the data offset is under 5 words, or runs past the packet
             BAD_CHECKSUM,
-            BAD_OPTION,        //  an option's length is under 2 or runs past the header, or an MSS option's isn't 4
+            BAD_OPTION,        //  an option's length is under 2, runs past the header, or isn't its kind's
         };
 
         using parse_result = minstd::value_result<parse_result_code, tcp_segment>;
 
-        //  The segment an IPv4 packet carries; its checksum covers the packet's addresses.  Options other than the MSS are
-        //      skipped (RFC 9293 3.1).
+        //  The segment an IPv4 packet carries; its checksum covers the packet's addresses.  Options it doesn't know
+        //      are skipped (RFC 9293 3.1).
 
         static parse_result parse(const ipv4_header &packet) noexcept;
 
@@ -187,6 +242,22 @@ namespace minimaltcpip
             return mss_;
         }
 
+        //  Empty unless it carried a window scale option (RFC 7323 2.2), which means something only on a SYN.
+
+        const minstd::optional<uint8_t> &window_shift() const noexcept
+        {
+            return window_shift_;
+        }
+
+        //  On a SYN, the peer can take selective acknowledgments.
+
+        bool sack_permitted() const noexcept
+        {
+            return sack_permitted_;
+        }
+
+        tcp_sack_blocks sack() const noexcept;
+
         byte_view payload() const noexcept
         {
             return payload_;
@@ -210,6 +281,9 @@ namespace minimaltcpip
         uint16_t window_ = 0;
         uint16_t urgent_pointer_ = 0;
         minstd::optional<uint16_t> mss_;
+        minstd::optional<uint8_t> window_shift_;
+        bool sack_permitted_ = false;
+        byte_view sack_;                    //  the option's blocks, as they arrived
         byte_view payload_;
     };
 
@@ -223,7 +297,14 @@ namespace minimaltcpip
         tcp_control control_;
         uint16_t window_ = 0;
         uint16_t urgent_pointer_ = 0;
-        minstd::optional<uint16_t> mss_;    //  sent only on a SYN (RFC 9293 3.7.1)
+        minstd::optional<uint16_t> mss_;    //  this and the next two are sent only on a SYN
+        minstd::optional<uint8_t> window_shift_;
+        bool sack_permitted_ = false;
+        tcp_sack_blocks sack_;              //  never sent on a SYN
+
+        //  The options take their room from the payload's (RFC 9293 3.7.1).
+
+        size_t header_length() const noexcept;
     };
 
     //  A TCP segment in an IPv4 datagram, its checksum computed over 'endpoints'.  A payload past what fits is cut off.
@@ -232,5 +313,5 @@ namespace minimaltcpip
     //                                                  {.ports_ = ports, .sequence_ = next, .control_ = {.rst_ = true}}, byte_view());
 
     ipv4_datagram tcp_segment_for(const ipv4_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
-                                  byte_view payload) noexcept;
+                                  byte_pieces payload) noexcept;
 } // namespace minimaltcpip

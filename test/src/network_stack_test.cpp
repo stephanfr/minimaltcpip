@@ -227,11 +227,15 @@ namespace
         return message ? minstd::optional<icmp_message>(*message) : minstd::nullopt;
     }
 
+    //  Checks the lock-free progress() agrees.
+
     AddressState StatusOf(const binding &bound)
     {
         const binding::address_status_result status = bound.address_status();
 
         CHECK_TRUE(status.has_value());
+        CHECK_TRUE(bound.progress().bound_);
+        CHECK_EQUAL(static_cast<int>(*status), static_cast<int>(bound.progress().address_));
         return *status;
     }
 
@@ -268,6 +272,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
     };
 
@@ -294,6 +299,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         //  Answers the stack's ARP request for 'address' as 'mac'.
@@ -351,6 +357,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
     };
 
@@ -365,6 +372,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
     };
 
@@ -393,6 +401,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         void FeedDatagram(udp_port port)
@@ -426,6 +435,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         void Feed(const arp_addresses &addresses, stack_time now, uint16_t operation = arp_packet_test_access::REQUEST)
@@ -541,9 +551,9 @@ namespace
                               counter_change{Counter::ARP_RECEIVED, 2});
     }
 
-    TEST(NetworkStackCompletionTests, TheCounterMovesEvenWhenTheQueueIsFull)
+    TEST(NetworkStackCompletionTests, TheCounterMovesWithEveryCompletion)
     {
-        for (uint32_t i = 0; i < 2 * network_stack_limits::COMPLETION_CAPACITY; i++)
+        for (uint32_t i = 0; i < 2 * network_stack_limits::MAX_CONTROL_BLOCKS; i++)
         {
             const uint32_t before = stack.completions();
             lookup resolving = Started(stack.start_lookup("a..b", now));
@@ -553,9 +563,6 @@ namespace
             resolving.close();
             CHECK_EQUAL(before + 1, stack.completions());
         }
-
-        CHECK_EQUAL(static_cast<int>(network_stack::take_completion_result_code::OVERFLOWED),
-                    static_cast<int>(stack.take_completion().result_code()));
     }
 
     TEST(NetworkStackCompletionTests, AnEchoSettlesOnce)
@@ -602,40 +609,51 @@ namespace
         FeedDatagram(udp_port(5000));
         check_no_completions(stack);
 
-        //  Each read that leaves some behind says so again.
+        //  Until a receive leaves the queue empty, more datagrams say nothing: the receiver is still reading.
+
+        CHECK_TRUE(socket.receive().has_value());
+        FeedDatagram(udp_port(5000));
+        check_no_completions(stack);
 
         for (uint32_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH; i++)
         {
             CHECK_TRUE(socket.receive().has_value());
+            check_no_completions(stack);
         }
 
-        CHECK_EQUAL(network_stack_test_access::UDP_QUEUE_DEPTH - 1, take_completions(stack).size());
+        FeedDatagram(udp_port(5000));
+        check_only_completion(stack, socket.id(), completion_event::RECEIVED);
+        CHECK_TRUE(socket.receive().has_value());
+        CHECK_EQUAL(static_cast<int>(receive_udp_result_code::EMPTY), static_cast<int>(socket.receive().result_code()));
 
         FeedDatagram(udp_port(5000));
         check_only_completion(stack, socket.id(), completion_event::RECEIVED);
     }
 
-    TEST(NetworkStackCompletionTests, ReadingOneDatagramPerCompletionReadsThemAll)
+    TEST(NetworkStackCompletionTests, ReceivingUntilEmptyOnEachCompletionReadsThemAll)
     {
         udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         uint32_t read = 0;
 
-        FeedDatagram(udp_port(5000));
-        FeedDatagram(udp_port(5000));
-
-        for (completion_log log = take_completions(stack); log.size() > 0; log = take_completions(stack))
+        for (uint32_t round = 0; round < 3; round++)
         {
-            for (size_t i = 0; i < log.size(); i++)
+            FeedDatagram(udp_port(5000));
+            FeedDatagram(udp_port(5000));
+
+            const completion_log log = take_completions(stack);
+
+            CHECK_EQUAL(1, log.size());
+            CHECK_TRUE(log[0].which_ == socket.id());
+            CHECK_TRUE(log[0].events_ == completion_events().add(completion_event::RECEIVED));
+
+            for (udp_socket::receive_result received = socket.receive(); received; received = socket.receive())
             {
-                CHECK_TRUE(log[i].which_ == socket.id());
-                CHECK_EQUAL(static_cast<int>(completion_event::RECEIVED), static_cast<int>(log[i].event_));
-                CHECK_TRUE(socket.receive().has_value());
                 read++;
             }
         }
 
-        CHECK_EQUAL(2U, read);
-        CHECK_FALSE(socket.receive().has_value());
+        CHECK_EQUAL(6U, read);
+        check_no_completions(stack);
     }
 
     TEST(NetworkStackCompletionTests, ASocketReportsEachError)
@@ -800,6 +818,19 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::OUT_OF_MEMORY), static_cast<int>(created.result_code()));
         CHECK_EQUAL(0U, resource.returned_);
+    }
+
+    //  As a caller built with other limits than the library would: nothing is allocated.
+
+    TEST(NetworkStackConfigurationTests, ACallerBuiltWithOtherLimitsGetsNoStack)
+    {
+        CountingResource resource;
+
+        const network_stack::create_result created = network_stack::create(resource, test_key(), network_stack_limits::SIGNATURE + 1);
+
+        CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::LIMITS_DIFFER), static_cast<int>(created.result_code()));
+        CHECK_EQUAL(0U, resource.given_);
+        CHECK_TRUE(network_stack::to_string(network_stack::create_result_code::LIMITS_DIFFER) == minstd::string_view("limits differ"));
     }
 
     TEST(NetworkStackConfigurationTests, EachRefusalNamesItsReason)
@@ -971,6 +1002,7 @@ namespace
         echo slot = Started(stack.start_echo(PEER, {.sequence_ = 1, .payload_length_ = 56}, ECHO_TIMEOUT, now));
 
         CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.status().state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(slot.state()));
         CHECK_EQUAL(1U, nic.Pending());
         CHECK_EQUAL(1U, Count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(ETHERNET_MIN_FRAME, nic.frames[0].length());
@@ -995,6 +1027,7 @@ namespace
         const network_stack::echo_status status = slot.status();
 
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(status.state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(slot.state()));
         CHECK_EQUAL(PEER.value(), status.responder_.value());
         CHECK_EQUAL(3ms, status.answered_ - status.sent_);
         check_only_completion(stack, slot.id(), completion_event::SETTLED);
@@ -1003,6 +1036,7 @@ namespace
 
         slot.close();
         CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(slot.status().state_));
+        CHECK_EQUAL(static_cast<int>(EchoState::CLOSED), static_cast<int>(slot.state()));
     }
 
     TEST(NetworkStackTests, ResolvedNeighboursAreNotAskedAgain)
@@ -1833,8 +1867,8 @@ namespace
         const completion_log completed = take_completions(stack);
 
         CHECK_EQUAL(2, completed.size());
-        CHECK_TRUE(completed[0] == (completion{.which_ = held.id(), .event_ = completion_event::SETTLED}));
-        CHECK_TRUE(completed[1] == (completion{.which_ = bound->id(), .event_ = completion_event::ADDRESS_CHANGED}));
+        CHECK_TRUE(completed.contains(held.id(), completion_event::SETTLED));
+        CHECK_TRUE(completed.contains(bound->id(), completion_event::ADDRESS_CHANGED));
 
         for (uint32_t poll = 0; (poll < 10) && !Configured(); poll++)
         {
@@ -2091,6 +2125,7 @@ namespace
         {
             CHECK_EQUAL(0, Owners());
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         uint32_t Owners()
@@ -2192,6 +2227,39 @@ namespace
         CHECK_EQUAL(1, Owners());
     }
 
+    TEST(BindingOwnerTests, ABindingReadsUnboundByItsIdOnceClosedReleasedOrReplaced)
+    {
+        binding closed = Started(stack.bind(nic, configuration, At(0)));
+        const control_block_id closed_id = closed.id();
+
+        CHECK_TRUE(stack.binding_progress_of(closed_id).bound_);
+        CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(stack.binding_progress_of(closed_id).address_));
+
+        closed.close();
+        CHECK_FALSE(stack.binding_progress_of(closed_id).bound_);
+        CHECK_FALSE(closed.progress().bound_);
+
+        binding released = Started(stack.bind(nic, configuration, At(0)));
+        const control_block_id released_id = released.id();
+
+        CHECK_TRUE(released.begin_release(At(0)).has_value());
+        CHECK_FALSE(stack.binding_progress_of(released_id).bound_);
+        CHECK_FALSE(released.progress().bound_);
+
+        //  The same slot bound again is another binding.
+
+        const binding again = Started(stack.bind(nic, configuration, At(0)));
+
+        CHECK_EQUAL(released_id.slot_, again.id().slot_);
+        CHECK_FALSE(stack.binding_progress_of(released_id).bound_);
+        CHECK_TRUE(again.progress().bound_);
+
+        binding moved = minstd::move(released);
+
+        CHECK_FALSE(released.progress().bound_);
+        CHECK_FALSE(moved.progress().bound_);
+    }
+
     TEST(BindingOwnerTests, OnlyADhcpBindingHasAClient)
     {
         const binding fixed = Started(stack.bind(nic, configuration, At(0)));
@@ -2243,6 +2311,7 @@ namespace
         void teardown() override
         {
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         void BindBoth(ipv4_address second_gateway)

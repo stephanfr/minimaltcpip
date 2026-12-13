@@ -122,6 +122,54 @@ namespace minimaltcpip
         size_t length_ = 0;
     };
 
+    //  Bytes in two places, the second after the first, as what a ring holds is where it wraps.  They are still someone
+    //      else's.
+
+    class byte_pieces
+    {
+    public:
+        constexpr byte_pieces() noexcept = default;
+
+        constexpr byte_pieces(byte_view first, byte_view second = byte_view()) noexcept
+            : first_(first),
+              second_(second)
+        {
+        }
+
+        constexpr byte_view first() const noexcept
+        {
+            return first_;
+        }
+
+        constexpr byte_view second() const noexcept
+        {
+            return second_;
+        }
+
+        constexpr size_t length() const noexcept
+        {
+            return first_.length() + second_.length();
+        }
+
+        constexpr bool empty() const noexcept
+        {
+            return length() == 0;
+        }
+
+        //  At most the first 'length' bytes.
+
+        constexpr byte_pieces cut(size_t length) const noexcept
+        {
+            const byte_view first = first_.first(length);
+
+            return byte_pieces(first, second_.first(length - first.length()));
+        }
+
+    private:
+        byte_view first_;
+        byte_view second_;
+    };
+
     //  Up to CAPACITY bytes of its own, written in order.  What doesn't fit is cut off, so nothing is written past the
     //      storage, and only what was written can be read.
     //
@@ -214,6 +262,12 @@ namespace minimaltcpip
             }
         }
 
+        void append(const byte_pieces &bytes) noexcept
+        {
+            append(bytes.first());
+            append(bytes.second());
+        }
+
         void append_zeros(size_t count) noexcept
         {
             count = (count < remaining()) ? count : remaining();
@@ -278,6 +332,25 @@ namespace minimaltcpip
         }
 
         return sum;
+    }
+
+    //  The same for both pieces, whatever the first's length: after an odd one, each byte of the second is the other half
+    //      of its 16-bit word, which swaps the bytes of its sum (RFC 1071 2 (B)).
+
+    inline uint32_t checksum_add(uint32_t sum, const byte_pieces &bytes) noexcept
+    {
+        sum = checksum_add(sum, bytes.first());
+
+        if ((bytes.first().length() % 2) == 0)
+        {
+            return checksum_add(sum, bytes.second());
+        }
+
+        uint32_t second = checksum_add(0, bytes.second());
+
+        second = (second & 0xFFFF) + (second >> 16);
+
+        return sum + (((second & 0xFF) << 8) | (second >> 8));
     }
 
     //  The checksum to store, from a sum.  Over data that holds its own correct checksum, this is 0.

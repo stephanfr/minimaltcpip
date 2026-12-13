@@ -30,6 +30,14 @@ namespace minimaltcpip
         entries_[chosen] = entry;
     }
 
+    void tcp_time_wait_table::remove(const tcp_endpoints &endpoints) noexcept
+    {
+        if (const slot_result slot = slot_for(endpoints))
+        {
+            slot->reset();
+        }
+    }
+
     tcp_time_wait_table::find_result tcp_time_wait_table::find(const tcp_endpoints &endpoints) const noexcept
     {
         for (const minstd::optional<tcp_time_wait_entry> &slot : entries_)
@@ -67,8 +75,6 @@ namespace minimaltcpip
 
         if (control.syn_ && !control.ack_ && (segment.sequence() > entry.rcv_nxt_))
         {
-            slot->reset();
-
             return tcp_time_wait_answer::REOPEN;
         }
 

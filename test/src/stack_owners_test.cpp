@@ -28,6 +28,21 @@ namespace
 
     uint32_t failures_reported = 0;
 
+    //  Answers as told, counting the times it is asked.
+
+    class switchable_check : public serialization_check
+    {
+    public:
+        bool held() const override
+        {
+            asked_++;
+            return held_;
+        }
+
+        bool held_ = true;
+        mutable uint32_t asked_ = 0;
+    };
+
     void CountFailure(const char *, const char *, const char *, int)
     {
         failures_reported++;
@@ -44,6 +59,7 @@ namespace
         {
             CHECK_EQUAL(0, network_stack_test_access::owners(stack));
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
+            CHECK_TRUE(network_stack_test_access::published_states_agree(stack));
         }
 
         //  Opening it again closes it again at once.
@@ -186,6 +202,93 @@ namespace
         CHECK_EQUAL(1, Owners());
     }
 
+    //  localhost settles before start_lookup() returns the owner, and the owner still hears of it.
+
+    TEST(StackOwnerTests, AnOwnerIsSignalledWhatItsControlBlockCompleted)
+    {
+        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
+        const signalled_owners signalled = stack.take_signalled();
+
+        CHECK_EQUAL(1, resolved.completions());
+        CHECK_TRUE(signalled.contains(resolved.signal_index()));
+        CHECK_TRUE(resolved.take_events() == completion_events().add(completion_event::SETTLED));
+        CHECK_TRUE(resolved.take_events().empty());
+        CHECK_TRUE(stack.take_signalled().empty());
+        CHECK_EQUAL(1, resolved.completions());
+    }
+
+    TEST(StackOwnerTests, EachOpenOwnerHasASignalIndexOfItsOwn)
+    {
+        constexpr uint32_t SOCKETS = network_stack_test_access::MAX_UDP_SOCKETS;
+        constexpr uint32_t LOOKUPS = network_stack_test_access::MAX_LOOKUPS;
+
+        minstd::array<minstd::optional<udp_socket>, SOCKETS> sockets;
+        minstd::array<minstd::optional<lookup>, LOOKUPS> lookups;
+        minstd::array<uint32_t, SOCKETS + LOOKUPS> indexes{};
+
+        for (uint32_t i = 0; i < SOCKETS; i++)
+        {
+            sockets[i].emplace(Started(stack.open_udp(udp_port(static_cast<uint16_t>(5000 + i)))));
+            indexes[i] = sockets[i]->signal_index();
+        }
+
+        for (uint32_t i = 0; i < LOOKUPS; i++)
+        {
+            lookups[i].emplace(Started(stack.start_lookup("localhost", At(0))));
+            indexes[SOCKETS + i] = lookups[i]->signal_index();
+        }
+
+        for (uint32_t i = 0; i < indexes.size(); i++)
+        {
+            CHECK_TRUE(indexes[i] < network_stack::MAX_OWNERS);
+
+            for (uint32_t j = i + 1; j < indexes.size(); j++)
+            {
+                CHECK_TRUE(indexes[i] != indexes[j]);
+            }
+        }
+    }
+
+    TEST(StackOwnerTests, ALookupsStateReadsWithoutTheLockAsItsStatusDoes)
+    {
+        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
+        const lookup refused = Started(stack.start_lookup("a..b", At(0)));
+
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(resolved.state()));
+        CHECK_EQUAL(static_cast<int>(LookupState::BAD_NAME), static_cast<int>(refused.state()));
+
+        lookup moved = minstd::move(resolved);
+
+        CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(resolved.state()));
+        CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(moved.state()));
+
+        moved.close();
+        CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(moved.state()));
+    }
+
+    TEST(StackOwnerTests, AClosedOwnerHasNoCompletionsOrEvents)
+    {
+        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
+
+        resolved.close();
+
+        CHECK_EQUAL(0, resolved.completions());
+        CHECK_TRUE(resolved.take_events().empty());
+    }
+
+    TEST(StackOwnerTests, AMovedOwnerKeepsItsSignals)
+    {
+        lookup first = Started(stack.start_lookup("localhost", At(0)));
+        const uint32_t index = first.signal_index();
+        lookup second = minstd::move(first);
+
+        CHECK_EQUAL(index, second.signal_index());
+        CHECK_EQUAL(1, second.completions());
+        CHECK_EQUAL(0, first.completions());
+        CHECK_TRUE(first.take_events().empty());
+        CHECK_TRUE(second.take_events().contains(completion_event::SETTLED));
+    }
+
     TEST(StackOwnerTests, DestroyingAStackWithAnOwnerOpenIsAContractViolation)
     {
         const minstd::failure_hook_type previous = minstd::set_failure_hook(CountFailure);
@@ -209,6 +312,52 @@ namespace
         }
 
         CHECK_EQUAL(1, failures_reported);
+
+        (void)minstd::set_failure_hook(previous);
+    }
+
+    TEST(StackOwnerTests, ACallWithoutTheLockIsAContractViolation)
+    {
+        const minstd::failure_hook_type previous = minstd::set_failure_hook(CountFailure);
+        switchable_check check;
+
+        failures_reported = 0;
+        stack.set_serialization_check(check);
+
+        {
+            udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+
+            (void)socket.send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view(), At(0));
+            stack.poll(At(0));
+            CHECK_EQUAL(0, failures_reported);
+            CHECK_TRUE(check.asked_ >= 3);
+
+            check.held_ = false;
+
+            (void)stack.next_deadline();
+            (void)socket.send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view(), At(0));
+            CHECK_EQUAL(2, failures_reported);
+
+            //  The lock-free reads never ask.
+
+            const uint32_t asked = check.asked_;
+
+            (void)stack.completions();
+            (void)stack.take_signalled();
+            (void)stack.count(stack_counters::UDP_RECEIVED);
+            (void)socket.completions();
+            (void)socket.take_events();
+            (void)socket.receive();
+            (void)socket.take_error();
+            CHECK_EQUAL(asked, check.asked_);
+
+            check.held_ = true;
+        }
+
+        stack.clear_serialization_check();
+        check.held_ = false;
+        stack.poll(At(0));
+        CHECK_EQUAL(2, failures_reported);
 
         (void)minstd::set_failure_hook(previous);
     }

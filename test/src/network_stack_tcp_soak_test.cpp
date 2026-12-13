@@ -337,7 +337,7 @@ namespace
             }
 
             Write(now);
-            Read(now);
+            Read();
         }
 
         bool Finished() const
@@ -376,7 +376,7 @@ namespace
                     bytes.append(StreamByte(salt_, sent_ + i));
                 }
 
-                const tcp_connection::send_result taken = connection_->send(bytes.view(), now);
+                const tcp_connection::send_result taken = connection_->send(bytes.view());
 
                 if (!taken)
                 {
@@ -399,11 +399,11 @@ namespace
             }
         }
 
-        void Read(stack_time now)
+        void Read()
         {
             for (;;)
             {
-                const tcp_connection::receive_result bytes = connection_->receive(now);
+                const tcp_connection::receive_result bytes = connection_->receive();
 
                 if (!bytes)
                 {
@@ -422,9 +422,9 @@ namespace
 
                 for (size_t i = 0; i < bytes->length(); i++)
                 {
-                    if (bytes->view()[i] != StreamByte(peer_salt_, received_ + i))
+                    if ((*bytes)[i] != StreamByte(peer_salt_, received_ + i))
                     {
-                        CHECK_EQUAL(StreamByte(peer_salt_, received_ + i), bytes->view()[i]);
+                        CHECK_EQUAL(StreamByte(peer_salt_, received_ + i), (*bytes)[i]);
                         return;
                     }
                 }
@@ -447,13 +447,6 @@ namespace
             configuration.prefix_length_ = 24;
 
             return configuration;
-        }
-
-        static void Drain(network_stack &stack)
-        {
-            while (stack.take_completion())
-            {
-            }
         }
 
         //  A megabyte each way over a link that 'seed' makes lossy, both ends then shutting down, with no reset and
@@ -505,8 +498,6 @@ namespace
 
                 client_end.Run(now);
                 server_end.Run(now);
-                Drain(client);
-                Drain(server);
 
                 link.Carry(client_interface, true, now);
                 link.Carry(server_interface, false, now);

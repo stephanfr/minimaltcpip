@@ -81,7 +81,34 @@ namespace
         CheckEmpty();
     }
 
-    TEST(UdpSocketBlockTests, ReceivedIsReportedOnlyWhenTheQueueWasEmpty)
+    TEST(UdpSocketBlockTests, ADatagramBeingReadStaysWholeWhileTheQueueFillsBehindIt)
+    {
+        Input(0);
+
+        const udp_socket_block::receive_result held = socket.receive();
+
+        CHECK_TRUE(held.has_value());
+
+        for (uint8_t i = 1; i <= udp_socket_block::QUEUE_DEPTH; i++)
+        {
+            check_step(Input(i), delivery::ACCEPTED, (i == 1) ? minstd::optional<completion_event>(completion_event::RECEIVED) : minstd::nullopt);
+        }
+
+        check_step(Input(99), delivery::ACCEPTED, minstd::nullopt, Counter::UDP_QUEUE_DROPS);
+
+        const minstd::array<uint8_t, 3> expected = {0, 0, 0};
+
+        CHECK_TRUE(held->payload_.view() == byte_view(expected));
+
+        for (uint8_t i = 1; i <= udp_socket_block::QUEUE_DEPTH; i++)
+        {
+            CheckReceives(i);
+        }
+
+        CheckEmpty();
+    }
+
+    TEST(UdpSocketBlockTests, ReceivedIsReportedOnlyOnceAReceiveFoundOrLeftTheQueueEmpty)
     {
         check_step(Input(1), delivery::ACCEPTED, completion_event::RECEIVED);
         check_step(Input(2), delivery::ACCEPTED, minstd::nullopt);
@@ -95,6 +122,11 @@ namespace
         CheckEmpty();
 
         check_step(Input(4), delivery::ACCEPTED, completion_event::RECEIVED);
+
+        //  Taking the last one is enough, without a receive that finds nothing.
+
+        CheckReceives(4);
+        check_step(Input(5), delivery::ACCEPTED, completion_event::RECEIVED);
     }
 
     TEST(UdpSocketBlockTests, KeepsItsOrderAsTheQueueWraps)

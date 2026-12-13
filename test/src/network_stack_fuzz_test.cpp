@@ -908,11 +908,11 @@ namespace
                 {
                     const minstd::array<uint8_t, 3000> bytes = {};
 
-                    (void)connection.send(byte_view(bytes).first(dice_.Below(bytes.size() + 1)), now_);
+                    (void)connection.send(byte_view(bytes).first(dice_.Below(bytes.size() + 1)));
                 }
                 else
                 {
-                    for (tcp_connection::receive_result read = connection.receive(now_); read; read = connection.receive(now_))
+                    for (tcp_connection::receive_result read = connection.receive(); read; read = connection.receive())
                     {
                         reached_.tcp_bytes_read_ += read->length();
                     }
@@ -1040,20 +1040,12 @@ namespace
             }
         }
 
-        //  Takes every completion, then reads the socket as a program would: each datagram, a quarter of them answered, and
+        //  Takes the signals, then reads the socket as a program would: each datagram, a quarter of them answered, and
         //      each error.
 
         void Collect()
         {
-            for (;;)
-            {
-                const network_stack::take_completion_result done = stack_.take_completion();
-
-                if (!done && (done.result_code() == network_stack::take_completion_result_code::EMPTY))
-                {
-                    break;
-                }
-            }
+            (void)stack_.take_signalled();
 
             for (;;)
             {

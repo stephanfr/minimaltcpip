@@ -77,24 +77,27 @@ namespace minimaltcpip
 
     ipv4_datagram::ipv4_datagram(uint8_t protocol, const ipv4_endpoints &endpoints, uint16_t identification,
                                  const ipv4_contents &contents) noexcept
+        : frame_(ethernet_frame::unaddressed(ethernet_header::ETHERTYPE_IPV4))
     {
-        const byte_view header = contents.header_.first(MAX_CONTENTS);
-        const byte_view data = contents.data_.first(MAX_CONTENTS - header.length());
+        const byte_view contents_header = contents.header_.first(MAX_CONTENTS);
+        const byte_pieces data = contents.data_.cut(MAX_CONTENTS - contents_header.length());
+        byte_buffer<ipv4_header::SIZE> header;
 
-        bytes_.append(0x45);
-        bytes_.append(0);
-        bytes_.append_be16(static_cast<uint16_t>(ipv4_header::SIZE + header.length() + data.length()));
-        bytes_.append_be16(identification);
-        bytes_.append_be16(DONT_FRAGMENT);
-        bytes_.append(ipv4_header::DEFAULT_TTL);
-        bytes_.append(protocol);
-        bytes_.append_be16(0);
-        bytes_.append_be32(endpoints.source_.value());
-        bytes_.append_be32(endpoints.destination_.value());
-        bytes_.put_be16(10, internet_checksum(bytes_.view()));
+        header.append(0x45);
+        header.append(0);
+        header.append_be16(static_cast<uint16_t>(ipv4_header::SIZE + contents_header.length() + data.length()));
+        header.append_be16(identification);
+        header.append_be16(DONT_FRAGMENT);
+        header.append(ipv4_header::DEFAULT_TTL);
+        header.append(protocol);
+        header.append_be16(0);
+        header.append_be32(endpoints.source_.value());
+        header.append_be32(endpoints.destination_.value());
+        header.put_be16(10, internet_checksum(header.view()));
 
-        bytes_.append(header);
-        bytes_.append(data);
+        frame_.append(header.view());
+        frame_.append(contents_header);
+        frame_.append(data);
     }
 
     uint32_t ipv4_pseudo_header_sum(const ipv4_endpoints &endpoints, uint8_t protocol, size_t length) noexcept
@@ -108,6 +111,13 @@ namespace minimaltcpip
         pseudo.append_be16(static_cast<uint16_t>(length));
 
         return checksum_add(0, pseudo.view());
+    }
+
+    const ethernet_frame &ipv4_datagram::addressed(const link_addresses &link) noexcept
+    {
+        frame_.address(link);
+
+        return frame_;
     }
 
     ethernet_frame ipv4_datagram::to_frame(const link_addresses &link) const noexcept

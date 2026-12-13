@@ -16,6 +16,7 @@
 #include "network_interface.h"
 #include "network_stack.h"
 #include "network_stack_limits.h"
+#include "shared_stack.h"
 #include "stack_counters.h"
 #include "stack_key.h"
 #include "stack_time.h"
@@ -30,6 +31,7 @@
 //  What the stack's calls take, return and report
 
 #include "address_claim.h"
+#include "completion_signals.h"
 #include "control_block.h"
 #include "dhcp.h"
 #include "dns.h"

@@ -422,9 +422,9 @@ namespace
 
                 for (size_t i = 0; i < bytes->length(); i++)
                 {
-                    if (bytes->view()[i] != StreamByte(peer_salt_, received_ + i))
+                    if ((*bytes)[i] != StreamByte(peer_salt_, received_ + i))
                     {
-                        CHECK_EQUAL(StreamByte(peer_salt_, received_ + i), bytes->view()[i]);
+                        CHECK_EQUAL(StreamByte(peer_salt_, received_ + i), (*bytes)[i]);
                         return;
                     }
                 }

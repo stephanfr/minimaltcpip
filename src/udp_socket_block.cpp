@@ -8,9 +8,10 @@ namespace minimaltcpip
 {
     step udp_socket_block::on_input(const udp_input &input, control_block_sender &)
     {
-        const ring_queue<received_datagram, QUEUE_DEPTH>::claim_result queued = queue_.claim_back();
+        const size_t waiting_already = queue_.size() - __atomic_load_n(&reading_, __ATOMIC_SEQ_CST);
+        const ring_queue<received_datagram, QUEUE_DEPTH + 1>::claim_result queued = queue_.claim_back();
 
-        if (!queued)
+        if (!queued || (waiting_already >= QUEUE_DEPTH))
         {
             return {.counts_ = counter_set().add(stack_counters::UDP_QUEUE_DROPS)};
         }
@@ -51,19 +52,28 @@ namespace minimaltcpip
 
     udp_socket_block::receive_result udp_socket_block::receive() noexcept
     {
-        receive_result received = take();
+        //  Cleared first, so the stack never counts fewer waiting than there are.
 
-        if (queue_.empty())
+        if (__atomic_exchange_n(&reading_, 0U, __ATOMIC_SEQ_CST) != 0)
         {
-            __atomic_store_n(&receiver_waiting_, 1U, __ATOMIC_SEQ_CST);
-
-            if (!received)
-            {
-                received = take();
-            }
+            (void)queue_.pop_front();         //  can't fail: it was found, and only this takes
         }
 
-        return received;
+        if (queue_.size() <= 1)
+        {
+            __atomic_store_n(&receiver_waiting_, 1U, __ATOMIC_SEQ_CST);
+        }
+
+        const ring_queue<received_datagram, QUEUE_DEPTH + 1>::front_result oldest = queue_.front();
+
+        if (!oldest)
+        {
+            return minstd::unexpected(receive_udp_result_code::EMPTY);
+        }
+
+        __atomic_store_n(&reading_, 1U, __ATOMIC_SEQ_CST);
+
+        return *oldest;
     }
 
     udp_socket_block::error_result udp_socket_block::take_error() noexcept
@@ -76,21 +86,5 @@ namespace minimaltcpip
         }
 
         return *error;
-    }
-
-    udp_socket_block::receive_result udp_socket_block::take() noexcept
-    {
-        const ring_queue<received_datagram, QUEUE_DEPTH>::front_result oldest = queue_.front();
-
-        if (!oldest)
-        {
-            return minstd::unexpected(receive_udp_result_code::EMPTY);
-        }
-
-        const receive_result received = *oldest;
-
-        (void)queue_.pop_front();         //  can't fail: front() found it, and only this takes
-
-        return received;
     }
 } // namespace minimaltcpip

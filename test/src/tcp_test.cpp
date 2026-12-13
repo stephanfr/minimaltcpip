@@ -210,6 +210,56 @@ namespace
         CHECK_FALSE(Parse(ack)->mss().has_value());
     }
 
+    TEST(TcpSegmentTests, ScalingAndSackAreOfferedOnlyOnASyn)
+    {
+        const tcp_segment_fields syn = {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460, .window_shift_ = 3, .sack_permitted_ = true};
+        const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, syn, byte_view(DATA));
+        const byte_view options = datagram.bytes().subview(ipv4_header::SIZE + tcp_segment::HEADER_SIZE, 12);
+        const uint8_t expected[] = {2, 4, 0x05, 0xB4, 1, 1, 4, 2, 1, 3, 3, 3};
+        const tcp_segment::parse_result parsed = Parse(datagram);
+
+        CHECK_TRUE(options == byte_view(expected));
+        CHECK_EQUAL(tcp_segment::HEADER_SIZE + sizeof(expected), syn.header_length());
+        CHECK_EQUAL(3, *parsed->window_shift());
+        CHECK_TRUE(parsed->sack_permitted());
+        CHECK_TRUE(parsed->payload() == byte_view(DATA));
+
+        tcp_segment_fields ack = syn;
+
+        ack.control_ = {.ack_ = true};
+
+        const ipv4_datagram plain = tcp_segment_for(PEER_TO_HOST, 1, ack, {});
+
+        CHECK_EQUAL(tcp_segment::HEADER_SIZE, ack.header_length());
+        CHECK_EQUAL(ipv4_header::SIZE + tcp_segment::HEADER_SIZE, plain.length());
+        CHECK_FALSE(Parse(plain)->window_shift().has_value());
+        CHECK_FALSE(Parse(plain)->sack_permitted());
+    }
+
+    TEST(TcpSegmentTests, SackBlocksRoundTripInOrderUpToFour)
+    {
+        tcp_segment_fields fields = {.ports_ = PORTS, .control_ = {.ack_ = true}};
+
+        for (uint32_t blocks = 0; blocks <= 5; blocks++)
+        {
+            const size_t held = (blocks < tcp_sack_blocks::MAX_BLOCKS) ? blocks : tcp_sack_blocks::MAX_BLOCKS;
+            const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_view(DATA));
+            const tcp_sack_blocks sack = Parse(datagram)->sack();
+
+            CHECK_EQUAL(held, sack.size());
+            CHECK_EQUAL(ipv4_header::SIZE + fields.header_length() + DATA.size(), datagram.length());
+
+            for (uint32_t i = 0; i < sack.size(); i++)
+            {
+                CHECK_EQUAL(0xFFFFFF00U + 100 * i, sack[i].begin_.value());
+                CHECK_EQUAL(0xFFFFFF00U + 100 * i + 50, sack[i].end_.value());
+            }
+
+            CHECK_TRUE(Parse(datagram)->payload() == byte_view(DATA));
+            fields.sack_.append({.begin_ = tcp_sequence(0xFFFFFF00U + 100 * blocks), .end_ = tcp_sequence(0xFFFFFF00U + 100 * blocks + 50)});
+        }
+    }
+
     TEST(TcpSegmentTests, APayloadPastWhatFitsIsCutOff)
     {
         static minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> data{};
@@ -267,9 +317,15 @@ namespace
         const uint8_t no_length_byte[] = {1, 1, 1, 8};
         const uint8_t short_mss[] = {2, 3, 0x05, 0};
         const uint8_t long_mss[] = {2, 6, 0x05, 0xB4, 0, 0, 0, 0};
+        const uint8_t short_window_scale[] = {3, 2, 0, 0};
+        const uint8_t long_window_scale[] = {3, 4, 7, 0};
+        const uint8_t long_sack_permitted[] = {4, 3, 0, 0};
+        const uint8_t half_a_sack_block[] = {5, 6, 0, 0, 0, 1, 0, 0};
+        const uint8_t sack_past_the_header[] = {5, 10, 0, 0, 0, 1, 0, 0};
 
         for (const byte_view options : {byte_view(zero_length), byte_view(one_length), byte_view(past_the_header), byte_view(no_length_byte),
-                                        byte_view(short_mss), byte_view(long_mss)})
+                                        byte_view(short_mss), byte_view(long_mss), byte_view(short_window_scale), byte_view(long_window_scale),
+                                        byte_view(long_sack_permitted), byte_view(half_a_sack_block), byte_view(sack_past_the_header)})
         {
             segment_bytes bytes = WithOptions(options);
 
@@ -321,5 +377,19 @@ namespace
         STRCMP_EQUAL("bad header length", tcp_segment::to_string(parse_code::BAD_HEADER_LENGTH).data());
         STRCMP_EQUAL("bad checksum", tcp_segment::to_string(parse_code::BAD_CHECKSUM).data());
         STRCMP_EQUAL("bad option", tcp_segment::to_string(parse_code::BAD_OPTION).data());
+    }
+
+    TEST(TcpSegmentTests, APayloadInTwoPiecesIsSentAsOne)
+    {
+        const tcp_segment_fields fields = {.ports_ = PORTS, .control_ = {.ack_ = true}};
+        const byte_view data(DATA);
+        const ipv4_datagram whole = tcp_segment_for(PEER_TO_HOST, 1, fields, data);
+
+        for (size_t split = 0; split <= data.length(); split++)
+        {
+            const ipv4_datagram pieced = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_pieces(data.first(split), data.subview(split)));
+
+            CHECK_TRUE(pieced.bytes() == whole.bytes());
+        }
     }
 } // namespace

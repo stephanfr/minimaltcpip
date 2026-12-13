@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <optional>
 
 #include "byte_ring.h"
 #include "net_bytes.h"
@@ -27,8 +28,6 @@ namespace minimaltcpip
     class tcp_send_buffer
     {
     public:
-        using payload_type = byte_buffer<tcp_segment::MAX_PAYLOAD>;
-
         size_t length() const noexcept
         {
             return ring_.length();
@@ -82,10 +81,11 @@ namespace minimaltcpip
         }
 
         //  What a segment carries: at most 'length' bytes from 'offset' after SND.UNA, and no more than a segment holds.
+        //      They lie in the buffer until acknowledged.
 
-        payload_type copy(size_t offset, size_t length) const noexcept
+        byte_pieces payload(size_t offset, size_t length) const noexcept
         {
-            return ring_.template copy<tcp_segment::MAX_PAYLOAD>(offset, length);
+            return ring_.pieces(offset, (length < tcp_segment::MAX_PAYLOAD) ? length : tcp_segment::MAX_PAYLOAD);
         }
 
         //  Frees the first 'length' bytes, which the peer has acknowledged.
@@ -106,7 +106,7 @@ namespace minimaltcpip
     //      The application reads, on one task at a time, and may do so without the stack's lock; the stack does the
     //      rest.  A read that finds nothing leaves a flag for take_reader_waiting(), so the stack tells the reader when
     //      there is more, and window_update_due() tells the reader when it has freed enough that the stack should
-    //      offer a wider window.
+    //      offer a wider window.  What a read gave stays in the buffer until the next read, so it is not yet free.
 
     template <size_t CAPACITY, size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
     class tcp_receive_buffer
@@ -118,18 +118,27 @@ namespace minimaltcpip
         {
             size_t              begin_ = 0;
             size_t              end_ = 0;
+            uint32_t            written_ = 0;           //  the count of writes when one last touched it
         };
 
     public:
+        //  Bytes held past a gap, as offsets from RCV.NXT.
+
+        struct held_range
+        {
+            size_t              begin_ = 0;
+            size_t              end_ = 0;
+        };
+
+        using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::MAX_BLOCKS>;
+
         static constexpr size_t MAX_READ = network_stack_limits::MAX_TCP_READ;
 
-        using read_type = byte_buffer<MAX_READ>;
-
-        //  What is in order, which read() gives.
+        //  What is in order and hasn't been read.
 
         size_t length() const noexcept
         {
-            return ring_.length();
+            return ring_.unread();
         }
 
         size_t window() const noexcept
@@ -140,6 +149,37 @@ namespace minimaltcpip
         size_t ranges_past_a_gap() const noexcept
         {
             return range_count_;
+        }
+
+        //  The ranges past a gap written to last, the latest first: what a SACK option reports (RFC 2018 4).
+
+        held_ranges latest_ranges() const noexcept
+        {
+            held_ranges latest;
+            uint32_t older_than = writes_ + 1;
+
+            for (minstd::optional<held_range> &next : latest)
+            {
+                minstd::optional<size_t> found;
+
+                for (size_t i = 0; i < range_count_; i++)
+                {
+                    if (before(ranges_[i].written_, older_than) && (!found || before(ranges_[*found].written_, ranges_[i].written_)))
+                    {
+                        found = i;
+                    }
+                }
+
+                if (!found)
+                {
+                    break;
+                }
+
+                next = held_range{.begin_ = ranges_[*found].begin_, .end_ = ranges_[*found].end_};
+                older_than = ranges_[*found].written_;
+            }
+
+            return latest;
         }
 
         //  The peer's FIN came after everything in order.
@@ -186,7 +226,12 @@ namespace minimaltcpip
                 return 0;
             }
 
-            hold({.begin_ = offset, .end_ = offset + written});
+            if ((offset == 0) && (range_count_ == 0))
+            {
+                return ring_.extend(written);
+            }
+
+            hold({.begin_ = offset, .end_ = offset + written, .written_ = ++writes_});
 
             if (ranges_[0].begin_ > 0)
             {
@@ -200,27 +245,28 @@ namespace minimaltcpip
 
             for (size_t i = 0; i < range_count_; i++)
             {
-                ranges_[i] = {.begin_ = ranges_[i + 1].begin_ - grown, .end_ = ranges_[i + 1].end_ - grown};
+                ranges_[i] = {.begin_ = ranges_[i + 1].begin_ - grown, .end_ = ranges_[i + 1].end_ - grown, .written_ = ranges_[i + 1].written_};
             }
 
             return grown;
         }
 
-        //  Takes out the oldest bytes, up to MAX_READ: none when there are none.
+        //  Takes out what the last read gave, then gives the oldest bytes, up to MAX_READ or the ring's wrap: none when
+        //      there are none.
 
-        read_type read() noexcept
+        byte_view read() noexcept
         {
-            read_type bytes = take();
+            byte_view bytes = ring_.next(MAX_READ);
 
             //  Bytes the stack added after the flag is set get a take_reader_waiting(); those added before are taken here.
 
-            if (ring_.length() == 0)
+            if (ring_.unread() == 0)
             {
                 __atomic_store_n(&reader_waiting_, 1U, __ATOMIC_SEQ_CST);
 
-                if (bytes.length() == 0)
+                if (bytes.empty())
                 {
-                    bytes = take();
+                    bytes = ring_.next(MAX_READ);
                 }
             }
 
@@ -236,14 +282,13 @@ namespace minimaltcpip
         uint32_t                            window_update_at_ = NO_WINDOW_UPDATE;
         minstd::array<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
         size_t                              range_count_ = 0;
+        uint32_t                            writes_ = 0;        //  that found or made a gap
 
-        read_type take() noexcept
+        //  Counts of writes, which wrap.
+
+        static bool before(uint32_t first, uint32_t second) noexcept
         {
-            const read_type bytes = ring_.template copy<MAX_READ>(0, MAX_READ);
-
-            ring_.consume(bytes.length());
-
-            return bytes;
+            return static_cast<int32_t>(first - second) < 0;
         }
 
         //  Adds 'added' to the ranges, joining any it overlaps or touches, and forgets the furthest if there are too many.
@@ -258,7 +303,10 @@ namespace minimaltcpip
             {
                 if ((count > 0) && (next.begin_ <= joined[count - 1].end_))
                 {
-                    joined[count - 1].end_ = (next.end_ > joined[count - 1].end_) ? next.end_ : joined[count - 1].end_;
+                    range &last = joined[count - 1];
+
+                    last.end_ = (next.end_ > last.end_) ? next.end_ : last.end_;
+                    last.written_ = before(last.written_, next.written_) ? next.written_ : last.written_;
                 }
                 else
                 {

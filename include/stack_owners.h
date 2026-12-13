@@ -187,8 +187,8 @@ namespace minimaltcpip
         //  Neither takes the stack's lock, so one task may receive while the network task runs.  A socket has at most
         //      one receiving task, and neither call may race close().
 
-        //  The oldest datagram, or EMPTY.  RECEIVED comes once a receive has found or left nothing, not after one that
-        //      left some, so receive until EMPTY.
+        //  The oldest datagram, or EMPTY, valid until the next receive() or close().  RECEIVED comes once a receive has
+        //      found or left nothing, not after one that left some, so receive until EMPTY.
 
         receive_result                      receive() noexcept;
 
@@ -238,8 +238,9 @@ namespace minimaltcpip
         send_result                         send( byte_view         data ) noexcept;
 
         //  The oldest bytes received, up to MAX_TCP_READ, EMPTY, or END once the peer has finished and all it sent has
-        //      been read.  RECEIVED comes once a receive has found nothing, not after one that left something, so receive
-        //      until EMPTY.  The network task offers the peer the window it freed.
+        //      been read.  The bytes lie in the connection's buffer, valid until the next receive() or close(): the next
+        //      one frees them, and the network task offers the peer their room.  RECEIVED comes once a receive has found
+        //      nothing, not after one that left something, so receive until EMPTY.
 
         receive_result                      receive() noexcept;
 

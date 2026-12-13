@@ -39,7 +39,7 @@ namespace minimaltcpip
     //
     //      One producer and one consumer may each run on its own task or core, without a lock: the producer calls
     //      claim_back(), commit_back() and push_back(), the consumer front() and pop_front(), and either may call
-    //      empty().  A claimed element is the producer's until committed, and the front element the consumer's until
+    //      empty() or size().  A claimed element is the producer's until committed, and the front element the consumer's until
     //      popped, so neither is touched by the other side meanwhile.  The indices are 32-bit atomics, sequentially
     //      consistent, so a flag stored by one side after its index is seen by the other with the index.
     //
@@ -83,6 +83,13 @@ namespace minimaltcpip
         bool empty() const noexcept
         {
             return load(start_) == load(end_);
+        }
+
+        //  How many wait, the front included; another may be added, or taken, at once.
+
+        size_t size() const noexcept
+        {
+            return between(load(start_), load(end_));
         }
 
         status_result push_back( const T &value )

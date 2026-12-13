@@ -30,7 +30,9 @@ namespace
     void CheckHeld(const byte_ring<SMALL> &ring, uint8_t first, size_t length)
     {
         const byte_buffer<SMALL> expected = Bytes(first, length);
-        const byte_buffer<SMALL> held = ring.copy<SMALL>(0, SMALL);
+        byte_buffer<SMALL> held;
+
+        held.append(ring.pieces(0, SMALL));
 
         CHECK_EQUAL(length, ring.length());
         CHECK_TRUE(held.view() == expected.view());
@@ -144,7 +146,9 @@ namespace
 
             next_in = static_cast<uint8_t>(next_in + ring.append(piece.view()));
 
-            const byte_buffer<ODD> out = ring.copy<ODD>(0, 1 + (round % 3));
+            byte_buffer<ODD> out;
+
+            out.append(ring.pieces(0, 1 + (round % 3)));
 
             for (size_t i = 0; i < out.length(); i++)
             {

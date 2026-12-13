@@ -51,7 +51,8 @@ contract violation.  The lock-free reads never ask.
 **The caller gives it the time.**  The stack never reads a clock.  Pass `now` as a `stack_time`: milliseconds on any
 monotonic clock, from any start.  Intervals are `milliseconds`, so a time and an interval can't be swapped.
 
-**Memory is allocated once.**  `create()` takes the stack's 315 KB, with the default [limits](#limits), from a `memory_resource`, and nothing
+**Memory is allocated once.**  `create()` takes the stack's 325 KB, with the default [limits](#limits), from a
+`memory_resource`, and nothing
 after that.
 Most of it is TCP's: a 16 KB send buffer and a 16 KB receive buffer for each of its eight connections.
 The resource must outlive the stack.  Everything else is fixed: see [Limits](#limits).
@@ -66,8 +67,13 @@ called with the lock held, and may be called from any task.
 **Some answers are borrowed.**  A `binding`'s `neighbours()` is valid only until the next call into the stack.  An
 `ethernet_frame` given to `input()` is read during the call and not kept.
 
-**Big values.**  An `ethernet_frame` and a `received_datagram` are each about 1.5 KB, and a UDP socket's `receive()`
-returns one by value.  A TCP connection's returns up to 2 KB.  Leave room for them on the task's stack.
+**What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
+socket's a reference to the datagram in its queue, so neither is copied to the task's stack.  Both are valid until the
+next `receive()` on the same owner, or its `close()`: copy what must last longer.  What is being read isn't free yet, so
+call `receive()` again, until `EMPTY`, once done with it.
+
+**Big values.**  An `ethernet_frame` and a `received_datagram` are each about 1.5 KB, which is a lot to copy onto a
+task's stack.  The stack itself builds each frame it sends in its own memory.
 
 ## Starting a stack
 
@@ -382,7 +388,8 @@ if (opened)
 `send()` succeeds once the datagram is handed to the interface, or held while ARP finds the next hop.  It is
 `TOO_LONG` past `MAX_UDP_PAYLOAD` or the path's MTU, since every datagram goes out with "don't fragment" set.  A
 socket queues up to four datagrams and drops the rest.  `RECEIVED` follows a `receive()` that found or left the queue
-empty, not one that left others behind, so read until `EMPTY`.
+empty, not one that left others behind, so read until `EMPTY`.  The datagram it gives is valid until the next
+`receive()` or `close()`.
 
 `receive()` and `take_error()` don't take the stack's lock, so one task may receive while the network task adds to the
 queue: the queue is a ring with the stack adding and that task taking, and the latest error a triple buffer.  A socket
@@ -517,11 +524,13 @@ for (;;)
         break;                                                                   //  EMPTY: wait for RECEIVED, or END
     }
 
-    handle(received->view());
+    handle(*received);
 }
 ```
 
-`receive()` returns the oldest bytes received, up to `MAX_TCP_READ`, 2 KB, by value.  It is `EMPTY` with nothing to
+`receive()` gives the oldest bytes received, up to `MAX_TCP_READ`, 2 KB, where they lie in the connection's buffer.
+They are valid until the next `receive()` or `close()`, and only then is their room offered to the peer again.  A read
+also stops where the buffer wraps, so it can be short with more to come.  It is `EMPTY` with nothing to
 read, and `END` once the peer has finished and everything it sent has been read.  `RECEIVED` follows a `receive()` that
 found nothing, not one that left more, so read until `EMPTY`.  Reading makes room, and the network task tells the peer
 once the window it knows of would at least double.  It is `CLOSED` once the connection ended in any other way, a reset
@@ -552,7 +561,8 @@ connection.close();
 `shutdown()` sends a FIN after what is queued, and the connection can still read.  `close()`, or destroying the owner,
 hands the connection to the stack, which finishes the close alone: it sends what is queued and the FIN, waits for them
 to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 60 s.  Data that arrives
-after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  `abort()`
+after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
+too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
 ends the connection at once, with a RST if the peer expects more.
 
 ### Errors
@@ -572,6 +582,32 @@ connection's segment size to the path's.  A segment sent `TCP_R1`, 3, times with
 as `RETRANSMITTING`.  The stack then forgets any redirect to that host and asks ARP for the next hop again.
 `take_error()` gives the latest error once. A connection gives up only at R2: `SETTLED`, ending `TIMED_OUT`.
 
+### Long links
+
+A connection moves at most a window each round trip, so over a long link its speed is the smallest of both ends'
+buffers divided by the round trip.  The default 16 KB is plenty on a local network, but carries only 1.3 Mbit/s over
+100 ms.  Larger buffers, in your [limits](#limits), are all it takes:
+
+| `TCP_SEND_BUFFER`, `TCP_RECEIVE_BUFFER` | 1 ms | 20 ms | 100 ms |
+|---|---|---|---|
+| 16 KB | 131 Mbit/s | 6.6 | 1.3 |
+| 64 KB | 524 | 26 | 5.2 |
+| 256 KB | 2,097 | 105 | 21 |
+
+Those are the most there can be.  In the tests a connection with 256 KB buffers reaches 83% of it over 100 ms.  What
+the stack does for such links needs no setting:
+
+- **Window scaling** (RFC 7323) lets a window pass 64 KB.  Every SYN offers it, and it is on if the peer's does too.
+- **Selective acknowledgments** (RFC 2018, RFC 6675) tell the sender exactly what is missing, so many losses are
+  repaired in one round trip.  With a peer that has none, each loss takes one (RFC 6582).  `TCP_OUT_OF_ORDER_RANGES`
+  is how many ranges past a gap a receiver keeps, so raise it with the buffers.
+- **The first window** is ten segments (RFC 6928).
+- **A full interface** isn't a loss.  What its transmit ring refuses stays queued and goes a millisecond later, so a
+  window may be larger than the ring.
+
+Losses still halve the congestion window, which then grows by a segment each round trip (RFC 5681).  On a long link that
+loses packets steadily, that and not the buffers sets the speed: one lost in 500 leaves about 3 Mbit/s over 100 ms.
+
 ## Limits
 
 Each of these is a default in `network_stack_limits.h`, where the timeouts and retry counts are too.  To change any,
@@ -589,12 +625,12 @@ namespace minimaltcpip
 }
 ```
 
-Build the library with it as well as your code: `make CONFIG_DIR=` the directory that holds it, from clean, since
-make doesn't track a change of flags.  The limits
+Build the library with it as well as your code: `make CONFIG_DIR=` the directory that holds it.  The limits
 are compiled into the library, so a build of yours that saw other ones would disagree with it about the size of
 everything, and `create()` refuses it, `LIMITS_DIFFER`.  `network_stack_limits.h` checks what a value must be with
 `static_assert`.  `test/small_config` holds the limits of a small board, one interface, two TCP connections with 4 KB
-buffers and so on, with which the stack takes 34 KB.
+buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` holds those for a
+[long link](#long-links).
 
 | What | How many |
 |---|---|
@@ -602,10 +638,11 @@ buffers and so on, with which the stack takes 34 KB.
 | Echoes, lookups, UDP sockets at once | 8, 4, 4 |
 | Datagrams queued on a socket | 4 |
 | TCP connections, listeners | 8, accepted, connected and half-open together; 4 |
-| Each TCP connection's buffers | 16 KB to send, 16 KB to receive, so its window is at most 16 KB |
+| Each TCP connection's buffers | 16 KB to send, 16 KB to receive: the most it has in flight each way |
 | Text past a gap a connection keeps | 4 ranges |
+| Ranges a connection remembers its peer holds past a gap | 16 |
 | TCP connections in TIME-WAIT | 32, for 60 s, holding no buffers |
-| ARP entries per interface | 16, of which other hosts' requests can take 4 |
+| ARP entries per interface | 16, of which other hosts' requests can take 4; kept 5 minutes, or while in use and still answering |
 | Datagrams held for ARP, across all interfaces | 4 |
 | Datagrams being reassembled | 4, for up to 60 s |
 | Routes learned from redirects, path MTUs | 8 each, for 10 minutes |
@@ -616,11 +653,12 @@ What it doesn't do:
 
 - **No IPv6, multicast or forwarding.**  It takes only datagrams sent to one of its addresses or to a broadcast.
 - **No fragmenting.**  Every datagram goes out with "don't fragment" set, and one too long for the path is `TOO_LONG`.
-  Fragments received are reassembled.
+  Fragments received are reassembled.  A path MTU below 552 isn't believed, so a path that really carries less isn't
+  usable.
 - **TCP** (RFC 9293), of what Appendix B lists: no keep-alives (MAY-5), no ECN (SHLD-8), no TTL or Diffserv set
   per connection (MUST-48, 49), no source routes (MUST-51 to 53), and IP options are ignored (MUST-50).  No
-  timestamps (SHLD-4, RFC 7323), window scaling or SACK (RFC 2018), which windows of 16 KB don't need.  No SYN
-  cookies (RFC 4987): a SYN flood evicts half-open connections instead.  No TCP Fast Open.
+  timestamps (SHLD-4, RFC 7323), which matter near 1 Gbit/s, and no CUBIC (RFC 9438) or tail loss
+  probes (RFC 8985).  No SYN cookies (RFC 4987): a SYN flood evicts half-open connections instead.  No TCP Fast Open.
 - **DNS:** no TCP, so an answer that needs it is `TRUNCATED` (RFC 7766 5).  One server per interface, retried every
   2 s with no backoff (RFC 1123 6.1.3.3).
 - **UDP:** IP options aren't passed to or from a socket (RFC 1122 4.1.3.2), and a socket keeps only the latest ICMP
@@ -667,7 +705,8 @@ finishes.  One in TIME-WAIT moves to the `tcp_time_wait_table`, which keeps only
 that misuse, such as an ignored result or a port past 65535, doesn't compile, and check that the TCP examples above are
 the code `test/src/network_stack_tcp_test.cpp` runs.  Among the tests, two stacks pass a megabyte each way over a link that
 drops, duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them,
-for 100,000 rounds.  Threaded stress tests race the lock-free completion signals, alone and in a `shared_stack` over
+for 100,000 rounds.  A stream over a simulated 100 ms link, with 256 KB buffers, checks how fast it goes and how fast
+losses are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a `shared_stack` over
 POSIX threads, with a network thread, a feeder, readers receiving on their sockets without the lock, and a task opening
 lookups and waiting for them without the lock.  Two `shared_stack`s linked by their interfaces pass 400 KB each way, a
 writer and a reader at each end without the lock, and the byte and datagram rings and the triple buffer are raced on

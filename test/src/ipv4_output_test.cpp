@@ -598,7 +598,7 @@ namespace
         Learn(NEAR_PEER);
         near_nic.count_ = RecordingInterface::CAPACITY;
 
-        CheckSent(SendCode::NOT_SENT, Send(NEAR_PEER));
+        CheckSent(SendCode::BUSY, Send(NEAR_PEER));
         CHECK_EQUAL(1, Count(Counter::TRANSMIT_FAILURES));
         CHECK_EQUAL(0, Count(Counter::IP_SENT));
         CHECK_EQUAL(0, listener.count_);

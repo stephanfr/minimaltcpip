@@ -205,7 +205,7 @@ namespace
 
             for (size_t i = 0; i < bytes->length(); i++)
             {
-                CHECK_EQUAL((position + read + i) % 251, bytes->view()[i]);
+                CHECK_EQUAL((position + read + i) % 251, (*bytes)[i]);
             }
 
             read += bytes->length();
@@ -342,7 +342,7 @@ namespace
                 break;                                                                   //  EMPTY: wait for RECEIVED, or END
             }
 
-            handle(received->view());
+            handle(*received);
         }
         //  README: end
     }
@@ -1527,6 +1527,24 @@ namespace
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(client));
     }
 
+    //  What the last receive() gave is still held, but it isn't unread.
+
+    TEST(TcpStackTests, ClosingOnceEverythingHasBeenReadSendsAFin)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(100, *Send(connection.server_, 0, 100));
+        Pump();
+        CHECK_EQUAL(100U, connection.client_.receive()->length());
+        Close(client, connection.client_);
+        CHECK_EQUAL(0, client.count(Counter::TCP_RESETS_SENT));
+
+        Pump();
+        CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.server_.receive().result_code()));
+        CheckState(connection.server_, State::CLOSE_WAIT);
+        take_completions(server);
+    }
+
     TEST(TcpStackTests, DataArrivingAfterCloseResetsThePeer)
     {
         Connection connection = Connected();
@@ -1540,6 +1558,33 @@ namespace
         check_only_completion(server, connection.server_.id(), Event::SETTLED);
         CheckState(connection.server_, State::CLOSED, Ending::RESET);
         CHECK_EQUAL(1, client.count(Counter::TCP_RESETS_SENT));
+    }
+
+    //  Its peer answers every probe but never reads, and would otherwise keep one of the few slots for good.
+
+    TEST(TcpStackTests, AClosedConnectionGivesUpOnAPeerThatTakesNothing)
+    {
+        Connection connection = Connected();
+        const stack_time closed = now;
+
+        (void)Send(connection.client_, 0, SEND_BUFFER);
+        DeliverAll(connection, SEND_BUFFER);
+        (void)Send(connection.client_, 0, 1000);
+        Close(client, connection.client_);
+        take_completions(server);
+
+        while ((connection.server_.status().state_ != State::CLOSED) && (now < closed + 10 * network_stack_limits::TCP_R2))
+        {
+            now = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+            Poll();
+            Pump();
+        }
+
+        CheckState(connection.server_, State::CLOSED, Ending::RESET);
+        CHECK_TRUE(now >= closed + network_stack_limits::TCP_R2);
+        CHECK_TRUE(now <= closed + network_stack_limits::TCP_R2 + 2 * network_stack_limits::TCP_MAX_RTO);
+        CHECK_EQUAL(1U, client.count(Counter::TCP_TIMEOUTS));
+        CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
     TEST(TcpStackTests, AClosedConnectionWaitsInFinWait2ForAMinute)
@@ -1650,6 +1695,31 @@ namespace
         syn(expected + 100000);
         CHECK_TRUE(ControlOf(server_nic.Take()) == (tcp_control{.ack_ = true, .syn_ = true}));
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(server));
+        server_nic.Drop();
+    }
+
+    TEST(TcpStackTests, AReopenedConnectionStartsPastTheOldOnesSequenceNumbers)
+    {
+        Connection connection = Connected();
+        const tcp_endpoints ends = connection.server_.status().endpoints_;
+
+        //  No time passes, so the ISN clock stays behind what the server sends.
+
+        CHECK_EQUAL(10000U, *Send(connection.server_, 0, 10000));
+        Pump();
+        Close(server, connection.server_);
+        Pump();
+        CHECK_TRUE(connection.client_.shutdown(now).has_value());
+        Pump();
+
+        const tcp_time_wait_entry old = *network_stack_test_access::time_wait_entry(server, ends);
+
+        server.input(server_nic, tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, {.ports_ = {.source_ = ends.remote_.port_, .destination_ = HTTP}, .sequence_ = old.rcv_nxt_ + 100000, .control_ = {.syn_ = true}}, byte_view()).to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC}), now);
+
+        const LinkEnd::take_result answer = server_nic.Take();
+        const ipv4_header::parse_result datagram = ipv4_header::parse(*answer);
+
+        CHECK_TRUE(tcp_segment::parse(*datagram)->sequence() > old.snd_nxt_);
         server_nic.Drop();
     }
 
@@ -1815,24 +1885,30 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUpToTheLargestWindow)
+    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUntilTheSendBufferIsWhatLimitsSending)
     {
         Connection connection = Connected();
         const uint32_t mss = connection.client_.status().send_mss_;
 
-        CHECK_EQUAL(3 * mss, connection.client_.status().congestion_window_);
-        GrowCongestionWindow(connection, UINT16_MAX);
-        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
-        Exchange();
-        CheckRead(connection.server_, 0, SEND_BUFFER);
-        CHECK_EQUAL(UINT16_MAX, connection.client_.status().congestion_window_);
+        CHECK_EQUAL(14600U, connection.client_.status().congestion_window_);
+        GrowCongestionWindow(connection, SEND_BUFFER + mss);
+
+        for (int rounds = 0; rounds < 10; rounds++)
+        {
+            CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+            Exchange();
+            CheckRead(connection.server_, 0, SEND_BUFFER);
+            Exchange();
+        }
+
+        CHECK_TRUE(connection.client_.status().congestion_window_ <= 2 * SEND_BUFFER + mss);
         CHECK_EQUAL(UINT16_MAX, connection.client_.status().slow_start_threshold_);
         CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
         CHECK_EQUAL(0, client.count(Counter::TCP_FAST_RETRANSMITS));
     }
 
     //  The server keeps what arrives past a gap, so one loss is repaired by a fast retransmit, and a second in the same
-    //      window by NewReno's partial ACK, with no RTO.
+    //      window in the same recovery, with no RTO.
 
     TEST(TcpStackTests, LossesInTheWindowAreRepairedWithoutATimeout)
     {
@@ -2062,5 +2138,73 @@ namespace
         CHECK_EQUAL(1U, warnings);
         ReadmeError(connection.client_);
         CHECK_EQUAL(1U, warnings);
+    }
+
+    TEST(TcpStackTests, ReadingABufferFilledBeforeTheAcceptOpensTheWindowAtOnce)
+    {
+        tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
+        tcp_connection connecting = Connect();
+
+        Pump();
+        (void)Queue(connecting, 0, SEND_BUFFER);
+        Exchange();
+
+        tcp_connection accepted = Started(listener.accept());
+
+        CHECK_EQUAL(SEND_BUFFER, accepted.status().readable_);
+        CHECK_EQUAL(1000U, *Queue(connecting, SEND_BUFFER, 1000));
+        Poll();
+        Pump();
+        CHECK_EQUAL(SEND_BUFFER, accepted.status().readable_);
+
+        CheckRead(accepted, 0, SEND_BUFFER);
+        Poll();
+        Pump();
+        CheckRead(accepted, SEND_BUFFER, 1000);
+    }
+
+    TEST(TcpStackTests, AForgedTinyPathMtuDoesNotStopNewConnections)
+    {
+        Connection connection = Connected();
+
+        path_mtu_ = 68;
+        (void)Send(connection.client_, 0, 1000);
+        Pump();
+        path_mtu_ = path_mtu_cache::MIN_MTU;        //  what the path really carries
+
+        tcp_connection second = Connect();
+
+        Pump();
+
+        tcp_connection accepted = Started(connection.listener_.accept());
+
+        CHECK_EQUAL(path_mtu_cache::MIN_MTU - 40, second.status().send_mss_);
+        (void)Send(second, 0, 1000);
+        Exchange();
+        CheckRead(accepted, 0, 1000);
+    }
+
+    TEST(TcpStackTests, AnArpEntryInUseIsRefreshedBeforeItExpires)
+    {
+        Connection connection = Connected();
+        const stack_time start = now;
+
+        while (now < start + 2 * network_stack_limits::ARP_LIFETIME)
+        {
+            const stack_time before = now;
+
+            CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+            DeliverAll(connection, SEND_BUFFER);
+            CheckRead(connection.server_, 0, SEND_BUFFER);
+            Exchange();
+
+            now = before + milliseconds(2000);
+            Poll();
+            Pump();
+        }
+
+        CHECK_EQUAL(0U, client.count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0U, server.count(Counter::HELD_FRAMES_DROPPED));
+        CHECK_EQUAL(0U, client.count(Counter::TCP_FAST_RETRANSMITS));
     }
 } // namespace

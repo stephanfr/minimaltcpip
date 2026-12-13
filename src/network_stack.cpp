@@ -86,6 +86,7 @@ namespace minimaltcpip
 
             case control_block_sender::send_result_code::SUCCESS:
             case control_block_sender::send_result_code::NOT_SENT:
+            case control_block_sender::send_result_code::BUSY:
                 break;
             }
 
@@ -106,6 +107,7 @@ namespace minimaltcpip
                 return minstd::unexpected(send_udp_result_code::TOO_LONG);
 
             case control_block_sender::send_result_code::NOT_SENT:
+            case control_block_sender::send_result_code::BUSY:
                 return minstd::unexpected(send_udp_result_code::NOT_SENT);
 
             case control_block_sender::send_result_code::SUCCESS:
@@ -583,7 +585,7 @@ namespace minimaltcpip
         case immediate_reply::reply_kind::ECHO_REPLY:
             if (const route_result way = output_.route_from(index, reply.addresses().destination_))
             {
-                (void)output_.send(*way, icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()), now,
+                (void)output_.send(*way, [&]() { return icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()); }, now,
                                    ipv4_output::NO_OWNER);      //  the pinger tries again
             }
             else
@@ -622,7 +624,7 @@ namespace minimaltcpip
         }
 
         increment(counter::TCP_RESETS_SENT);
-        (void)output_.send(*way, tcp_segment_for(reset.addresses(), output_.next_identification(), reset.segment(), byte_view()), now,
+        (void)output_.send(*way, [&]() { return tcp_segment_for(reset.addresses(), output_.next_identification(), reset.segment(), byte_view()); }, now,
                            ipv4_output::NO_OWNER);      //  the peer tries again, or gives up
     }
 
@@ -858,7 +860,7 @@ namespace minimaltcpip
 
         next_icmp_error_ = now + ICMP_ERROR_INTERVAL;
         increment(counter::ICMP_ERRORS_SENT);
-        (void)output_.send(*way, icmp_error_datagram_for({.source_ = destination, .destination_ = source}, output_.next_identification(), error, quote),
+        (void)output_.send(*way, [&]() { return icmp_error_datagram_for({.source_ = destination, .destination_ = source}, output_.next_identification(), error, quote); },
                            now, ipv4_output::NO_OWNER);      //  errors are best effort
     }
 
@@ -1057,8 +1059,10 @@ namespace minimaltcpip
             return;
         }
 
-        const ipv4_datagram datagram = udp_datagram_for(endpoints, stack_.output_.next_identification(),
-                                                        {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
+        const auto datagram = [&]()
+        {
+            return udp_datagram_for(endpoints, stack_.output_.next_identification(), {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, message);
+        };
 
         stack_.increment(counter::UDP_SENT);
         (void)stack_.output_.send(*way, datagram, now_, stack_.binding_id(binding_));     //  DHCP retries
@@ -1104,8 +1108,11 @@ namespace minimaltcpip
             return minstd::unexpected(way.result_code());
         }
 
-        const ipv4_datagram request = icmp_echo_datagram_for({.source_ = stack_.output_.source_for(*way), .destination_ = destination},
-                                                             stack_.output_.next_identification(), fields, byte_view(ECHO_DATA.bytes_).first(payload_length));
+        const auto request = [&]()
+        {
+            return icmp_echo_datagram_for({.source_ = stack_.output_.source_for(*way), .destination_ = destination}, stack_.output_.next_identification(),
+                                          fields, byte_view(ECHO_DATA.bytes_).first(payload_length));
+        };
 
         return stack_.output_.send(*way, request, now_, owner_);
     }
@@ -1113,7 +1120,7 @@ namespace minimaltcpip
     //  Out of the binding that has the source address, as udp_socket::reply() does, so a change of route can't change it.
 
     control_block_sender::send_result network_stack::owner_sender::send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields,
-                                                                            byte_view payload)
+                                                                            const byte_pieces &payload)
     {
         const index_result index = stack_.binding_with(addresses.source_);
         const route_result way = index ? stack_.output_.route_from(*index, addresses.destination_) : route_result(minstd::unexpected(send_result_code::NO_ROUTE));
@@ -1124,10 +1131,18 @@ namespace minimaltcpip
             return minstd::unexpected(way.result_code());
         }
 
-        if (stack_.output_.over_mtu(*way, addresses.destination_, ipv4_header::SIZE + tcp_segment::HEADER_SIZE + payload.length()))
+        if (stack_.output_.over_mtu(*way, addresses.destination_, ipv4_header::SIZE + fields.header_length() + payload.length()))
         {
             stack_.increment(counter::IP_OVER_MTU);
             return minstd::unexpected(send_result_code::TOO_LONG);
+        }
+
+        const send_result sent = stack_.output_.send(*way, [&]() { return tcp_segment_for(addresses, stack_.output_.next_identification(), fields, payload); },
+                                                     now_, owner_);
+
+        if (sent.result_code() == send_result_code::BUSY)
+        {
+            return sent;            //  the connection sends it again as if it never had
         }
 
         stack_.increment(counter::TCP_SENT);
@@ -1137,7 +1152,7 @@ namespace minimaltcpip
             stack_.increment(counter::TCP_RESETS_SENT);
         }
 
-        return stack_.output_.send(*way, tcp_segment_for(addresses, stack_.output_.next_identification(), fields, payload), now_, owner_);
+        return sent;
     }
 
     void network_stack::on_send_failed(control_block_id owner, send_failure failure)
@@ -1557,8 +1572,11 @@ namespace minimaltcpip
             return minstd::unexpected(send_result_code::TOO_LONG);
         }
 
-        const ipv4_datagram datagram = udp_datagram_for({.source_ = output_.source_for(way), .destination_ = destination.ip_address_},
-                                                        output_.next_identification(), {.source_ = source_port, .destination_ = destination.port_}, payload);
+        const auto datagram = [&]()
+        {
+            return udp_datagram_for({.source_ = output_.source_for(way), .destination_ = destination.ip_address_}, output_.next_identification(),
+                                    {.source_ = source_port, .destination_ = destination.port_}, payload);
+        };
 
         increment(counter::UDP_SENT);
 
@@ -1740,9 +1758,20 @@ namespace minimaltcpip
     {
         const ipv4_endpoints addresses = {.source_ = endpoints.local_.ip_address_, .destination_ = endpoints.remote_.ip_address_};
         const tcp_ports ports = {.source_ = endpoints.local_.port_, .destination_ = endpoints.remote_.port_};
+        tcp_sequence initial_sequence = isn_.initial_sequence(addresses, ports, now);
+
+        //  One that reopens a connection in TIME-WAIT starts past every sequence number that one used (RFC 9293 MAY-2),
+        //      which a fast one takes faster than the ISN clock runs.
+
+        if (const tcp_time_wait_table::find_result previous = time_wait_.find(endpoints))
+        {
+            initial_sequence = (initial_sequence > previous->snd_nxt_) ? initial_sequence : previous->snd_nxt_ + 1;
+            time_wait_.remove(endpoints);
+        }
+
         const control_block_id which = *connections_.allocate(tcp_connection_setup{.addresses_ = addresses,
                                                                                    .ports_ = ports,
-                                                                                   .initial_sequence_ = isn_.initial_sequence(addresses, ports, now),
+                                                                                   .initial_sequence_ = initial_sequence,
                                                                                    .receive_mss_ = mss_for(link_mtu),
                                                                                    .path_mss_ = mss_for(path_mtu),
                                                                                    .give_up_after_ = give_up_after,
@@ -1952,6 +1981,14 @@ namespace minimaltcpip
                 complete({.which_ = record.listener_, .event_ = completion_event::ACCEPTABLE});
             }
 
+            //  Nothing is read yet, but whoever accepts it must know when a read has freed enough to tell the peer.
+
+            {
+                owner_sender sender(*this, connection, now);
+
+                record.block_.offer_window(sender);
+            }
+
             if (after.state_ == tcp_state::CLOSED)
             {
                 free_connection(connection);
@@ -2024,6 +2061,7 @@ namespace minimaltcpip
             }
 
             record.keeper_ = tcp_keeper::STACK;
+            record.block_.abandon(now);
             (void)record.block_.shutdown(now, sender);      //  CLOSING when a FIN is already queued: nothing to do
             apply_tcp_step(connection, before, step(), now);
             return;
@@ -2172,7 +2210,9 @@ namespace minimaltcpip
 
         const tcp_connection::receive_result bytes = found->block_.read();
 
-        if (bytes && found->block_.window_update_due())
+        //  Even a read that finds nothing lets go of what the last one gave.
+
+        if (found->block_.window_update_due())
         {
             catch_up_later(connection);
         }

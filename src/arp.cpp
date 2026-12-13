@@ -84,7 +84,9 @@ namespace minimaltcpip
         packet.append(target_mac_address_.bytes());
         packet.append_be32(target_ip_address_.value());
 
-        return ethernet_frame({.source_ = sender_mac_address_, .destination_ = (operation_ == REQUEST) ? ETHERNET_BROADCAST : target_mac_address_},
+        const bool to_everyone = (operation_ == REQUEST) && (target_mac_address_ == mac_address());
+
+        return ethernet_frame({.source_ = sender_mac_address_, .destination_ = to_everyone ? ETHERNET_BROADCAST : target_mac_address_},
                               ethernet_header::ETHERTYPE_ARP, packet.view());
     }
 
@@ -152,6 +154,13 @@ namespace minimaltcpip
         return entries_[victim];
     }
 
+    bool arp_cache::wants_refresh(const entry &slot) noexcept
+    {
+        const stack_time confirmed = slot.deadline_ - LIFETIME;
+
+        return (slot.state_ == entry_state::RESOLVED) && (slot.use_ == entry_use::OURS) && (slot.used_ > confirmed) && (slot.requests_ < MAX_REQUESTS);
+    }
+
     void arp_cache::mark_used(entry &slot, stack_time now, entry_use use) noexcept
     {
         slot.used_ = now;
@@ -202,6 +211,7 @@ namespace minimaltcpip
         slot.ip_address_ = ip_address;
         slot.mac_address_ = mac_address;
         slot.deadline_ = now + LIFETIME;
+        slot.refresh_at_ = now + REFRESH_AFTER;
         slot.requests_ = 0;
 
         return true;
@@ -236,10 +246,14 @@ namespace minimaltcpip
 
         for (const entry &slot : entries_)
         {
-            if ((slot.state_ != entry_state::FREE) && (slot.deadline_ < next))
+            if (slot.state_ == entry_state::FREE)
             {
-                next = slot.deadline_;
+                continue;
             }
+
+            const stack_time due = (wants_refresh(slot) && (slot.refresh_at_ < slot.deadline_)) ? slot.refresh_at_ : slot.deadline_;
+
+            next = (due < next) ? due : next;
         }
 
         return next;

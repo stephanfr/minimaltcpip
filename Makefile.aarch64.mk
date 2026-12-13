@@ -29,7 +29,18 @@ $(LIB): $(CPP_OBJ)
 	/bin/rm -f $(LIB)
 	$(AR) rcs $(LIB) $(CPP_OBJ)
 
-$(OBJ_DIR)/%.o: $(CPP_SRC_DIR)/%.cpp
+#  Remembers CONFIG_DIR, so every object is built again when another is given: one library never mixes two configs.
+
+CONFIG_STAMP := $(OBJ_DIR)/config_dir
+
+.PHONY: FORCE
+FORCE:
+
+$(CONFIG_STAMP): FORCE
+	@/bin/mkdir -p $(OBJ_DIR)
+	@echo '$(CONFIG_DIR)' | cmp -s - $@ || echo '$(CONFIG_DIR)' > $@
+
+$(OBJ_DIR)/%.o: $(CPP_SRC_DIR)/%.cpp $(CONFIG_STAMP)
 	@/bin/mkdir -p $(OBJ_DIR) $(LIB_DIR)
 	$(CC) $(INCLUDE_DIRS) $(CPP_FLAGS) $(OPTIMIZATION_FLAGS) $(DEPFLAGS) -c $< -o $@
 

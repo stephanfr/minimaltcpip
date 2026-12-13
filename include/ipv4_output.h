@@ -8,8 +8,11 @@
 #include <stdint.h>
 
 #include <array>
+#include <concepts>
+#include <new>
 #include <optional>
 #include <result>
+#include <type_traits>
 
 #include "arp.h"
 #include "control_block.h"
@@ -47,7 +50,7 @@ namespace minimaltcpip
     //
     //      if (const ipv4_output::route_result way = output.route(destination, ipv4_output::destinations::HOSTS))
     //      {
-    //          output.send(*way, datagram, now, owner);
+    //          output.send(*way, [&]() { return udp_datagram_for(endpoints, output.next_identification(), ports, payload); }, now, owner);
     //      }
 
     class ipv4_output
@@ -68,6 +71,28 @@ namespace minimaltcpip
             stack_time               expires_;
             control_block_id         owner_;
             ipv4_datagram            datagram_;
+        };
+
+        //  Where each frame sent is built, one at a time, so that none is ever on a task's stack.
+
+        class outgoing_frame
+        {
+        public:
+            //  Constructs what 'make' returns in place, over the last one.
+
+            template <typename F>
+            auto &build( F &&make )
+            {
+                using built_type = decltype(make());
+
+                static_assert((sizeof(built_type) <= sizeof(storage_)) && (alignof(built_type) <= alignof(ipv4_datagram)));
+                static_assert(minstd::is_trivially_destructible_v<built_type>);
+
+                return *new (storage_) built_type(make());
+            }
+
+        private:
+            alignas(ipv4_datagram) uint8_t storage_[sizeof(ipv4_datagram)];
         };
 
     public:
@@ -178,9 +203,22 @@ namespace minimaltcpip
 
         //  At once if the next hop's hardware address is known, else held while ARP resolves it, which can drop an older
         //      one to make room.  Only a held datagram's owner is told that it was dropped, unless it is the one sending
-        //      now.  A failure at once is only returned: NO_ROUTE if the way's link has lost its interface since.
+        //      now.  A failure at once is only returned: NO_ROUTE if the way's link has lost its interface since, BUSY if
+        //      the interface is full for now.
+        //
+        //      'make' returns the ipv4_datagram, which is built in the stack's own memory.
 
-        send_result              send( const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner );
+        template <typename F>
+            requires requires(F make) { { make() } -> minstd::same_as<ipv4_datagram>; }
+        send_result              send( const route_entry &way, F &&make, stack_time now, control_block_id owner )
+        {
+            return send_outgoing(way, outgoing_.build(make), now, owner);
+        }
+
+        send_result              send( const route_entry &way, const ipv4_datagram &datagram, stack_time now, control_block_id owner )
+        {
+            return send(way, [&datagram]() { return ipv4_datagram(datagram); }, now, owner);
+        }
 
         void                     send_arp_reply( uint32_t link, const mac_address &target_hardware, ipv4_address target );
 
@@ -241,8 +279,13 @@ namespace minimaltcpip
         route_cache                                      routes_;
         path_mtu_cache                                   paths_;
         uint16_t                                         next_identification_ = 1;
+        outgoing_frame                                   outgoing_;
 
         //  Methods
+
+        //  'datagram' is in outgoing_, so nothing else can be sent until it has gone or been held.
+
+        send_result              send_outgoing( const route_entry &way, ipv4_datagram &datagram, stack_time now, control_block_id owner );
 
         using link_result = minstd::reference_result<minstd::simple_success_or_failure, const ipv4_link>;
 
@@ -264,9 +307,13 @@ namespace minimaltcpip
 
         bool                     is_broadcast_hop( const route_entry &way ) const noexcept;
 
-        minstd::simple_result    send_frame( uint32_t link, const ethernet_frame &frame );
+        //  NOT_SENT, or BUSY while the interface is full.
 
-        void                     send_arp_request( uint32_t link, ipv4_address target );
+        send_result              send_frame( uint32_t link, const ethernet_frame &frame );
+
+        //  To the host itself if 'target_hardware' isn't zero, else to everyone.
+
+        void                     send_arp_request( uint32_t link, ipv4_address target, const mac_address &target_hardware );
 
         void                     start_arp( const route_entry &way, stack_time now, arp_cache::entry_use use );
 

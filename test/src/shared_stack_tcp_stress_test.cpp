@@ -210,7 +210,7 @@ namespace
                                                             {
                                                                 for (size_t i = 0; i < bytes->length(); i++)
                                                                 {
-                                                                    if (bytes->view()[i] != StreamByte(received_ + i))
+                                                                    if ((*bytes)[i] != StreamByte(received_ + i))
                                                                     {
                                                                         failures_.Add();
                                                                     }

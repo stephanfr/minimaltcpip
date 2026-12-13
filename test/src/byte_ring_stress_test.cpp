@@ -90,7 +90,9 @@ namespace
             while (read < STREAM)
             {
                 const size_t offset = random.Next() % 3;
-                const byte_buffer<MOST> peeked = ring_.copy<MOST>(offset, 1 + (random.Next() % MOST));
+                byte_buffer<MOST> peeked;
+
+                peeked.append(ring_.pieces(offset, 1 + (random.Next() % MOST)));
 
                 for (size_t i = 0; i < peeked.length(); i++)
                 {
@@ -167,7 +169,9 @@ namespace
         {
             while (!ring.sealed() || (ring.length() > 0))
             {
-                const byte_buffer<MOST> taken = ring.copy<MOST>(0, MOST);
+                byte_buffer<MOST> taken;
+
+                taken.append(ring.pieces(0, MOST));
 
                 for (size_t i = 0; i < taken.length(); i++)
                 {

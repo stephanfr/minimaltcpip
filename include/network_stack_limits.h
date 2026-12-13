@@ -73,8 +73,10 @@ namespace minimaltcpip
         static constexpr uint32_t MAX_TCP_LISTENERS = 4;
         static constexpr size_t   MAX_TCP_READ = 2048;                  //  the most one receive() returns
         static constexpr size_t   TCP_SEND_BUFFER = 16384;              //  each connection's
-        static constexpr size_t   TCP_RECEIVE_BUFFER = 16384;           //  each connection's: the most window it offers
-        static constexpr milliseconds TCP_CHALLENGE_ACK_INTERVAL{100};  //  the least time between a connection's challenge ACKs
+        static constexpr size_t   TCP_RECEIVE_BUFFER = 16384;           //  each connection's: the most window it offers, if the peer
+                                                                        //      scales windows, else 64 KB
+        static constexpr milliseconds TCP_CHALLENGE_ACK_INTERVAL{100};  //  the least time between a connection's challenge ACKs, and
+                                                                        //      between its answers to empty segments it refuses
         static constexpr milliseconds TCP_TIME_WAIT{60000};             //  2 MSL, with an MSL of 30 s
         static constexpr uint32_t TCP_TIME_WAIT_ENTRIES = 32;           //  connections in TIME-WAIT, which hold no buffers
         static constexpr milliseconds TCP_FIN_WAIT_2_TIMEOUT{60000};    //  a closed connection's wait for the peer's FIN
@@ -86,6 +88,7 @@ namespace minimaltcpip
         static constexpr milliseconds TCP_DELAYED_ACK{200};             //  the longest an ACK waits: RFC 9293 MUST-40 allows 0.5 s
         static constexpr milliseconds TCP_SWS_OVERRIDE{200};            //  the longest a small window's worth waits (RFC 9293 3.8.6.2.1)
         static constexpr size_t   TCP_OUT_OF_ORDER_RANGES = 4;          //  of text past a gap that a connection keeps
+        static constexpr size_t   TCP_SACK_RANGES = 16;                 //  that a connection remembers its peer holds past a gap
 
         //  DNS
 
@@ -166,6 +169,7 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr milliseconds TCP_DELAYED_ACK = limits::TCP_DELAYED_ACK;
     inline constexpr milliseconds TCP_SWS_OVERRIDE = limits::TCP_SWS_OVERRIDE;
     inline constexpr size_t   TCP_OUT_OF_ORDER_RANGES = limits::TCP_OUT_OF_ORDER_RANGES;
+    inline constexpr size_t   TCP_SACK_RANGES = limits::TCP_SACK_RANGES;
 
     inline constexpr uint32_t DNS_CACHE_ENTRIES = limits::DNS_CACHE_ENTRIES;
     inline constexpr seconds DNS_MAX_TTL = limits::DNS_MAX_TTL;
@@ -206,7 +210,7 @@ namespace minimaltcpip::network_stack_limits
         PATH_MTU_CACHE_ENTRIES, PATH_MTU_LIFETIME.count(), ICMP_ERROR_INTERVAL.count(), MAX_TCP_CONNECTIONS, MAX_TCP_LISTENERS, MAX_TCP_READ,
         TCP_SEND_BUFFER, TCP_RECEIVE_BUFFER, TCP_CHALLENGE_ACK_INTERVAL.count(), TCP_TIME_WAIT.count(), TCP_TIME_WAIT_ENTRIES,
         TCP_FIN_WAIT_2_TIMEOUT.count(), TCP_MIN_RTO.count(), TCP_MAX_RTO.count(), TCP_R1, TCP_R2.count(), TCP_SYN_R2.count(),
-        TCP_DELAYED_ACK.count(), TCP_SWS_OVERRIDE.count(), TCP_OUT_OF_ORDER_RANGES, DNS_CACHE_ENTRIES, DNS_MAX_TTL.count(),
+        TCP_DELAYED_ACK.count(), TCP_SWS_OVERRIDE.count(), TCP_OUT_OF_ORDER_RANGES, TCP_SACK_RANGES, DNS_CACHE_ENTRIES, DNS_MAX_TTL.count(),
         DNS_RETRY_INTERVAL.count(), DNS_ATTEMPTS, DHCP_MAX_REQUESTS, DHCP_MAX_REBOOT_REQUESTS, FRAME_TRACE_BYTES);
 
     static_assert(MAX_NETWORK_INTERFACES >= 1);
@@ -215,10 +219,12 @@ namespace minimaltcpip::network_stack_limits
     static_assert(FIRST_EPHEMERAL_PORT >= 1024, "below 1024 are the well-known ports");
     static_assert((ARP_OTHERS_ENTRIES >= 1) && (ARP_OTHERS_ENTRIES < ARP_CACHE_ENTRIES));
     static_assert((ARP_MAX_REQUESTS >= 1) && (DNS_ATTEMPTS >= 1) && (DHCP_MAX_REQUESTS >= 1));
+    static_assert(ARP_LIFETIME > ARP_MAX_REQUESTS * ARP_RETRY_INTERVAL, "a host in use is asked again before its entry expires");
     static_assert((IPV4_REASSEMBLY_TIMEOUT >= seconds(60)) && (IPV4_REASSEMBLY_TIMEOUT <= seconds(120)), "RFC 1122 3.3.2: 60 to 120 s");
     static_assert((MAX_TCP_CONNECTIONS >= 1) && (MAX_TCP_CONNECTIONS <= 32), "the network task keeps a bit per connection");
-    static_assert((MAX_TCP_READ >= 1) && (MAX_TCP_READ <= TCP_RECEIVE_BUFFER));
+    static_assert((MAX_TCP_READ >= 1) && (2 * MAX_TCP_READ <= TCP_RECEIVE_BUFFER), "what is being read must not close the window");
     static_assert((TCP_SEND_BUFFER >= 1) && (TCP_RECEIVE_BUFFER >= 1));
+    static_assert((TCP_OUT_OF_ORDER_RANGES >= 1) && (TCP_SACK_RANGES >= 1));
     static_assert(TCP_MIN_RTO <= TCP_MAX_RTO);
     static_assert(TCP_SYN_R2 >= milliseconds(180000), "RFC 9293 MUST-23");
 } // namespace minimaltcpip::network_stack_limits

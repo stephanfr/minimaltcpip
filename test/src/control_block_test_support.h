@@ -16,7 +16,7 @@
 
 namespace minimaltcpip
 {
-    //  Records what a control block sends, and answers each send with result_.
+    //  Records what a control block sends, and answers each send with result_.  A segment refused as BUSY isn't recorded.
 
     class recording_sender : public control_block_sender
     {
@@ -37,7 +37,7 @@ namespace minimaltcpip
             size_t                                payload_length_ = 0;
         };
 
-        static constexpr size_t SEGMENT_CAPACITY = 32;
+        static constexpr size_t SEGMENT_CAPACITY = 64;
 
         struct sent_segment
         {
@@ -68,8 +68,13 @@ namespace minimaltcpip
             return result();
         }
 
-        send_result send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload) override
+        send_result send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, const byte_pieces &payload) override
         {
+            if (result_ == send_result_code::BUSY)
+            {
+                return result();
+            }
+
             CHECK_TRUE(segments_sent_ < SEGMENT_CAPACITY);
 
             sent_segment &sent = segments_[segments_sent_++];

@@ -186,6 +186,13 @@ namespace
         table.add(ENTRY);
 
         CheckAnswer(Answer::REOPEN, Input(1001, {.syn_ = true}));
+
+        //  What opens it needs the old sequence numbers, and then removes it.
+
+        CHECK_TRUE(table.find(CONNECTION)->snd_nxt_ == ENTRY.snd_nxt_);
+        table.remove(OTHER_CONNECTION);
+        CHECK_EQUAL(1U, table.size());
+        table.remove(CONNECTION);
         CHECK_FALSE(table.find(CONNECTION).has_value());
         CHECK_EQUAL(0U, table.size());
     }

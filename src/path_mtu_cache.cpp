@@ -10,9 +10,9 @@ namespace minimaltcpip
 {
     namespace
     {
-        //  RFC 1191 7's, highest first.
+        //  RFC 1191 7's that are above MIN_MTU, highest first.
 
-        constexpr minstd::array<uint32_t, 11> PLATEAUS = {65535, 32000, 17914, 8166, 4352, 2002, 1492, 1006, 508, 296, path_mtu_cache::MIN_MTU};
+        constexpr minstd::array<uint32_t, 8> PLATEAUS = {65535, 32000, 17914, 8166, 4352, 2002, 1492, 1006};
 
         uint32_t plateau_below(uint32_t length) noexcept
         {

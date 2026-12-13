@@ -64,7 +64,7 @@ namespace minimaltcpip
 
         static constexpr uint32_t        QUEUE_DEPTH = network_stack_limits::UDP_QUEUE_DEPTH;
 
-        using receive_result = minstd::value_result<receive_udp_result_code, received_datagram>;
+        using receive_result = minstd::reference_result<receive_udp_result_code, const received_datagram>;
         using error_result = minstd::value_result<receive_udp_result_code, udp_error>;
 
         explicit udp_socket_block( udp_port port ) noexcept
@@ -95,7 +95,7 @@ namespace minimaltcpip
             return port_;
         }
 
-        //  The oldest datagram, or EMPTY.
+        //  The oldest datagram, or EMPTY.  It is the caller's to read until the next receive(), which lets it go.
 
         receive_result                   receive() noexcept;
 
@@ -107,10 +107,9 @@ namespace minimaltcpip
 
         udp_port                                              port_;
         latest_value<udp_error>                               error_;
-        ring_queue<received_datagram, QUEUE_DEPTH>            queue_;
+        ring_queue<received_datagram, QUEUE_DEPTH + 1>        queue_;                    //  one more for what is being read
+        uint32_t                                              reading_ = 0;              //  the receiver's: it has the front
         uint32_t                                              receiver_waiting_ = 1;
-
-        receive_result                   take() noexcept;
     };
 
     static_assert(control_block<udp_socket_block>);

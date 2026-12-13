@@ -39,7 +39,11 @@ namespace minimaltcpip
     public:
         static constexpr uint32_t ENTRIES = network_stack_limits::PATH_MTU_CACHE_ENTRIES;
         static constexpr milliseconds LIFETIME = network_stack_limits::PATH_MTU_LIFETIME;
-        static constexpr uint32_t MIN_MTU = 68; //  RFC 791
+
+        //  The least it believes, as Linux does.  RFC 791 allows 68, but real paths carry more, and a forged report of
+        //      one would leave segments with little more than their headers.
+
+        static constexpr uint32_t MIN_MTU = 552;
 
         //  What a router said: its next hop's MTU, 0 from a router older than RFC 1191, and the length of the datagram it
         //      refused.  Name the fields, as they share a type.

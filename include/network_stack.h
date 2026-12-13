@@ -76,7 +76,7 @@ namespace minimaltcpip
 	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
 	//      doesn't matter.
 	//
-	//      It holds its tables and queues inline, some 315 KB with the default limits.  create() allocates them all at
+	//      It holds its tables and queues inline, some 325 KB with the default limits.  create() allocates them all at
 	//      once, and is the only way to make one, so none can be on a task stack or without a key.
 
 #ifdef INCLUDE_TEST_HELPERS
@@ -208,7 +208,7 @@ namespace minimaltcpip
 
 			send_result send_tcp( const ipv4_endpoints&          addresses,
                                   const tcp_segment_fields&      fields,
-                                  byte_view                      payload ) override;
+                                  const byte_pieces&             payload ) override;
 
 		private:
 			network_stack&          stack_;

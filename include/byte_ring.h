@@ -6,26 +6,30 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+#include <array>
 
 #include "net_bytes.h"
 
 namespace minimaltcpip
 {
     //  Up to CAPACITY bytes held inline, first in, first out, and any of them can be read without taking them out.
-    //      What doesn't fit is refused, and every read and write goes through byte_buffer's checks.  Bytes can also be
-    //      written into the free space past the end, and added later, until the ring is sealed.
+    //      What doesn't fit is refused.  Bytes can also be written into the free space past the end, and added later,
+    //      until the ring is sealed.
     //
     //      One producer and one consumer may each run on its own task or core, without a lock: the producer calls
-    //      append(), put_past_end(), extend() and remaining(), the consumer copy(), consume() and length(), and either
-    //      may seal().  Each sees the other's side only grow, so what it reads of it is a safe underestimate.  The
+    //      append(), put_past_end(), extend() and remaining(), the consumer the rest, and either may seal().  Each sees the other's side only grow, so what it reads of it is a safe underestimate.  The
     //      indices are 32-bit atomics, sequentially consistent, so a flag stored by one side after its index is seen by
     //      the other with the index.
     //
     //      byte_ring<16> ring;
     //
     //      const size_t taken = ring.append(data);                     //  the producer: as much of 'data' as fits
-    //      const byte_buffer<4> first = ring.copy<4>(0, 4);            //  the consumer: still in the ring
+    //      const byte_pieces first = ring.pieces(0, 4);                //  the consumer: still in the ring
     //      ring.consume(first.length());
+    //
+    //      A consumer that only reads in order can use next() and unread() instead of pieces(), consume() and length().
 
     template <size_t CAPACITY>
     class byte_ring
@@ -49,9 +53,10 @@ namespace minimaltcpip
         }
 
     public:
+        //  The storage isn't cleared, as it can be large: only what was written is ever read.
+
         byte_ring() noexcept
         {
-            ring_.append_zeros(CAPACITY);
         }
 
         size_t length() const noexcept
@@ -102,8 +107,8 @@ namespace minimaltcpip
             const size_t position = advanced(end, offset) % CAPACITY;
             const size_t before_wrap = (count < CAPACITY - position) ? count : CAPACITY - position;
 
-            ring_.put(position, bytes.first(before_wrap));
-            ring_.put(0, bytes.subview(before_wrap, count - before_wrap));
+            store(position, bytes.first(before_wrap));
+            store(0, bytes.subview(before_wrap, count - before_wrap));
 
             return count;
         }
@@ -131,28 +136,24 @@ namespace minimaltcpip
             return count;
         }
 
-        //  At most 'length' bytes from 'offset', cut off at LENGTH.  They stay in the ring.
+        //  At most 'length' bytes from 'offset', where they lie until consumed.
 
-        template <size_t LENGTH>
-        byte_buffer<LENGTH> copy(size_t offset, size_t length) const noexcept
+        byte_pieces pieces(size_t offset, size_t length) const noexcept
         {
-            byte_buffer<LENGTH> bytes;
             const uint32_t start = load(start_);
             const size_t held = between(start, load(end_) & ~SEALED);
 
-            if (offset < held)
+            if (offset >= held)
             {
-                const size_t available = held - offset;
-                const size_t count = (length < available) ? length : available;
-                const size_t position = advanced(start, offset) % CAPACITY;
-                const size_t before_wrap = (count < CAPACITY - position) ? count : CAPACITY - position;
-                const byte_view stored = ring_.view();
-
-                bytes.append(stored.subview(position, before_wrap));
-                bytes.append(stored.subview(0, count - before_wrap));
+                return byte_pieces();
             }
 
-            return bytes;
+            const size_t available = held - offset;
+            const size_t count = (length < available) ? length : available;
+            const size_t position = advanced(start, offset) % CAPACITY;
+            const byte_view before_wrap = byte_view(ring_).subview(position, count);
+
+            return byte_pieces(before_wrap, byte_view(ring_).first(count - before_wrap.length()));
         }
 
         //  Takes out the first 'length' bytes, or all of them if there are fewer.
@@ -164,10 +165,45 @@ namespace minimaltcpip
             __atomic_store_n(&start_, advanced(load(start_), (length < held) ? length : held), __ATOMIC_SEQ_CST);
         }
 
+        //  What next() hasn't given.
+
+        size_t unread() const noexcept
+        {
+            return between(load(read_), load(end_) & ~SEALED);
+        }
+
+        //  Takes out what the last next() gave, then gives the oldest bytes left, where they lie: up to 'most', and no
+        //      further than the wrap.
+
+        byte_view next(size_t most) noexcept
+        {
+            const uint32_t read = load(read_);
+
+            __atomic_store_n(&start_, read, __ATOMIC_SEQ_CST);
+
+            const size_t held = between(read, load(end_) & ~SEALED);
+            const byte_view bytes = byte_view(ring_).subview(read % CAPACITY, (most < held) ? most : held);
+
+            __atomic_store_n(&read_, advanced(read, bytes.length()), __ATOMIC_SEQ_CST);
+
+            return bytes;
+        }
+
     private:
-        byte_buffer<CAPACITY>   ring_;
-        uint32_t                start_ = 0;         //  the consumer's
-        uint32_t                end_ = 0;           //  the producer's, and SEALED
+        uint32_t                            start_ = 0;         //  the consumer's
+        uint32_t                            read_ = 0;          //  the consumer's: where next() goes on
+        uint32_t                            end_ = 0;           //  the producer's, and SEALED
+        minstd::array<uint8_t, CAPACITY>    ring_;
+
+        //  Within the ring: put_past_end() has cut 'bytes' to fit.
+
+        void store( size_t position, byte_view bytes ) noexcept
+        {
+            if (!bytes.empty())
+            {
+                memcpy(ring_.data() + position, bytes.data(), bytes.length());
+            }
+        }
 
         static uint32_t load( const uint32_t &index ) noexcept
         {

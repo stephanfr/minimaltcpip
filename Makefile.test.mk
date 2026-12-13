@@ -33,7 +33,7 @@ LDLIBS = -lCppUTest -lCppUTestExt -lminimalstdio -lminimalclib -lminimalstdlib
 
 .PRECIOUS: $(TEST_EXE)
 
-test: clean checkdirs $(TEST_EXE) small-config compile-checks readme-check
+test: clean checkdirs $(TEST_EXE) configs compile-checks readme-check
 
 #  Code that must not compile, checked with minimalstdlib's script.  An owner or a result left unused is an error there.
 
@@ -53,32 +53,38 @@ compile-checks:
 readme-check:
 	@python3 tools/check_readme.py README.md test/src/network_stack_tcp_test.cpp
 
-#  The library again, built with test/small_config/minimaltcpip_config.h, and the tests that check its limits took.
+#  The library again, built with each test/<config>/minimaltcpip_config.h, and the tests that check what its limits do.
 
-SMALL_CONFIG_ROOT := $(TEST_BUILD_ROOT)/small_config
-SMALL_CONFIG_OBJ := $(patsubst $(SRC_ROOT)/%.cpp,$(SMALL_CONFIG_ROOT)/src/%.o,$(CPP_SRC)) $(SMALL_CONFIG_ROOT)/small_config_test.o $(SMALL_CONFIG_ROOT)/cpputest_main.o
-SMALL_CONFIG_EXE := $(SMALL_CONFIG_ROOT)/small_config.exe
-SMALL_CONFIG_INCLUDE_DIRS := -Itest/small_config -I$(CPP_TEST_SRC_ROOT) $(INCLUDE_DIRS)
+CONFIGS := small_config long_link_config
 
-.PHONY: small-config
+.PHONY: configs $(CONFIGS)
 
-small-config: $(SMALL_CONFIG_EXE)
+configs: $(CONFIGS)
 
-$(SMALL_CONFIG_EXE): $(SMALL_CONFIG_OBJ)
-	$(LD) $(SMALL_CONFIG_OBJ) $(LDFLAGS) $(LDLIBS) -o $@
-	$(TEST_RUNNER) ./$@
+define CONFIG_RULES
+$(1)_ROOT := $$(TEST_BUILD_ROOT)/$(1)
+$(1)_OBJ := $$(patsubst $$(SRC_ROOT)/%.cpp,$$($(1)_ROOT)/src/%.o,$$(CPP_SRC)) \
+	$$(patsubst test/$(1)/%.cpp,$$($(1)_ROOT)/%.o,$$(wildcard test/$(1)/*.cpp)) $$($(1)_ROOT)/cpputest_main.o
+$(1)_COMPILE = @mkdir -p $$(dir $$@) && $$(CC) -Itest/$(1) -I$$(CPP_TEST_SRC_ROOT) $$(INCLUDE_DIRS) $$(CPP_FLAGS) $$(TEST_CPP_FLAGS) \
+	$$(TEST_OPTIMIZATION_FLAGS) -c $$< -o $$@
 
-$(SMALL_CONFIG_ROOT)/src/%.o: $(SRC_ROOT)/%.cpp
-	@mkdir -p $(dir $@)
-	$(CC) $(SMALL_CONFIG_INCLUDE_DIRS) $(CPP_FLAGS) $(TEST_CPP_FLAGS) $(TEST_OPTIMIZATION_FLAGS) -c $< -o $@
+$(1): $$($(1)_ROOT)/$(1).exe
 
-$(SMALL_CONFIG_ROOT)/small_config_test.o: test/small_config/small_config_test.cpp test/small_config/minimaltcpip_config.h
-	@mkdir -p $(dir $@)
-	$(CC) $(SMALL_CONFIG_INCLUDE_DIRS) $(CPP_FLAGS) $(TEST_CPP_FLAGS) $(TEST_OPTIMIZATION_FLAGS) -c $< -o $@
+$$($(1)_ROOT)/$(1).exe: $$($(1)_OBJ)
+	$$(LD) $$($(1)_OBJ) $$(LDFLAGS) $$(LDLIBS) -o $$@
+	$$(TEST_RUNNER) ./$$@
 
-$(SMALL_CONFIG_ROOT)/cpputest_main.o: $(CPP_TEST_SRC_ROOT)/cpputest_main.cpp
-	@mkdir -p $(dir $@)
-	$(CC) $(SMALL_CONFIG_INCLUDE_DIRS) $(CPP_FLAGS) $(TEST_CPP_FLAGS) $(TEST_OPTIMIZATION_FLAGS) -c $< -o $@
+$$($(1)_ROOT)/src/%.o: $$(SRC_ROOT)/%.cpp
+	$$($(1)_COMPILE)
+
+$$($(1)_ROOT)/%.o: test/$(1)/%.cpp
+	$$($(1)_COMPILE)
+
+$$($(1)_ROOT)/cpputest_main.o: $$(CPP_TEST_SRC_ROOT)/cpputest_main.cpp
+	$$($(1)_COMPILE)
+endef
+
+$(foreach config,$(CONFIGS),$(eval $(call CONFIG_RULES,$(config))))
 
 $(TEST_EXE): $(TEST_OBJ) $(OBJ)
 	$(LD) $(OBJ) $(TEST_OBJ) $(LDFLAGS) $(LDLIBS) -o $(TEST_EXE)

@@ -341,6 +341,13 @@ namespace minimaltcpip
 
         step on_syn_sent(const tcp_input &input, control_block_sender &sender);
         step on_synchronized(const tcp_input &input, control_block_sender &sender);
+        void refuse(const tcp_segment &segment, stack_time now, control_block_sender &sender);
+        bool finish_handshake(const tcp_segment &segment, stack_time now, control_block_sender &sender);
+        bool acknowledges_in_range(const tcp_segment &segment) const noexcept;
+        step close_our_side(stack_time now) noexcept;
+        step close_peers_side(stack_time now) noexcept;
+        step take_data(const tcp_segment &segment, stack_time now, step taken) noexcept;
+        bool has_news() const noexcept;
         bool take_acknowledgment(const tcp_segment &segment, stack_time now, control_block_sender &sender);
         bool duplicate(const tcp_segment &segment) const noexcept;
         bool take_duplicate(stack_time now, control_block_sender &sender);
@@ -397,6 +404,11 @@ namespace minimaltcpip
         size_t usable() const noexcept;
         size_t sendable() const noexcept;
         bool transmit(owed_ack ack, stack_time now, control_block_sender &sender);
+        void restart_after_idle(stack_time now) noexcept;
+        bool send_unsent(stack_time now, control_block_sender &sender);
+        bool send_fin(stack_time now, control_block_sender &sender);
+        void acknowledge(owed_ack ack, stack_time now, control_block_sender &sender);
+        void set_window_timers(stack_time now) noexcept;
         void send_held(stack_time now, control_block_sender &sender);
         bool resend_lost(stack_time now, control_block_sender &sender);
         uint32_t send_again(tcp_sequence from, uint32_t most, stack_time now, control_block_sender &sender);

@@ -1916,52 +1916,22 @@ namespace minimaltcpip
         publish_state(connection);
 
         tcp_connection_record &record = *found;
-        const tcp_status after = record.block_.status();
+        const tcp_status status = record.block_.status();
 
-        if (const index_result index = binding_with(after.endpoints_.local_.ip_address_); taken.negative_advice_ && index)
+        if (const index_result index = binding_with(status.endpoints_.local_.ip_address_); taken.negative_advice_ && index)
         {
-            output_.doubt_route(*index, after.endpoints_.remote_.ip_address_);
+            output_.doubt_route(*index, status.endpoints_.remote_.ip_address_);
         }
 
-        if (taken.event_ == completion_event::CONNECTED)
-        {
-            record.established_ = true;
-            record.order_ = ++tcp_order_;
-            increment(after.passive_ ? counter::TCP_ACCEPTS : counter::TCP_CONNECTS);
-        }
-
-        if ((taken.event_ == completion_event::SETTLED) && !record.established_)
-        {
-            increment(counter::TCP_CONNECT_FAILURES);
-        }
+        count_opening(record, taken);
 
         switch (record.keeper_)
         {
         case tcp_keeper::OWNER:
-            if (taken.event_ && (*taken.event_ != completion_event::RECEIVED))
-            {
-                complete({.which_ = connection, .event_ = *taken.event_});
-            }
+            tell_owner(connection, record, before, taken);
+            offer_window(connection, record, now);
 
-            //  A reader on another task may have taken what 'before' counted, so a reader that found nothing decides.
-
-            if ((readable(after) && record.block_.take_reader_waiting()) || (after.urgent_ > before.urgent_))       //  urgent data: MUST-32
-            {
-                complete({.which_ = connection, .event_ = completion_event::RECEIVED});
-            }
-
-            if ((after.state_ != tcp_state::CLOSED) && record.block_.take_wants_room())
-            {
-                complete({.which_ = connection, .event_ = completion_event::SENDABLE});
-            }
-
-            {
-                owner_sender sender(*this, connection, now);
-
-                record.block_.offer_window(sender);
-            }
-
-            if (after.state_ == tcp_state::CLOSED)
+            if (status.state_ == tcp_state::CLOSED)
             {
                 dispatcher_.unbind(connection);
             }
@@ -1978,13 +1948,9 @@ namespace minimaltcpip
 
             //  Nothing is read yet, but whoever accepts it must know when a read has freed enough to tell the peer.
 
-            {
-                owner_sender sender(*this, connection, now);
+            offer_window(connection, record, now);
 
-                record.block_.offer_window(sender);
-            }
-
-            if (after.state_ == tcp_state::CLOSED)
+            if (status.state_ == tcp_state::CLOSED)
             {
                 free_connection(connection);
             }
@@ -1996,6 +1962,50 @@ namespace minimaltcpip
             finish_alone(connection, record, now);
             break;
         }
+    }
+
+    void network_stack::count_opening(tcp_connection_record &record, const step &taken)
+    {
+        if (taken.event_ == completion_event::CONNECTED)
+        {
+            record.established_ = true;
+            record.order_ = ++tcp_order_;
+            increment(record.block_.status().passive_ ? counter::TCP_ACCEPTS : counter::TCP_CONNECTS);
+        }
+
+        if ((taken.event_ == completion_event::SETTLED) && !record.established_)
+        {
+            increment(counter::TCP_CONNECT_FAILURES);
+        }
+    }
+
+    void network_stack::tell_owner(control_block_id connection, tcp_connection_record &record, const tcp_status &before, const step &taken)
+    {
+        const tcp_status after = record.block_.status();
+
+        if (taken.event_ && (*taken.event_ != completion_event::RECEIVED))
+        {
+            complete({.which_ = connection, .event_ = *taken.event_});
+        }
+
+        //  A reader on another task may have taken what 'before' counted, so a reader that found nothing decides.
+
+        if ((readable(after) && record.block_.take_reader_waiting()) || (after.urgent_ > before.urgent_))       //  urgent data: MUST-32
+        {
+            complete({.which_ = connection, .event_ = completion_event::RECEIVED});
+        }
+
+        if ((after.state_ != tcp_state::CLOSED) && record.block_.take_wants_room())
+        {
+            complete({.which_ = connection, .event_ = completion_event::SENDABLE});
+        }
+    }
+
+    void network_stack::offer_window(control_block_id connection, tcp_connection_record &record, stack_time now)
+    {
+        owner_sender sender(*this, connection, now);
+
+        record.block_.offer_window(sender);
     }
 
     void network_stack::finish_alone(control_block_id connection, tcp_connection_record &record, stack_time now)

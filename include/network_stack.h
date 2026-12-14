@@ -763,6 +763,18 @@ namespace minimaltcpip
                                                      const step&             taken,
                                                      stack_time              now );
 
+		void                         count_opening( tcp_connection_record&        record,
+                                                    const step&                   taken );
+
+		void                         tell_owner( control_block_id              connection,
+                                                 tcp_connection_record&        record,
+                                                 const tcp_status&             before,
+                                                 const step&                   taken );
+
+		void                         offer_window( control_block_id              connection,
+                                                   tcp_connection_record&        record,
+                                                   stack_time                    now );
+
 		//  Frees one that has ended, or moves it to the TIME-WAIT table.  Data that reaches one whose owner closed it is
 		//      lost, so the peer gets a RST (RFC 9293 SHLD-3).
 

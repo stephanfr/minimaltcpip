@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <optional>
 #include <result>
 
 #include "control_block.h"
@@ -144,7 +146,7 @@ namespace minimaltcpip
         //  More could never be in flight, whatever the peer offers.
 
         static constexpr uint32_t LARGEST_WINDOW =
-            (network_stack_limits::TCP_SEND_BUFFER > UINT16_MAX) ? static_cast<uint32_t>(network_stack_limits::TCP_SEND_BUFFER) : UINT16_MAX;
+            static_cast<uint32_t>(minstd::max<size_t>(network_stack_limits::TCP_SEND_BUFFER, UINT16_MAX));
 
         static constexpr uint8_t RECEIVE_SHIFT = tcp_window_shift_for(network_stack_limits::TCP_RECEIVE_BUFFER);
 
@@ -385,9 +387,9 @@ namespace minimaltcpip
         step time_wait(stack_time now) noexcept;
 
         tcp_endpoints endpoints() const noexcept;
+        bool in_handshake() const noexcept;
         bool sending() const noexcept;
         bool receiving() const noexcept;
-        bool failed() const noexcept;
         uint32_t largest_window() const noexcept;
         uint16_t window_field(bool syn) const noexcept;
         tcp_sack_blocks blocks_to_report() const noexcept;

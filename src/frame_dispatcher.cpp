@@ -30,18 +30,18 @@ namespace minimaltcpip
 
         for (size_t i = 0; i < ENTRIES; i++)
         {
-            const entry &existing = entries_[i];
+            const minstd::optional<entry> &existing = entries_[i];
 
-            if (!existing.used_)
+            if (!existing)
             {
                 free = (free == ENTRIES) ? i : free;
                 continue;
             }
 
-            const bool overlaps = !key.binding_ || !existing.key_.binding_ || (*key.binding_ == *existing.key_.binding_);
-            const bool over_reserved = key.binding_ && !existing.key_.binding_ && (existing.owner_.kind_ == control_block_kind::NONE);
+            const bool overlaps = !key.binding_ || !existing->key_.binding_ || (*key.binding_ == *existing->key_.binding_);
+            const bool over_reserved = key.binding_ && !existing->key_.binding_ && (existing->owner_.kind_ == control_block_kind::NONE);
 
-            if (same_local(key, existing.key_) && overlaps && !over_reserved)
+            if (same_local(key, existing->key_) && overlaps && !over_reserved)
             {
                 return minstd::unexpected(bind_result_code::IN_USE);
             }
@@ -52,7 +52,7 @@ namespace minimaltcpip
             return minstd::unexpected(bind_result_code::FULL);
         }
 
-        entries_[free] = {.key_ = key, .owner_ = owner, .used_ = true};
+        entries_[free] = entry{.key_ = key, .owner_ = owner};
 
         return {};
     }
@@ -64,11 +64,11 @@ namespace minimaltcpip
             return;
         }
 
-        for (entry &bound : entries_)
+        for (minstd::optional<entry> &bound : entries_)
         {
-            if (bound.used_ && (bound.owner_ == owner))
+            if (bound && (bound->owner_ == owner))
             {
-                bound = entry();
+                bound.reset();
             }
         }
     }
@@ -79,31 +79,31 @@ namespace minimaltcpip
 
         if (key.connection_)
         {
-            for (const entry &bound : entries_)
+            for (const minstd::optional<entry> &bound : entries_)
             {
-                if (bound.used_ && same_local(key, bound.key_))
+                if (bound && same_local(key, bound->key_))
                 {
-                    return bound.owner_;
+                    return bound->owner_;
                 }
             }
         }
 
         const dispatch_key without_connection = {.ethertype_ = key.ethertype_, .protocol_ = key.protocol_, .local_ = key.local_, .binding_ = key.binding_};
 
-        for (const entry &bound : entries_)
+        for (const minstd::optional<entry> &bound : entries_)
         {
-            if (!bound.used_ || !same_local(without_connection, bound.key_))
+            if (!bound || !same_local(without_connection, bound->key_))
             {
                 continue;
             }
 
-            if (!bound.key_.binding_)
+            if (!bound->key_.binding_)
             {
-                any_interface = bound.owner_;
+                any_interface = bound->owner_;
             }
-            else if (key.binding_ && (*key.binding_ == *bound.key_.binding_))
+            else if (key.binding_ && (*key.binding_ == *bound->key_.binding_))
             {
-                return bound.owner_;
+                return bound->owner_;
             }
         }
 
@@ -112,9 +112,9 @@ namespace minimaltcpip
 
     bool frame_dispatcher::in_use(const dispatch_key &key) const
     {
-        for (const entry &bound : entries_)
+        for (const minstd::optional<entry> &bound : entries_)
         {
-            if (bound.used_ && same_local(key, bound.key_))
+            if (bound && same_local(key, bound->key_))
             {
                 return true;
             }
@@ -127,9 +127,9 @@ namespace minimaltcpip
     {
         size_t used = 0;
 
-        for (const entry &bound : entries_)
+        for (const minstd::optional<entry> &bound : entries_)
         {
-            used += bound.used_ ? 1 : 0;
+            used += bound ? 1 : 0;
         }
 
         return used;

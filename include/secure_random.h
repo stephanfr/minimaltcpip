@@ -41,6 +41,10 @@ namespace minimaltcpip
 
         uint64_t operator()() noexcept;
 
+        //  Made of the next numbers.
+
+        stack_key::bytes_type next_key() noexcept;
+
     private:
         static constexpr size_t NUMBERS = 4;        //  what is left of a block after the next key
 

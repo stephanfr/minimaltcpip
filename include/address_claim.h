@@ -9,7 +9,6 @@
 #include <optional>
 #include <random>
 #include <result>
-#include <string_view>
 
 #include "arp.h"
 #include "ipv4_address.h"
@@ -115,13 +114,6 @@ namespace minimaltcpip
         {
             return state_;
         }
-
-        ipv4_address address() const noexcept
-        {
-            return ip_address_;
-        }
-
-        static minstd::string_view to_string(claim_state    state) noexcept;
 
     private:
 

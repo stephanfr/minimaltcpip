@@ -90,9 +90,7 @@ namespace minimaltcpip
 
         //  Unlike UDP's, a TCP checksum is never left out, and a computed 0 is sent as 0.
 
-        if (checksum_finish(checksum_add(ipv4_pseudo_header_sum({.source_ = packet.source(), .destination_ = packet.destination()},
-                                                                ipv4_header::PROTOCOL_TCP, data.length()),
-                                         data)) != 0)
+        if (ipv4_transport_checksum({.source_ = packet.source(), .destination_ = packet.destination()}, ipv4_header::PROTOCOL_TCP, data) != 0)
         {
             return minstd::unexpected(parse_result_code::BAD_CHECKSUM);
         }
@@ -177,7 +175,7 @@ namespace minimaltcpip
             return tcp_segment::HEADER_SIZE + (mss_ ? 4 : 0) + (sack_permitted_ ? 4 : 0) + (window_shift_ ? 4 : 0);
         }
 
-        return tcp_segment::HEADER_SIZE + ((sack_.size() > 0) ? (2 + SACK_HEADER_LENGTH + sack_.size() * SACK_BLOCK_LENGTH) : 0);
+        return tcp_segment::HEADER_SIZE + (!sack_.empty() ? (2 + SACK_HEADER_LENGTH + sack_.size() * SACK_BLOCK_LENGTH) : 0);
     }
 
     minstd::string_view tcp_segment::to_string(parse_result_code code) noexcept
@@ -243,27 +241,21 @@ namespace minimaltcpip
             header.append(*fields.window_shift_);
         }
 
-        if (!fields.control_.syn_ && (fields.sack_.size() > 0))
+        if (!fields.control_.syn_ && !fields.sack_.empty())
         {
             header.append(OPTION_NO_OPERATION);
             header.append(OPTION_NO_OPERATION);
             header.append(OPTION_SACK);
             header.append(static_cast<uint8_t>(SACK_HEADER_LENGTH + fields.sack_.size() * SACK_BLOCK_LENGTH));
 
-            for (size_t i = 0; i < fields.sack_.size(); i++)
+            for (const tcp_sequence_range &block : fields.sack_)
             {
-                header.append_be32(fields.sack_[i].begin_.value());
-                header.append_be32(fields.sack_[i].end_.value());
+                header.append_be32(block.begin_.value());
+                header.append_be32(block.end_.value());
             }
         }
 
-        //  The header is of even length, so the payload's sum carries on from it.
-
-        const uint32_t sum = checksum_add(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_TCP, header_length + payload.length()),
-                                                       header.view()),
-                                          payload);
-
-        header.put_be16(CHECKSUM_OFFSET, checksum_finish(sum));
+        header.put_be16(CHECKSUM_OFFSET, ipv4_transport_checksum(endpoints, ipv4_header::PROTOCOL_TCP, header.view(), payload));
 
         return ipv4_datagram(ipv4_header::PROTOCOL_TCP, endpoints, identification, {.header_ = header.view(), .data_ = payload});
     }

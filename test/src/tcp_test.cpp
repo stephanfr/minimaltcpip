@@ -242,7 +242,7 @@ namespace
 
         for (uint32_t blocks = 0; blocks <= 5; blocks++)
         {
-            const size_t held = (blocks < tcp_sack_blocks::MAX_BLOCKS) ? blocks : tcp_sack_blocks::MAX_BLOCKS;
+            const size_t held = (blocks < tcp_sack_blocks::CAPACITY) ? blocks : tcp_sack_blocks::CAPACITY;
             const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_view(DATA));
             const tcp_sack_blocks sack = Parse(datagram)->sack();
 

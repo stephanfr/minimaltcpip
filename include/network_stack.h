@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <memory_resource>
@@ -268,7 +269,6 @@ namespace minimaltcpip
 		using dhcp_status = minimaltcpip::dhcp_status;
 
 		using received_datagram = minimaltcpip::received_datagram;
-		using udp_error = minimaltcpip::udp_error;
 
 		enum class create_result_code : uint32_t
 		{
@@ -435,7 +435,7 @@ namespace minimaltcpip
 
 		uint32_t                     completions() const
 		{
-			return __atomic_load_n(&completions_, __ATOMIC_ACQUIRE);
+			return completions_.load(minstd::memory_order_acquire);
 		}
 
 		//  The signal_index() of each owner something was completed for since the last take, so a caller with a wait
@@ -559,12 +559,12 @@ namespace minimaltcpip
 
 		completion_signals<MAX_OWNERS>                                     signals_;
 
-		uint32_t          completions_ = 0;
+		minstd::atomic<uint32_t>  completions_{0};
 		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups, echoes, connections and listeners
 
 		minstd::optional<minstd::reference_wrapper<const serialization_check>>        serialization_check_;
 		minstd::optional<minstd::reference_wrapper<network_activity_listener>>        activity_listener_;
-		uint32_t          tcp_catching_up_ = 0;		   //  a bit per connection slot, for poll(); set without the lock
+		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for poll(); set without the lock
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
@@ -584,7 +584,24 @@ namespace minimaltcpip
 		{
 			publish_state(done.which_);
 			signals_.signal(signal_index(done.which_), done.which_.generation_, done.event_);
-			__atomic_store_n(&completions_, completions_ + 1, __ATOMIC_RELEASE);
+			completions_.store(completions_.load(minstd::memory_order_relaxed) + 1, minstd::memory_order_release);
+		}
+
+		void                         complete_address_change( uint32_t        index )
+		{
+			complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+		}
+
+		//  The same route, counted as IP_NO_ROUTE if there is none.
+
+		route_result                 counted( const route_result&        way ) noexcept
+		{
+			if (!way)
+			{
+				increment(counter::IP_NO_ROUTE);
+			}
+
+			return way;
 		}
 
 		//  What an echo, lookup, connection or binding owner reads of its state without the lock; nothing for other kinds.  Before

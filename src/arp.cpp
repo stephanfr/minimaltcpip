@@ -4,6 +4,8 @@
 
 #include "arp.h"
 
+#include <algorithm>
+
 #include "net_bytes.h"
 
 namespace minimaltcpip
@@ -253,7 +255,7 @@ namespace minimaltcpip
 
             const stack_time due = (wants_refresh(slot) && (slot.refresh_at_ < slot.deadline_)) ? slot.refresh_at_ : slot.deadline_;
 
-            next = (due < next) ? due : next;
+            next = minstd::min(due, next);
         }
 
         return next;

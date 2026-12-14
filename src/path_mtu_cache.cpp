@@ -4,6 +4,7 @@
 
 #include "path_mtu_cache.h"
 
+#include <algorithm>
 #include <array>
 
 namespace minimaltcpip
@@ -30,84 +31,48 @@ namespace minimaltcpip
 
     path_mtu_cache::mtu_result path_mtu_cache::mtu_for(uint32_t link, ipv4_address destination) const noexcept
     {
-        for (const entry &path : entries_)
+        const auto path = entries_.find([&](const entry &held)
+                                        { return held.is_for(link, destination); });
+
+        if (!path)
         {
-            if (path.used_ && (path.link_ == link) && (path.destination_ == destination))
-            {
-                return path.mtu_;
-            }
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        return path->mtu_;
     }
 
     void path_mtu_cache::learn(uint32_t link, ipv4_address destination, const report &reported, stack_time now) noexcept
     {
         const bool believable = (reported.next_hop_mtu_ != 0) && (reported.next_hop_mtu_ < reported.refused_length_);
         const uint32_t proposed = believable ? reported.next_hop_mtu_ : plateau_below(reported.refused_length_);
-        const uint32_t mtu = (proposed < MIN_MTU) ? MIN_MTU : proposed;
+        const uint32_t mtu = minstd::max(proposed, MIN_MTU);
 
-        uint32_t chosen = 0;
+        const mtu_result known = mtu_for(link, destination);
 
-        for (uint32_t i = 0; i < ENTRIES; i++)
+        if (known && (*known <= mtu))
         {
-            const entry &candidate = entries_[i];
-            const entry &current = entries_[chosen];
-
-            if (candidate.used_ && (candidate.link_ == link) && (candidate.destination_ == destination))
-            {
-                if (candidate.mtu_ <= mtu)
-                {
-                    return;
-                }
-
-                chosen = i;
-                break;
-            }
-
-            if (current.used_ && (!candidate.used_ || (candidate.expires_ < current.expires_)))
-            {
-                chosen = i;
-            }
+            return;
         }
 
-        entries_[chosen] = {.used_ = true, .link_ = link, .destination_ = destination, .mtu_ = mtu, .expires_ = now + LIFETIME};
+        entries_.replace([&](const entry &held)
+                         { return held.is_for(link, destination); },
+                         {.link_ = link, .destination_ = destination, .mtu_ = mtu, .expires_ = now + LIFETIME});
     }
 
     void path_mtu_cache::forget(uint32_t link) noexcept
     {
-        for (entry &path : entries_)
-        {
-            if (path.link_ == link)
-            {
-                path.used_ = false;
-            }
-        }
+        entries_.forget([&](const entry &held)
+                        { return held.link_ == link; });
     }
 
     void path_mtu_cache::poll(stack_time now) noexcept
     {
-        for (entry &path : entries_)
-        {
-            if (path.used_ && (now >= path.expires_))
-            {
-                path.used_ = false;
-            }
-        }
+        entries_.poll(now);
     }
 
     stack_time path_mtu_cache::next_deadline() const noexcept
     {
-        stack_time next = NO_DEADLINE;
-
-        for (const entry &path : entries_)
-        {
-            if (path.used_ && (path.expires_ < next))
-            {
-                next = path.expires_;
-            }
-        }
-
-        return next;
+        return entries_.next_deadline();
     }
 } // namespace minimaltcpip

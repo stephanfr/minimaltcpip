@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
 #include <array>
 
 namespace minimaltcpip
@@ -45,7 +46,7 @@ namespace minimaltcpip
         template <size_t LENGTH>
         constexpr byte_view(const minstd::array<uint8_t, LENGTH> &bytes, size_t length) noexcept
             : data_((length == 0) ? nullptr : bytes.data()),
-              length_((bytes.data() == nullptr) ? 0 : (length < LENGTH ? length : LENGTH))
+              length_((bytes.data() == nullptr) ? 0 : minstd::min(length, LENGTH))
         {
         }
 
@@ -94,9 +95,20 @@ namespace minimaltcpip
             return (static_cast<uint32_t>(be16(offset)) << 16) | be16(offset + 2);
         }
 
+        constexpr uint32_t le32(size_t offset) const noexcept
+        {
+            return operator[](offset) | (static_cast<uint32_t>(operator[](offset + 1)) << 8) | (static_cast<uint32_t>(operator[](offset + 2)) << 16) |
+                   (static_cast<uint32_t>(operator[](offset + 3)) << 24);
+        }
+
+        constexpr uint64_t le64(size_t offset) const noexcept
+        {
+            return le32(offset) | (static_cast<uint64_t>(le32(offset + 4)) << 32);
+        }
+
         constexpr byte_view first(size_t length) const noexcept
         {
-            return byte_view(data_, (length < length_) ? length : length_);
+            return byte_view(data_, minstd::min(length, length_));
         }
 
         //  At most 'length' bytes from 'offset'.
@@ -109,7 +121,7 @@ namespace minimaltcpip
             }
 
             const size_t available = length_ - offset;
-            return byte_view(data_ + offset, (length < available) ? length : available);
+            return byte_view(data_ + offset, minstd::min(length, available));
         }
 
         bool operator==(const byte_view &other) const noexcept
@@ -151,11 +163,6 @@ namespace minimaltcpip
             return first_.length() + second_.length();
         }
 
-        constexpr bool empty() const noexcept
-        {
-            return length() == 0;
-        }
-
         //  At most the first 'length' bytes.
 
         constexpr byte_pieces cut(size_t length) const noexcept
@@ -180,8 +187,6 @@ namespace minimaltcpip
     class byte_buffer
     {
     public:
-        static constexpr size_t MAX_LENGTH = CAPACITY;
-
         byte_buffer() noexcept
         {
         }
@@ -253,7 +258,7 @@ namespace minimaltcpip
 
         void append(byte_view bytes) noexcept
         {
-            const size_t count = (bytes.length() < remaining()) ? bytes.length() : remaining();
+            const size_t count = minstd::min(bytes.length(), remaining());
 
             if (count > 0)
             {
@@ -270,7 +275,7 @@ namespace minimaltcpip
 
         void append_zeros(size_t count) noexcept
         {
-            count = (count < remaining()) ? count : remaining();
+            count = minstd::min(count, remaining());
 
             memset(bytes_.data() + length_, 0, count);
             length_ += count;
@@ -295,7 +300,7 @@ namespace minimaltcpip
             if (offset < length_)
             {
                 const size_t room = length_ - offset;
-                const size_t count = (bytes.length() < room) ? bytes.length() : room;
+                const size_t count = minstd::min(bytes.length(), room);
 
                 if (count > 0)
                 {

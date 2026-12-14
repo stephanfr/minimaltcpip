@@ -7,9 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <optional>
 
+#include "inline_vector.h"
 #include "network_stack_limits.h"
 #include "tcp.h"
 
@@ -38,12 +38,12 @@ namespace minimaltcpip
 
         bool empty() const noexcept
         {
-            return count_ == 0;
+            return ranges_.empty();
         }
 
         void clear() noexcept
         {
-            count_ = 0;
+            ranges_.clear();
         }
 
         //  A range the peer holds, past SND.UNA and not past SND.NXT.  True if any of it is news.  When there are more
@@ -81,8 +81,7 @@ namespace minimaltcpip
     private:
         static constexpr size_t DUPLICATE_THRESHOLD = 3;
 
-        minstd::array<tcp_sequence_range, RANGES + 1>   ranges_;            //  in order, apart; one more while one is added
-        size_t                                          count_ = 0;
+        inline_vector<tcp_sequence_range, RANGES + 1>   ranges_;            //  in order, apart; one more while one is added
 
         bool lost_before(size_t index, uint32_t mss) const noexcept;
     };

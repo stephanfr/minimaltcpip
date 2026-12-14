@@ -4,12 +4,11 @@
 
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <result>
 
+#include "expiring_entries.h"
 #include "ipv4_address.h"
 #include "network_stack_limits.h"
 #include "stack_time.h"
@@ -29,11 +28,15 @@ namespace minimaltcpip
 
         struct alignas(16) entry
         {
-            bool used_ = false;
             uint32_t link_ = 0;
             ipv4_address destination_;
             uint32_t mtu_ = 0;
             stack_time expires_;
+
+            bool is_for(uint32_t link, ipv4_address destination) const noexcept
+            {
+                return (link_ == link) && (destination_ == destination);
+            }
         };
 
     public:
@@ -70,6 +73,6 @@ namespace minimaltcpip
         stack_time next_deadline() const noexcept;
 
     private:
-        minstd::array<entry, ENTRIES> entries_;
+        expiring_entries<entry, ENTRIES> entries_;
     };
 } // namespace minimaltcpip

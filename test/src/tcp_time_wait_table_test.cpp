@@ -26,7 +26,7 @@ namespace
 
     //  RCV.NXT is 1000.
 
-    const tcp_time_wait_entry ENTRY = {.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .ends_ = ENDS};
+    const tcp_time_wait_entry ENTRY = {.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS};
 
     //  A segment from the peer, built into a datagram and parsed back out of it.
 
@@ -104,8 +104,8 @@ namespace
     TEST(TcpTimeWaitTableTests, AConnectionAddedAgainReplacesItsEntry)
     {
         table.add(ENTRY);
-        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(1), .rcv_nxt_ = tcp_sequence(2), .ends_ = ENDS + milliseconds(1)});
-        table.add({.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(8000), .rcv_nxt_ = tcp_sequence(2000), .ends_ = ENDS + milliseconds(5)});
+        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(1), .rcv_nxt_ = tcp_sequence(2), .expires_ = ENDS + milliseconds(1)});
+        table.add({.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(8000), .rcv_nxt_ = tcp_sequence(2000), .expires_ = ENDS + milliseconds(5)});
 
         CHECK_EQUAL(2U, table.size());
         CHECK_EQUAL(8000U, table.find(CONNECTION)->snd_nxt_.value());
@@ -125,7 +125,7 @@ namespace
 
         for (uint32_t i = 0; i < tcp_time_wait_table::ENTRIES; i++)
         {
-            table.add({.endpoints_ = endpoints(i), .snd_nxt_ = tcp_sequence(i), .rcv_nxt_ = tcp_sequence(i), .ends_ = ends(i)});
+            table.add({.endpoints_ = endpoints(i), .snd_nxt_ = tcp_sequence(i), .rcv_nxt_ = tcp_sequence(i), .expires_ = ends(i)});
             soonest = (ends(i) < ends(soonest)) ? i : soonest;
         }
 
@@ -150,7 +150,7 @@ namespace
         const stack_time later = START + milliseconds(30000);
 
         CheckAnswer(Answer::ACKNOWLEDGE, Input(999, {.ack_ = true, .fin_ = true}, byte_view(), later));
-        CHECK_TRUE(table.find(CONNECTION)->ends_ == later + tcp_time_wait_table::DURATION);
+        CHECK_TRUE(table.find(CONNECTION)->expires_ == later + tcp_time_wait_table::DURATION);
         CHECK_TRUE(table.next_deadline() == later + tcp_time_wait_table::DURATION);
     }
 
@@ -166,7 +166,7 @@ namespace
         CheckAnswer(Answer::ACKNOWLEDGE, Input(5000, {.ack_ = true, .syn_ = true}));
         CheckAnswer(Answer::NOTHING, Input(1000, {.ack_ = true}));
 
-        CHECK_TRUE(table.find(CONNECTION)->ends_ == ENDS);
+        CHECK_TRUE(table.find(CONNECTION)->expires_ == ENDS);
     }
 
     TEST(TcpTimeWaitTableTests, OnlyAResetAtRcvNxtEndsTheEntry)
@@ -201,9 +201,9 @@ namespace
     {
         const Arriving fin(From(1000, {.ack_ = true, .fin_ = true}));
 
-        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .ends_ = ENDS});
+        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS});
 
         CheckAnswer(Answer::NOTHING, table.input(CONNECTION, fin.segment(), START));
-        CHECK_TRUE(table.find(OTHER_CONNECTION)->ends_ == ENDS);
+        CHECK_TRUE(table.find(OTHER_CONNECTION)->expires_ == ENDS);
     }
 } // namespace

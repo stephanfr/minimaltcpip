@@ -344,6 +344,8 @@ namespace minimaltcpip
 
         void            next_retry( stack_time              now );
 
+        void            drop_leases();
+
         void            reset_selecting( stack_time         began );
 
         void            begin_selecting( stack_time         now,
@@ -363,6 +365,33 @@ namespace minimaltcpip
 
         void            send_reboot_request( stack_time     now,
                                              dhcp_sender    &sender );
+
+        //  Counts the message as ignored.
+
+        event           ignore() noexcept;
+
+        event           input_selecting( const dhcp_message     &message,
+                                         stack_time             now,
+                                         dhcp_sender            &sender );
+
+        event           input_requesting( const dhcp_message    &message,
+                                          stack_time            now,
+                                          dhcp_sender           &sender );
+
+        event           input_renewing( const dhcp_message      &message,
+                                        stack_time              now,
+                                        dhcp_sender             &sender );
+
+        event           input_rebooting( const dhcp_message     &message,
+                                         stack_time             now,
+                                         dhcp_sender            &sender );
+
+        //  Begins checking the address an ACK grants.
+
+        event           check_acknowledged( const dhcp_message  &message,
+                                            stack_time          now );
+
+        //  Fails unless the message is an ACK granting a usable address.
 
         lease_result    lease_from( const dhcp_message      &message ) const;
 

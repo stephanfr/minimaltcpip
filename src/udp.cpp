@@ -31,10 +31,8 @@ namespace minimaltcpip
 
         //  A zero checksum means the sender computed none.
 
-        if ((data.be16(6) != 0) &&
-            (checksum_finish(checksum_add(ipv4_pseudo_header_sum({.source_ = packet.source(), .destination_ = packet.destination()},
-                                                                 ipv4_header::PROTOCOL_UDP, udp_length),
-                                          data.first(udp_length))) != 0))
+        if ((data.be16(6) != 0) && (ipv4_transport_checksum({.source_ = packet.source(), .destination_ = packet.destination()},
+                                                            ipv4_header::PROTOCOL_UDP, data.first(udp_length)) != 0))
         {
             return minstd::unexpected(parse_result_code::BAD_CHECKSUM);
         }
@@ -79,10 +77,7 @@ namespace minimaltcpip
         header.append_be16(static_cast<uint16_t>(udp_length));
         header.append_be16(0);
 
-        //  The header is of even length, so the payload's sum carries on from it.
-
-        const uint32_t sum = checksum_add(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_UDP, udp_length), header.view()), payload);
-        const uint16_t checksum = checksum_finish(sum);
+        const uint16_t checksum = ipv4_transport_checksum(endpoints, ipv4_header::PROTOCOL_UDP, header.view(), payload);
 
         //  A computed 0 goes out as all ones: 0 would say there is no checksum.
 

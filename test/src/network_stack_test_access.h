@@ -89,10 +89,7 @@ namespace minimaltcpip
         {
             using signals = completion_signals<network_stack::MAX_OWNERS>;
 
-            uint32_t &slot = stack.signals_.events_[index];
-            const uint32_t word = slot;
-
-            slot = word & ~signals::PAYLOAD_MASK;
+            const uint32_t word = stack.signals_.events_[index].fetch_and(~signals::PAYLOAD_MASK);
 
             return {.which_ = id_at(index, word >> signals::PAYLOAD_BITS), .events_ = completion_events(signals::payload_of(word))};
         }

@@ -1488,7 +1488,7 @@ namespace
         CHECK_TRUE(entry.endpoints_ == a.status().endpoints_);
         CHECK_EQUAL(112U, entry.snd_nxt_.value());
         CHECK_EQUAL(302U, entry.rcv_nxt_.value());
-        CHECK_TRUE(entry.ends_ == later + network_stack_limits::TCP_TIME_WAIT);
+        CHECK_TRUE(entry.expires_ == later + network_stack_limits::TCP_TIME_WAIT);
     }
 
     TEST(TcpClosingTests, AbortSendsARstOnlyWhereThePeerExpectsOne)

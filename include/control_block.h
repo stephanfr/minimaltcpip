@@ -62,8 +62,6 @@ namespace minimaltcpip
     {
         control_block_id         which_;
         completion_event         event_ = completion_event::SETTLED;
-
-        bool operator==( const completion & ) const noexcept = default;
     };
 
     //  What a control block did with a packet that reached its key.

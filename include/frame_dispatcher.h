@@ -69,7 +69,6 @@ namespace minimaltcpip
         {
             dispatch_key             key_;
             control_block_id         owner_;
-            bool                     used_ = false;
         };
 
     public:
@@ -115,7 +114,7 @@ namespace minimaltcpip
 
         //  Few enough that a linear search is the quickest.
 
-        minstd::array<entry, ENTRIES>        entries_;
+        minstd::array<minstd::optional<entry>, ENTRIES>        entries_;
 
         //  The same protocol and local value, and the same connection or none.
 

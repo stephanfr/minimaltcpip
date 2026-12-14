@@ -113,6 +113,18 @@ namespace minimaltcpip
         return checksum_add(0, pseudo.view());
     }
 
+    uint16_t ipv4_transport_checksum(const ipv4_endpoints &endpoints, uint8_t protocol, byte_view segment) noexcept
+    {
+        return ipv4_transport_checksum(endpoints, protocol, segment, byte_pieces());
+    }
+
+    uint16_t ipv4_transport_checksum(const ipv4_endpoints &endpoints, uint8_t protocol, byte_view header, const byte_pieces &data) noexcept
+    {
+        const uint32_t pseudo = ipv4_pseudo_header_sum(endpoints, protocol, header.length() + data.length());
+
+        return checksum_finish(checksum_add(checksum_add(pseudo, header), data));
+    }
+
     const ethernet_frame &ipv4_datagram::addressed(const link_addresses &link) noexcept
     {
         frame_.address(link);

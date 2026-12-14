@@ -7,12 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <array>
 #include <fixed_string>
 #include <result>
 #include <string_view>
 
 #include "control_block.h"
+#include "expiring_entries.h"
 #include "ipv4_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
@@ -107,16 +107,6 @@ namespace minimaltcpip
 
         bytes_type to_bytes() const noexcept;
 
-        uint16_t id() const noexcept
-        {
-            return id_;
-        }
-
-        const dns_name &name() const noexcept
-        {
-            return name_;
-        }
-
     private:
         uint16_t id_;
         dns_name name_;
@@ -201,13 +191,12 @@ namespace minimaltcpip
     private:
         struct entry
         {
-            bool used_ = false;
             dns_name name_;
             ipv4_address ip_address_;
             stack_time expires_;
         };
 
         dns_source source_;
-        minstd::array<entry, ENTRIES> entries_;
+        expiring_entries<entry, ENTRIES> entries_;
     };
 } // namespace minimaltcpip

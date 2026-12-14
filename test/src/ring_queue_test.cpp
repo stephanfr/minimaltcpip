@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <new>
+
 namespace
 {
     using namespace minimaltcpip;
@@ -66,7 +68,8 @@ namespace
         {
             for (size_t length = 1; length <= CAPACITY; length++)
             {
-                queue = Queue();
+                queue.~Queue();
+                new (&queue) Queue();
 
                 for (size_t i = 0; i < start; i++)
                 {

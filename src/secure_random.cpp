@@ -4,6 +4,8 @@
 
 #include "secure_random.h"
 
+#include "net_bytes.h"
+
 namespace minimaltcpip
 {
     secure_random::secure_random(const stack_key &key, purpose use) noexcept
@@ -19,17 +21,7 @@ namespace minimaltcpip
 
     secure_random secure_random::fork(const mac_address &hardware) noexcept
     {
-        chacha20_input input;
-
-        for (size_t i = 0; i < input.key_.size(); i += sizeof(uint64_t))
-        {
-            const uint64_t number = operator()();
-
-            for (size_t byte = 0; byte < sizeof(uint64_t); byte++)
-            {
-                input.key_[i + byte] = static_cast<uint8_t>(number >> (8 * byte));
-            }
-        }
+        chacha20_input input{.key_ = next_key()};
 
         for (size_t i = 0; i < mac_address::LENGTH; i++)
         {
@@ -37,6 +29,23 @@ namespace minimaltcpip
         }
 
         return secure_random(input);
+    }
+
+    stack_key::bytes_type secure_random::next_key() noexcept
+    {
+        stack_key::bytes_type key;
+
+        for (size_t i = 0; i < key.size(); i += sizeof(uint64_t))
+        {
+            const uint64_t number = operator()();
+
+            for (size_t byte = 0; byte < sizeof(uint64_t); byte++)
+            {
+                key[i + byte] = static_cast<uint8_t>(number >> (8 * byte));
+            }
+        }
+
+        return key;
     }
 
     uint64_t secure_random::operator()() noexcept
@@ -66,14 +75,7 @@ namespace minimaltcpip
 
         for (size_t i = 0; i < NUMBERS; i++)
         {
-            uint64_t number = 0;
-
-            for (size_t byte = 0; byte < sizeof(uint64_t); byte++)
-            {
-                number |= static_cast<uint64_t>(block[input_.key_.size() + i * sizeof(uint64_t) + byte]) << (8 * byte);
-            }
-
-            numbers_[i] = number;
+            numbers_[i] = byte_view(block).le64(input_.key_.size() + i * sizeof(uint64_t));
         }
 
         next_ = 0;

@@ -10,7 +10,6 @@
 #include <array>
 #include <concepts>
 #include <new>
-#include <optional>
 #include <result>
 #include <type_traits>
 
@@ -18,6 +17,7 @@
 #include "control_block.h"
 #include "control_block_sender.h"
 #include "ethernet.h"
+#include "inline_vector.h"
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "ipv4_link.h"
@@ -313,6 +313,10 @@ namespace minimaltcpip
 
         //  To the host itself if 'target_hardware' isn't zero, else to everyone.
 
+        //  Counted if it fails.
+
+        send_result              send_arp( uint32_t link, const arp_packet &packet );
+
         void                     send_arp_request( uint32_t link, ipv4_address target, const mac_address &target_hardware );
 
         void                     start_arp( const route_entry &way, stack_time now, arp_cache::entry_use use );
@@ -326,17 +330,14 @@ namespace minimaltcpip
         public:
             void add( control_block_id owner, send_failure failure ) noexcept
             {
-                if (count_ < failed_.size())
-                {
-                    failed_[count_++] = {.owner_ = owner, .failure_ = failure};
-                }
+                failed_.append({.owner_ = owner, .failure_ = failure});
             }
 
             void report( send_failure_listener &listener ) const
             {
-                for (size_t i = 0; i < count_; i++)
+                for (const failed_send &failed : failed_)
                 {
-                    listener.on_send_failed(failed_[i].owner_, failed_[i].failure_);
+                    listener.on_send_failed(failed.owner_, failed.failure_);
                 }
             }
 
@@ -347,8 +348,7 @@ namespace minimaltcpip
                 send_failure            failure_ = send_failure::NOT_SENT;
             };
 
-            minstd::array<failed_send, HELD_PLACES>        failed_{};       //  each place drops at most once
-            size_t                                         count_ = 0;
+            inline_vector<failed_send, HELD_PLACES>        failed_;         //  each place drops at most once
         };
 
         static bool              waits_for( const held_datagram &held, const route_entry &way ) noexcept;

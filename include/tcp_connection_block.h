@@ -168,8 +168,6 @@ namespace minimaltcpip
         };
 
     public:
-        using input_type = tcp_input;
-
         static constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
         static constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
 
@@ -218,10 +216,6 @@ namespace minimaltcpip
         //      times out the same way; the override, which sends what a small window held back; and a delayed ACK.
 
         step on_deadline(stack_time now, control_block_sender &sender);
-
-        //  Nothing: a lost segment is sent again.
-
-        step on_send_failed(send_failure failure);
 
         stack_time next_deadline() const noexcept;
 
@@ -412,6 +406,4 @@ namespace minimaltcpip
         void send_ack(control_block_sender &sender);
         void send_reset(tcp_sequence sequence, control_block_sender &sender);
     };
-
-    static_assert(control_block<tcp_connection_block>);
 } // namespace minimaltcpip

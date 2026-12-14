@@ -121,8 +121,7 @@ namespace minimaltcpip
 
     enum class send_failure : uint32_t
     {
-        NO_ROUTE = 0,
-        UNRESOLVED,                 //  the next hop never answered ARP
+        UNRESOLVED = 0,             //  the next hop never answered ARP
         NOT_SENT,                   //  refused by the interface, over its MTU, dropped to make room for a newer one, or its
                                     //      address or link went away
     };

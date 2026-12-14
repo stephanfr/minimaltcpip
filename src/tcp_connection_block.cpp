@@ -894,11 +894,6 @@ namespace minimaltcpip
         return {};
     }
 
-    step tcp_connection_block::on_send_failed(send_failure)
-    {
-        return {};
-    }
-
     stack_time tcp_connection_block::next_deadline() const noexcept
     {
         switch (state_)

@@ -313,8 +313,6 @@ namespace minimaltcpip
             return "replied";
         case network_stack::echo_state::UNREACHABLE:
             return "unreachable";
-        case network_stack::echo_state::NO_ROUTE:
-            return "no route";
         case network_stack::echo_state::UNRESOLVED:
             return "no ARP reply";
         case network_stack::echo_state::NOT_SENT:

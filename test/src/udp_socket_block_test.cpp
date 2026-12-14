@@ -170,7 +170,7 @@ namespace
         CHECK_EQUAL(NO_DEADLINE, socket.next_deadline());
         check_step(socket.on_deadline(At(1000000), sender), delivery::ACCEPTED, minstd::nullopt);
 
-        for (const send_failure failure : {send_failure::NO_ROUTE, send_failure::UNRESOLVED, send_failure::NOT_SENT})
+        for (const send_failure failure : {send_failure::UNRESOLVED, send_failure::NOT_SENT})
         {
             check_step(socket.on_send_failed(failure), delivery::ACCEPTED, minstd::nullopt);
         }

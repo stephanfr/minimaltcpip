@@ -22,6 +22,8 @@ namespace minimaltcpip
     template <typename T, uint32_t ENTRIES>
     class expiring_entries
     {
+        static_assert(ENTRIES >= 1);
+
     public:
         using find_result = minstd::reference_result<minstd::simple_success_or_failure, T>;
         using const_find_result = minstd::reference_result<minstd::simple_success_or_failure, const T>;

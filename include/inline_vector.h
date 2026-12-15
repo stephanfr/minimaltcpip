@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #include <array>
+#include <functional>
 
 namespace minimaltcpip
 {
@@ -65,16 +66,46 @@ namespace minimaltcpip
             return elements_[size_ - 1];
         }
 
-        //  For a range-based for.
+        //  For a range-based for.  Iterators compare equal by position alone, so compare only those of one vector.
 
-        const T *begin() const noexcept
+        class const_iterator
         {
-            return elements_.data();
+        public:
+            const_iterator(const inline_vector &vector, size_t index) noexcept
+                : vector_(vector),
+                  index_(index)
+            {
+            }
+
+            const T &operator*() const noexcept
+            {
+                return vector_.get()[index_];
+            }
+
+            const_iterator &operator++() noexcept
+            {
+                index_++;
+                return *this;
+            }
+
+            bool operator==(const const_iterator &other) const noexcept
+            {
+                return index_ == other.index_;
+            }
+
+        private:
+            minstd::reference_wrapper<const inline_vector>      vector_;
+            size_t                                              index_;
+        };
+
+        const_iterator begin() const noexcept
+        {
+            return const_iterator(*this, 0);
         }
 
-        const T *end() const noexcept
+        const_iterator end() const noexcept
         {
-            return elements_.data() + size_;
+            return const_iterator(*this, size_);
         }
 
     private:

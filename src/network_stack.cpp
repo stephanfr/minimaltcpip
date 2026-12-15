@@ -2280,6 +2280,7 @@ namespace minimaltcpip
 
         if (shut && (found->block_.status().state_ == tcp_state::CLOSED))
         {
+            count_opening(*found, {.event_ = completion_event::SETTLED});
             complete({.which_ = connection, .event_ = completion_event::SETTLED});
             dispatcher_.unbind(connection);
         }
@@ -2308,6 +2309,7 @@ namespace minimaltcpip
 
             if ((before != tcp_state::CLOSED) && (before != tcp_state::TIME_WAIT))          //  which had settled already
             {
+                count_opening(*found, {.event_ = completion_event::SETTLED});
                 complete({.which_ = connection, .event_ = completion_event::SETTLED});
             }
         }

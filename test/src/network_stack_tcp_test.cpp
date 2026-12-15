@@ -1224,7 +1224,21 @@ namespace
         CheckState(connecting, State::CLOSED, Ending::CLOSED);
         check_only_completion(client, connecting.id(), Event::SETTLED);
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
+        CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
         CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(connecting.shutdown(now).result_code()));
+    }
+
+    TEST(TcpStackTests, AnAbortBeforeTheHandshakeCountsAFailedOpen)
+    {
+        tcp_connection connecting = Connect();
+
+        connecting.abort(now);
+        CheckState(connecting, State::CLOSED, Ending::ABORTED);
+        check_only_completion(client, connecting.id(), Event::SETTLED);
+        CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
+
+        connecting.abort(now);
+        CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
     }
 
     TEST(TcpStackTests, AnAbortResetsThePeer)
@@ -1238,6 +1252,7 @@ namespace
 
         connection.client_.abort(now);
         check_no_completions(client);
+        CHECK_EQUAL(0, client.count(Counter::TCP_CONNECT_FAILURES));            //  it had opened
 
         Pump();
         check_only_completion(server, connection.server_.id(), Event::SETTLED);

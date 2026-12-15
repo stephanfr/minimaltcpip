@@ -1526,7 +1526,7 @@ namespace minimaltcpip
     //      there was none to send, what may only be late.  An interface that is full ends it, to go on after BUSY_RETRY.
     //      True if a recovery sent anything again.
     //
-    //      What was queued outlives the connection, and a late write or a smaller path MTU still gets here: nothing goes.
+    //      A closed connection sends nothing, whatever is still queued.
 
     bool tcp_connection_block::transmit(owed_ack ack, stack_time now, control_block_sender &sender)
     {

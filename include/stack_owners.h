@@ -231,7 +231,8 @@ namespace minimaltcpip
         //      connection has at most one sending task and one receiving task, and neither call may race close().
 
         //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
-        //      room again, or shutdown() means there never will be.  The network task sends it at its next poll().
+        //      room again, or shutdown() means there never will be, and SETTLED instead if the connection ends.  The
+        //      network task sends it at its next poll().
 
         send_result                         send( byte_view         data ) noexcept;
 
@@ -242,8 +243,8 @@ namespace minimaltcpip
 
         receive_result                      receive() noexcept;
 
-        //  A FIN after what is queued: this end sends no more, and can still read.  Before the handshake finishes, it
-        //      ends the connection instead: SETTLED.
+        //  A FIN after what is queued: this end sends no more, and can still read.  In SYN-SENT, before the peer has
+        //      answered, it ends the connection instead: SETTLED.
 
         shutdown_result                     shutdown( stack_time        now );
 

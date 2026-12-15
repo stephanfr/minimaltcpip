@@ -507,10 +507,10 @@ while (sent < data.length())
 ```
 
 `send()` copies what fits into the connection's 16 KB send buffer and says how much, so it may take less than all.
-When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`.  It is `CLOSING` after
-`shutdown()`, and `CLOSED` once the connection has ended.  The network task sends what is queued at its next `poll()`.
-It waits for a full segment while data is unacknowledged, unless `no_delay_` is set, and paces what it sends by the
-peer's window and the congestion window.
+When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`, and `SETTLED` instead if
+the connection ends.  It is `CLOSING` after `shutdown()`, and `CLOSED` once the connection has ended.  The network task
+sends what is queued at its next `poll()`.  It waits for a full segment while data is unacknowledged, unless
+`no_delay_` is set, and paces what it sends by the peer's window and the congestion window.
 
 ### Receiving
 
@@ -564,7 +564,7 @@ to be acknowledged, and, if this end finished first, keeps the connection in TIM
 after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
 too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
 ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that may be
-waiting on it, as it is after a `shutdown()` before the handshake finishes, which ends it too.
+waiting on it, as it is after a `shutdown()` in SYN-SENT, before the peer has answered, which ends it too.
 
 ### Errors
 

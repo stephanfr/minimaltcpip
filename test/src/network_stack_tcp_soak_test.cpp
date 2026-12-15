@@ -6,6 +6,7 @@
 
 #include "minimaltcpip.h"
 #include "network_stack_test_access.h"
+#include "simulated_link.h"
 #include "stack_test_support.h"
 
 #include <array>
@@ -18,6 +19,7 @@ namespace
 
     using Counter = network_stack::counter;
     using Code = tcp_connection_result_code;
+    using Interface = queued_interface;
 
     const ipv4_address CLIENT(10, 0, 2, 15);
     const ipv4_address SERVER(10, 0, 2, 2);
@@ -34,105 +36,6 @@ namespace
         CHECK_TRUE(result.has_value());
         return minstd::move(*result);
     }
-
-    //  The byte at 'position' of the stream 'salt' names: no short period, so a segment put in the wrong place shows.
-
-    uint8_t StreamByte(uint32_t salt, size_t position)
-    {
-        return static_cast<uint8_t>(((static_cast<uint32_t>(position) + salt) * 0x9E3779B1U) >> 24);
-    }
-
-    //  xorshift64*: the same seed throws the same dice.
-
-    class Die
-    {
-    public:
-        explicit Die(uint64_t seed)
-            : state_(seed | 1)
-        {
-        }
-
-        uint32_t Below(uint32_t limit)
-        {
-            state_ ^= state_ >> 12;
-            state_ ^= state_ << 25;
-            state_ ^= state_ >> 27;
-
-            return static_cast<uint32_t>(((state_ * 0x2545F4914F6CDD1DULL) >> 32) % limit);
-        }
-
-        bool PerMille(uint32_t chance)
-        {
-            return Below(1000) < chance;
-        }
-
-    private:
-        uint64_t state_;
-    };
-
-    //  One stack's network interface: what it transmits waits here for the link.
-
-    class Interface : public link_device
-    {
-    public:
-        static constexpr uint32_t CAPACITY = 64;
-
-        using take_result = minstd::reference_result<minstd::simple_success_or_failure, const ethernet_frame>;
-
-        explicit Interface(const mac_address &address)
-            : address_(address)
-        {
-        }
-
-        mac_address address() const override
-        {
-            return address_;
-        }
-
-        minstd::optional<uint32_t> mtu() const override
-        {
-            return 1500;
-        }
-
-        bool link_up() const override
-        {
-            return true;
-        }
-
-        uint32_t link_ups() const override
-        {
-            return 1;
-        }
-
-        transmit_result transmit(const ethernet_frame &frame) override
-        {
-            if (count_ >= CAPACITY)
-            {
-                return minstd::unexpected(transmit_result_code::FULL);
-            }
-
-            frames_[count_++] = frame;
-
-            return {};
-        }
-
-        take_result Take()
-        {
-            if (taken_ >= count_)
-            {
-                taken_ = count_ = 0;
-                return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-            }
-
-            return frames_[taken_++];
-        }
-
-    private:
-        mac_address address_;
-        minstd::array<ethernet_frame, CAPACITY> frames_;
-        uint32_t count_ = 0;
-        uint32_t taken_ = 0;
-    };
 
     //  The wire between the two: it drops, duplicates and damages frames, and holds each for up to MAX_DELAY, so frames
     //      sent close together arrive out of order.  Damage flips one bit inside an IPv4 datagram, which its checksums
@@ -166,21 +69,21 @@ namespace
 
         void Carry(Interface &from, bool to_server, stack_time now)
         {
-            for (Interface::take_result frame = from.Take(); frame; frame = from.Take())
+            for (Interface::take_result frame = from.take(); frame; frame = from.take())
             {
-                if (die_.PerMille(DROP_PER_MILLE))
+                if (die_.per_mille(DROP_PER_MILLE))
                 {
                     Add(Tally::DROPPED);
                     continue;
                 }
 
-                const uint32_t copies = die_.PerMille(DUPLICATE_PER_MILLE) ? 2 : 1;
+                const uint32_t copies = die_.per_mille(DUPLICATE_PER_MILLE) ? 2 : 1;
 
                 Add(Tally::DUPLICATED, copies - 1);
 
                 for (uint32_t copy = 0; copy < copies; copy++)
                 {
-                    Put(die_.PerMille(DAMAGE_PER_MILLE) ? Damaged(*frame) : *frame, to_server, now);
+                    Put(die_.per_mille(DAMAGE_PER_MILLE) ? Damaged(*frame) : *frame, to_server, now);
                 }
             }
         }
@@ -236,7 +139,7 @@ namespace
             bool used_ = false;
         };
 
-        Die die_;
+        die die_;
         minstd::array<Slot, CAPACITY> slots_{};
         minstd::array<uint64_t, static_cast<size_t>(Tally::SIZE)> tallies_{};
         uint64_t sent_order_ = 0;
@@ -254,7 +157,7 @@ namespace
                 if (!slot.used_)
                 {
                     slot = {.frame_ = frame,
-                            .arrives_ = now + milliseconds(die_.Below(MAX_DELAY + 1)),
+                            .arrives_ = now + milliseconds(die_.below(MAX_DELAY + 1)),
                             .order_ = ++sent_order_,
                             .to_server_ = to_server,
                             .used_ = true};
@@ -278,10 +181,10 @@ namespace
 
             bytes.append(frame.bytes());
 
-            const size_t offset = ethernet_header::SIZE + (die_.Below(ip->total_length() / 2) * 2);
+            const size_t offset = ethernet_header::SIZE + (die_.below(ip->total_length() / 2) * 2);
             const uint16_t word = bytes.view().be16(offset);
 
-            bytes.put_be16(offset, static_cast<uint16_t>(word ^ (1U << die_.Below(16))));
+            bytes.put_be16(offset, static_cast<uint16_t>(word ^ (1U << die_.below(16))));
             Add(Tally::DAMAGED);
 
             return ethernet_frame(bytes.view());
@@ -373,7 +276,7 @@ namespace
 
                 for (size_t i = 0; i < length; i++)
                 {
-                    bytes.append(StreamByte(salt_, sent_ + i));
+                    bytes.append(stream_byte(salt_, sent_ + i));
                 }
 
                 const tcp_connection::send_result taken = connection_->send(bytes.view());
@@ -422,9 +325,9 @@ namespace
 
                 for (size_t i = 0; i < bytes->length(); i++)
                 {
-                    if ((*bytes)[i] != StreamByte(peer_salt_, received_ + i))
+                    if ((*bytes)[i] != stream_byte(peer_salt_, received_ + i))
                     {
-                        CHECK_EQUAL(StreamByte(peer_salt_, received_ + i), (*bytes)[i]);
+                        CHECK_EQUAL(stream_byte(peer_salt_, received_ + i), (*bytes)[i]);
                         return;
                     }
                 }

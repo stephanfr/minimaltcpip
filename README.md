@@ -262,9 +262,9 @@ completion for one owner, signalled to it as one of these:
 | `RECEIVED` | a socket has datagrams to read, or a TCP connection has bytes or the peer's FIN |
 | `ERROR_REPORTED` | an ICMP error about what a socket or connection sent, or a TCP segment sent `TCP_R1` times |
 | `ADDRESS_CHANGED` | a binding's address came into or went out of use |
-| `RELEASED` | a binding's release was sent or given up, and the interface unbound |
+| `RELEASED` | a binding's release was sent or given up, or it was closed: the interface is unbound |
 | `CONNECTED` | a TCP connection's handshake finished |
-| `SENDABLE` | a TCP connection has room again after a `send()` found too little |
+| `SENDABLE` | after a `send()` found too little room, a TCP connection has more, or was shut down |
 | `ACCEPTABLE` | a TCP listener has a connection to accept |
 
 There are three ways to hear of them.
@@ -507,10 +507,10 @@ while (sent < data.length())
 ```
 
 `send()` copies what fits into the connection's 16 KB send buffer and says how much, so it may take less than all.
-When none fits it is `FULL`, and `SENDABLE` follows once there is room.  It is `CLOSING` after `shutdown()`, and
-`CLOSED` once the connection has ended.  The network task sends what is queued at its next `poll()`.  It waits for a
-full segment while data is unacknowledged, unless `no_delay_` is set, and paces what it sends by the peer's window and
-the congestion window.
+When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`.  It is `CLOSING` after
+`shutdown()`, and `CLOSED` once the connection has ended.  The network task sends what is queued at its next `poll()`.
+It waits for a full segment while data is unacknowledged, unless `no_delay_` is set, and paces what it sends by the
+peer's window and the congestion window.
 
 ### Receiving
 
@@ -563,7 +563,8 @@ hands the connection to the stack, which finishes the close alone: it sends what
 to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 60 s.  Data that arrives
 after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
 too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
-ends the connection at once, with a RST if the peer expects more.
+ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that may be
+waiting on it, as it is after a `shutdown()` before the handshake finishes, which ends it too.
 
 ### Errors
 

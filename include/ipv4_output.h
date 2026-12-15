@@ -30,6 +30,10 @@
 
 namespace minimaltcpip
 {
+#ifdef INCLUDE_TEST_HELPERS
+    class network_stack_test_access;
+#endif
+
     //  Told that a datagram held for ARP was dropped, once the datagrams still held are settled: it may send, even from
     //      within a send, and what it sends is held or dropped like any other.  Never for the owner that is sending.
 
@@ -267,6 +271,10 @@ namespace minimaltcpip
         stack_time               next_deadline() const noexcept;
 
     private:
+#ifdef INCLUDE_TEST_HELPERS
+        friend class network_stack_test_access;
+#endif
+
         //  Data members
 
         const ipv4_links                                 &links_;
@@ -311,11 +319,11 @@ namespace minimaltcpip
 
         send_result              send_frame( uint32_t link, const ethernet_frame &frame );
 
-        //  To the host itself if 'target_hardware' isn't zero, else to everyone.
-
         //  Counted if it fails.
 
         send_result              send_arp( uint32_t link, const arp_packet &packet );
+
+        //  To the host itself if 'target_hardware' isn't zero, else to everyone.
 
         void                     send_arp_request( uint32_t link, ipv4_address target, const mac_address &target_hardware );
 

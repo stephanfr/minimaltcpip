@@ -8,7 +8,10 @@ namespace minimaltcpip
 {
     step udp_socket_block::on_input(const udp_input &input, control_block_sender &)
     {
-        const size_t waiting_already = queue_.size() - reading_.load();
+        //  In this order, a receive() between the two reads can only make it count one too many.
+
+        const size_t queued_already = queue_.size();
+        const size_t waiting_already = queued_already - reading_.load();
         const ring_queue<received_datagram, QUEUE_DEPTH + 1>::claim_result queued = queue_.claim_back();
 
         if (!queued || (waiting_already >= QUEUE_DEPTH))

@@ -237,8 +237,8 @@ namespace minimaltcpip
         void send_written(stack_time now, control_block_sender &sender);
 
         //  Whether the application should hear SENDABLE or RECEIVED: a write found too little room and now there is
-        //      some, or a read found nothing and now there is something to read.  Each is true once per such read or
-        //      write, and clears it.
+        //      some, or it is shut down, or a read found nothing and now there is something to read.  Each is true once
+        //      per such read or write, and clears it.
 
         bool take_wants_room() noexcept;
         bool take_reader_waiting() noexcept;

@@ -502,14 +502,16 @@ namespace
         CHECK_FALSE(buffer.take_wants_room());
     }
 
-    TEST(TcpBufferFlagTests, ASealedSendBufferTakesNothingAndWantsNoRoom)
+    TEST(TcpBufferFlagTests, ASealedSendBufferTakesNothingAndTellsAWriterThatWaitsOnce)
     {
         tcp_send_buffer<SMALL> buffer;
         const byte_buffer<64> data = Stream(0, 20);
 
         CHECK_EQUAL(SMALL, buffer.append(data.view()));
+        CHECK_FALSE(buffer.take_wants_room());
 
         buffer.seal();
+        CHECK_TRUE(buffer.take_wants_room());           //  still full, but there is something to hear
         buffer.acknowledge(4);
 
         CHECK_TRUE(buffer.sealed());

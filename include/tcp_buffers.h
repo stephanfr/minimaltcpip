@@ -77,11 +77,12 @@ namespace minimaltcpip
             ring_.seal();
         }
 
-        //  Whether an append found too little room and there is room now, clearing it if so.
+        //  Whether an append found too little room and another would fare differently, as there is room now or it is
+        //      sealed, clearing it if so.
 
         bool take_wants_room() noexcept
         {
-            return (ring_.remaining() > 0) && !ring_.sealed() && wants_room_.take();
+            return ((ring_.remaining() > 0) || ring_.sealed()) && wants_room_.take();
         }
 
         //  What a segment carries: at most 'length' bytes from 'offset' after SND.UNA, and no more than a segment holds.

@@ -1009,6 +1009,24 @@ namespace
         take_completions(client);
     }
 
+    TEST(TcpStackTests, ShuttingDownTellsASenderThatFoundNoRoom)
+    {
+        Connection connection = Connected();
+
+        CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
+        CHECK_EQUAL(static_cast<int>(Code::FULL), static_cast<int>(Send(connection.client_, SEND_BUFFER, 100).result_code()));
+        check_no_completions(client);
+
+        CHECK_TRUE(connection.client_.shutdown(now).has_value());
+        check_only_completion(client, connection.client_.id(), Event::SENDABLE);
+        CHECK_EQUAL(static_cast<int>(Code::CLOSING), static_cast<int>(Send(connection.client_, SEND_BUFFER, 100).result_code()));
+
+        //  Once: the room its ACKs then make is of no use.
+
+        Exchange();
+        check_no_completions(client);
+    }
+
     TEST(TcpStackTests, SendableComesOnceTheSendBufferHasRoomAgain)
     {
         Connection connection = Connected();
@@ -1201,8 +1219,10 @@ namespace
     {
         tcp_connection connecting = Connect();
 
+        check_no_completions(client);
         CHECK_TRUE(connecting.shutdown(now).has_value());
         CheckState(connecting, State::CLOSED, Ending::CLOSED);
+        check_only_completion(client, connecting.id(), Event::SETTLED);
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
         CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(connecting.shutdown(now).result_code()));
     }
@@ -1213,8 +1233,11 @@ namespace
 
         connection.client_.abort(now);
         CheckState(connection.client_, State::CLOSED, Ending::ABORTED);
-        check_no_completions(client);
+        check_only_completion(client, connection.client_.id(), Event::SETTLED);        //  for another task that waits on it
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
+
+        connection.client_.abort(now);
+        check_no_completions(client);
 
         Pump();
         check_only_completion(server, connection.server_.id(), Event::SETTLED);
@@ -1765,8 +1788,15 @@ namespace
         Close(client, closing);
         client_nic.Drop();
 
+        const control_block_id lost = client_binding->id();
+
         client_binding.reset();
-        check_only_completion(client, connection.client_.id(), Event::SETTLED);
+
+        const completion_log log = take_completions(client);
+
+        CHECK_EQUAL(2, log.size());
+        CHECK_TRUE(log.contains(connection.client_.id(), Event::SETTLED));
+        CHECK_TRUE(log.contains(lost, Event::RELEASED));
         CheckState(connection.client_, State::CLOSED, Ending::ADDRESS_LOST);
         CHECK_EQUAL(0, client_nic.Pending());
         CheckState(connection.server_, State::ESTABLISHED);

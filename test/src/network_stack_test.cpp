@@ -704,12 +704,22 @@ namespace
     TEST(NetworkStackCompletionTests, AConflictFoundWhileProbingChangesTheAddress)
     {
         bound.reset();
+        take_completions(stack);
         bound.emplace(Started(stack.bind(nic, configuration, now)));
         stack.poll(stack.next_deadline());
         check_no_completions(stack);
 
         FeedClaim(now + 1500ms);
         check_only_completion(stack, bound->id(), completion_event::ADDRESS_CHANGED);
+    }
+
+    TEST(NetworkStackCompletionTests, ClosingABindingTellsWhoeverWatchesItById)
+    {
+        const control_block_id watched = bound->id();
+
+        bound.reset();
+        check_only_completion(stack, watched, completion_event::RELEASED);
+        CHECK_FALSE(stack.binding_progress_of(watched).bound_);
     }
 
     TEST(NetworkStackCompletionTests, ABindingsIdChangesWithEachUse)

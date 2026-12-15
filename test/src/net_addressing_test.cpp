@@ -3206,7 +3206,11 @@ namespace
 
         CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
         nic.taken = nic.count;
+
+        const control_block_id closed = nic_binding->id();
+
         nic_binding->close();
+        check_only_completion(stack, closed, completion_event::RELEASED);
 
         Feed(ServerAnswersArp(), forgotten + 20ms);
         stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);

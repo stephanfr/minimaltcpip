@@ -353,16 +353,17 @@ namespace minimaltcpip
             board_.acknowledge(snd_una_);
             resend_first_ = false;
             duplicate_acks_ = 0;
+
+            if (resend_from_ && (*resend_from_ < snd_una_))
+            {
+                resend_from_ = snd_una_;        //  before recover(), which asks flight()
+            }
+
             resent = recover(newly, now, sender);
 
             if (recover_ && (snd_una_ > *recover_))
             {
                 recover_.reset();
-            }
-
-            if (resend_from_ && (*resend_from_ < snd_una_))
-            {
-                resend_from_ = snd_una_;
             }
         }
         else if (sack_ ? news : duplicate(segment))
@@ -487,8 +488,10 @@ namespace minimaltcpip
             retransmit_at_ = deadline;
         }
 
+        const uint32_t deflated = ((cwnd_ > acknowledged) ? cwnd_ - acknowledged : 0) + ((acknowledged >= send_mss_) ? send_mss_ : 0);
+
         partly_recovered_ = true;
-        cwnd_ = ((cwnd_ > acknowledged) ? cwnd_ - acknowledged : 0) + ((acknowledged >= send_mss_) ? send_mss_ : 0);
+        cwnd_ = minstd::max<uint32_t>(deflated, send_mss_);         //  RFC 6582 allows less, which holds back a resend until an RTO
         resend_first_ = true;
 
         return resend_oldest(now, sender);
@@ -1522,9 +1525,16 @@ namespace minimaltcpip
     //      What a recovery is missing goes first (RFC 6675 4's NextSeg()): what is known lost, then new data, then, if
     //      there was none to send, what may only be late.  An interface that is full ends it, to go on after BUSY_RETRY.
     //      True if a recovery sent anything again.
+    //
+    //      What was queued outlives the connection, and a late write or a smaller path MTU still gets here: nothing goes.
 
     bool tcp_connection_block::transmit(owed_ack ack, stack_time now, control_block_sender &sender)
     {
+        if (state_ == tcp_state::CLOSED)
+        {
+            return false;
+        }
+
         restart_after_idle(now);
         busy_until_ = NO_DEADLINE;
 

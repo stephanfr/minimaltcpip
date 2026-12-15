@@ -133,13 +133,11 @@ namespace minimaltcpip
         control_block_owner &operator=( control_block_owner &&other ) noexcept;
         ~control_block_owner();
 
-        //  Empty once closed.
-
         //  The state the stack published for this owner: 0, which is each kind's CLOSED, once closed.
 
         uint32_t                                                          published_state() const noexcept;
 
-        minstd::optional<minstd::reference_wrapper<network_stack>>        stack_;
+        minstd::optional<minstd::reference_wrapper<network_stack>>        stack_;        //  empty once closed
         control_block_id                                                  id_;
         uint32_t                                                          signal_index_ = 0;
     };
@@ -233,7 +231,7 @@ namespace minimaltcpip
         //      connection has at most one sending task and one receiving task, and neither call may race close().
 
         //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
-        //      room again.  The network task sends it at its next poll().
+        //      room again, or shutdown() means there never will be.  The network task sends it at its next poll().
 
         send_result                         send( byte_view         data ) noexcept;
 
@@ -244,11 +242,12 @@ namespace minimaltcpip
 
         receive_result                      receive() noexcept;
 
-        //  A FIN after what is queued: this end sends no more, and can still read.
+        //  A FIN after what is queued: this end sends no more, and can still read.  Before the handshake finishes, it
+        //      ends the connection instead: SETTLED.
 
         shutdown_result                     shutdown( stack_time        now );
 
-        //  Ends it at once, with a RST if the peer expects more from it.
+        //  Ends it at once, with a RST if the peer expects more from it: SETTLED, as another task may be waiting on it.
 
         void                                abort( stack_time        now );
 

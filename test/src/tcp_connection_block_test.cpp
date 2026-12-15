@@ -3804,6 +3804,103 @@ namespace
         CHECK_TRUE(a.block().next_deadline() == acknowledged + milliseconds(1000));
     }
 
+    TEST(TcpPathMtuTests, ARecoveryThatEndsWhileDataGoesAgainLeavesTwoSegmentsWindow)
+    {
+        constexpr uint16_t SMALL_MSS = MSS / 2;
+        constexpr uint32_t IN_FLIGHT = 10 * MSS;
+        const auto acknowledge = [](uint32_t number) -> tcp_segment_fields
+        { return {.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(number), .control_ = {.ack_ = true}, .window_ = UINT16_MAX}; };
+
+        //  More duplicates let more of it go again before the ACK of everything, which then is past where that got to.
+
+        for (uint32_t duplicates = 3; duplicates < 10; duplicates++)
+        {
+            End sender{A_SETUP};
+
+            OpenToAPeer(sender, UINT16_MAX);
+            CHECK_EQUAL(IN_FLIGHT, sender.Send(0, IN_FLIGHT).value());
+
+            for (uint32_t i = 0; i < duplicates; i++)
+            {
+                sender.Receive(acknowledge(101));
+
+                if (i == 2)
+                {
+                    sender.block().path_mss_fell(SMALL_MSS, START, sender.sender());
+                }
+            }
+
+            sender.Receive(acknowledge(101 + IN_FLIGHT));
+            CHECK_EQUAL(2U * SMALL_MSS, sender.status().congestion_window_);
+
+            while (!sender.Quiet())
+            {
+                (void)sender.Take();
+            }
+
+            CHECK_EQUAL(2U * SMALL_MSS, sender.Send(IN_FLIGHT, 2 * SMALL_MSS).value());
+            CHECK_EQUAL(SMALL_MSS, sender.Take().payload_.length());
+            CHECK_EQUAL(SMALL_MSS, sender.Take().payload_.length());
+        }
+    }
+
+    TEST(TcpPathMtuTests, AClosedConnectionSendsNothingAgain)
+    {
+        CHECK_EQUAL(2U * MSS, a.Send(0, 2 * MSS).value());
+
+        while (!a.Quiet())
+        {
+            (void)a.Take();
+        }
+
+        a.Receive({.sequence_ = tcp_sequence(301), .control_ = {.rst_ = true}});
+        CheckState(a, State::CLOSED, Ending::RESET);
+
+        a.block().path_mss_fell(1000, START, a.sender());
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpBusyInterfaceTests, AWriteFoundAfterTheEndSendsNothing)
+    {
+        End sender{A_SETUP};
+
+        OpenToAPeer(sender, UINT16_MAX);
+        CHECK_EQUAL(8U * MSS, sender.Send(0, 8 * MSS).value());
+        (void)sender.block().on_deadline(sender.block().next_deadline(), sender.sender());
+
+        //  The interface is full, so some of what the RTO presumed lost still waits to go again.
+
+        sender.sender().result_ = control_block_sender::send_result_code::BUSY;
+        sender.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(101 + MSS), .control_ = {.ack_ = true}, .window_ = UINT16_MAX});
+        sender.sender().result_ = control_block_sender::send_result_code::SUCCESS;
+
+        while (!sender.Quiet())
+        {
+            (void)sender.Take();
+        }
+
+        const byte_buffer<MSS> more = Stream<MSS>(8 * MSS, MSS);
+
+        CHECK_EQUAL(MSS, sender.block().write(more.view()).value());
+        sender.Receive({.sequence_ = tcp_sequence(301), .control_ = {.rst_ = true}});
+        CheckState(sender, State::CLOSED, Ending::RESET);
+
+        sender.block().send_written(START, sender.sender());
+        CHECK_TRUE(sender.Quiet());
+    }
+
+    TEST(TcpFastRecoveryTests, PartialAcksNeverLeaveTheWindowUnderASegment)
+    {
+        FastRetransmitted();
+
+        //  The first takes the window down to a segment, and the second would take it lower.
+
+        Answer(11781);
+        CheckWindow(MSS, HALF_OF_FIVE);
+        Answer(11881);
+        CheckWindow(MSS, HALF_OF_FIVE);
+    }
+
     TEST(TcpRfc5961Tests, AnswersToEmptySegmentsOutOfTheWindowAreRateLimited)
     {
         const tcp_segment_fields old = {.sequence_ = tcp_sequence(50), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}};

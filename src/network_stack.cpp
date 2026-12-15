@@ -1524,9 +1524,8 @@ namespace minimaltcpip
             if (const binding_index_result index = find(owner))
             {
                 forget_binding(*index);
+                complete({.which_ = owner, .event_ = completion_event::RELEASED});         //  for whoever watches it by id
             }
-
-            publish_state(owner);
             break;
 
         case control_block_kind::NONE:
@@ -2277,9 +2276,16 @@ namespace minimaltcpip
 
         publish_state(connection);
 
-        if (found->block_.status().state_ == tcp_state::CLOSED)
+        //  Another task may be waiting on the connection, and nothing else will tell it.
+
+        if (shut && (found->block_.status().state_ == tcp_state::CLOSED))
         {
+            complete({.which_ = connection, .event_ = completion_event::SETTLED});
             dispatcher_.unbind(connection);
+        }
+        else if (found->block_.take_wants_room())
+        {
+            complete({.which_ = connection, .event_ = completion_event::SENDABLE});
         }
 
         return shut;
@@ -2293,11 +2299,17 @@ namespace minimaltcpip
 
         if (const auto found = connections_.find(connection))
         {
+            const tcp_state before = found->block_.status().state_;
             owner_sender sender(*this, connection, now);
 
             found->block_.abort(sender);
             dispatcher_.unbind(connection);
             publish_state(connection);
+
+            if ((before != tcp_state::CLOSED) && (before != tcp_state::TIME_WAIT))          //  which had settled already
+            {
+                complete({.which_ = connection, .event_ = completion_event::SETTLED});
+            }
         }
     }
 

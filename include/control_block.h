@@ -52,9 +52,9 @@ namespace minimaltcpip
         RECEIVED,                   //  a socket or TCP connection has something to read: it had none, or a read left some
         ERROR_REPORTED,
         ADDRESS_CHANGED,            //  a binding's address came into or went out of use
-        RELEASED,                   //  a binding's release was sent or given up, and the interface unbound
+        RELEASED,                   //  a binding's release was sent or given up, or it was closed: the interface is unbound
         CONNECTED,                  //  a TCP connection's handshake finished
-        SENDABLE,                   //  a TCP connection has room again after a send() found too little
+        SENDABLE,                   //  after a send() found too little room, a TCP connection has more, or was shut down
         ACCEPTABLE,                 //  a TCP listener has a connection to accept: it had none, or accept() left some
     };
 

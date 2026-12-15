@@ -242,7 +242,7 @@ namespace
 
         for (uint32_t blocks = 0; blocks <= 5; blocks++)
         {
-            const size_t held = (blocks < tcp_sack_blocks::CAPACITY) ? blocks : tcp_sack_blocks::CAPACITY;
+            const size_t held = (blocks < tcp_sack_blocks::capacity()) ? blocks : tcp_sack_blocks::capacity();
             const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_view(DATA));
             const tcp_sack_blocks sack = Parse(datagram)->sack();
 
@@ -256,7 +256,10 @@ namespace
             }
 
             CHECK_TRUE(Parse(datagram)->payload() == byte_view(DATA));
-            fields.sack_.append({.begin_ = tcp_sequence(0xFFFFFF00U + 100 * blocks), .end_ = tcp_sequence(0xFFFFFF00U + 100 * blocks + 50)});
+            if (fields.sack_.size() < tcp_sack_blocks::capacity())
+            {
+                fields.sack_.push_back({.begin_ = tcp_sequence(0xFFFFFF00U + 100 * blocks), .end_ = tcp_sequence(0xFFFFFF00U + 100 * blocks + 50)});
+            }
         }
     }
 

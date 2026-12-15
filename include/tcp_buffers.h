@@ -10,10 +10,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <inplace_vector>
 #include <optional>
 
 #include "byte_ring.h"
-#include "inline_vector.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "tcp.h"
@@ -135,7 +135,7 @@ namespace minimaltcpip
             size_t              end_ = 0;
         };
 
-        using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::CAPACITY>;
+        using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::capacity()>;
 
         static constexpr size_t MAX_READ = network_stack_limits::MAX_TCP_READ;
 
@@ -252,7 +252,7 @@ namespace minimaltcpip
                 ranges_[i - 1] = {.begin_ = ranges_[i].begin_ - grown, .end_ = ranges_[i].end_ - grown, .written_ = ranges_[i].written_};
             }
 
-            ranges_.truncate(ranges_.size() - 1);
+            ranges_.pop_back();
 
             return grown;
         }
@@ -286,7 +286,7 @@ namespace minimaltcpip
         minstd::atomic<uint32_t>            finished_{0};
         wake_flag                           reader_waiting_{true};
         minstd::atomic<uint32_t>            window_update_at_{NO_WINDOW_UPDATE};
-        inline_vector<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
+        minstd::inplace_vector<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
         uint32_t                            writes_ = 0;        //  that found or made a gap
 
         //  Counts of writes, which wrap.
@@ -301,7 +301,7 @@ namespace minimaltcpip
         void hold(range added) noexcept
         {
             bool placed = false;
-            inline_vector<range, RANGES + 1> joined;
+            minstd::inplace_vector<range, RANGES + 1> joined;
 
             const auto keep = [&joined](range next)
             {
@@ -314,7 +314,7 @@ namespace minimaltcpip
                 }
                 else
                 {
-                    joined.append(next);
+                    joined.push_back(next);
                 }
             };
 
@@ -334,8 +334,12 @@ namespace minimaltcpip
                 keep(added);
             }
 
+            if (joined.size() > RANGES)
+            {
+                joined.pop_back();
+            }
+
             ranges_ = joined;
-            ranges_.truncate(RANGES);
         }
     };
 } // namespace minimaltcpip

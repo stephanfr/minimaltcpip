@@ -3117,7 +3117,7 @@ namespace
 
             for (const minstd::array<uint32_t, 2> &range : ranges)
             {
-                fields.sack_.append({.begin_ = tcp_sequence(Segment(range[0])), .end_ = tcp_sequence(Segment(range[1]))});
+                fields.sack_.push_back({.begin_ = tcp_sequence(Segment(range[0])), .end_ = tcp_sequence(Segment(range[1]))});
             }
 
             return a.Receive(fields, byte_view(), now);
@@ -3127,7 +3127,7 @@ namespace
         {
             tcp_sack_blocks blocks;
 
-            blocks.append(range);
+            blocks.push_back(range);
 
             return blocks;
         }

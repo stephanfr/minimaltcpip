@@ -1404,7 +1404,7 @@ namespace minimaltcpip
         {
             if (held)
             {
-                blocks.append({.begin_ = rcv_nxt_ + static_cast<uint32_t>(held->begin_), .end_ = rcv_nxt_ + static_cast<uint32_t>(held->end_)});
+                blocks.push_back({.begin_ = rcv_nxt_ + static_cast<uint32_t>(held->begin_), .end_ = rcv_nxt_ + static_cast<uint32_t>(held->end_)});
             }
         }
 

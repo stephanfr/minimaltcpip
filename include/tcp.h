@@ -7,11 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <inplace_vector>
 #include <optional>
 #include <result>
 #include <string_view>
 
-#include "inline_vector.h"
 #include "ipv4.h"
 #include "net_bytes.h"
 #include "port_number.h"
@@ -89,7 +89,7 @@ namespace minimaltcpip
 
     //  What an ACK reports was received past a gap (RFC 2018), the most recent first.  One more than fit is dropped.
 
-    using tcp_sack_blocks = inline_vector<tcp_sequence_range, 4>;         //  as many as a header's options hold
+    using tcp_sack_blocks = minstd::inplace_vector<tcp_sequence_range, 4>;         //  as many as a header's options hold
 
     //  The least that fits a window in the header's 16 bits (RFC 7323 2.2).
 

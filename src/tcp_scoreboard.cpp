@@ -18,7 +18,7 @@ namespace minimaltcpip
             }
         }
 
-        inline_vector<tcp_sequence_range, RANGES + 1> joined;
+        minstd::inplace_vector<tcp_sequence_range, RANGES + 1> joined;
         tcp_sequence_range added = held;
         bool placed = false;
 
@@ -26,17 +26,17 @@ namespace minimaltcpip
         {
             if (range.end_ < added.begin_)
             {
-                joined.append(range);
+                joined.push_back(range);
             }
             else if (added.end_ < range.begin_)
             {
                 if (!placed)
                 {
-                    joined.append(added);
+                    joined.push_back(added);
                     placed = true;
                 }
 
-                joined.append(range);
+                joined.push_back(range);
             }
             else
             {
@@ -47,24 +47,28 @@ namespace minimaltcpip
 
         if (!placed)
         {
-            joined.append(added);
+            joined.push_back(added);
+        }
+
+        if (joined.size() > RANGES)
+        {
+            joined.pop_back();
         }
 
         ranges_ = joined;
-        ranges_.truncate(RANGES);
 
         return true;
     }
 
     void tcp_scoreboard::acknowledge(tcp_sequence snd_una) noexcept
     {
-        inline_vector<tcp_sequence_range, RANGES + 1> left;
+        minstd::inplace_vector<tcp_sequence_range, RANGES + 1> left;
 
         for (const tcp_sequence_range &range : ranges_)
         {
             if (range.end_ > snd_una)
             {
-                left.append({.begin_ = minstd::max(range.begin_, snd_una), .end_ = range.end_});
+                left.push_back({.begin_ = minstd::max(range.begin_, snd_una), .end_ = range.end_});
             }
         }
 

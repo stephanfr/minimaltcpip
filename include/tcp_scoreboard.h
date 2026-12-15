@@ -7,9 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <inplace_vector>
 #include <optional>
 
-#include "inline_vector.h"
 #include "network_stack_limits.h"
 #include "tcp.h"
 
@@ -81,7 +81,7 @@ namespace minimaltcpip
     private:
         static constexpr size_t DUPLICATE_THRESHOLD = 3;
 
-        inline_vector<tcp_sequence_range, RANGES + 1>   ranges_;            //  in order, apart; one more while one is added
+        minstd::inplace_vector<tcp_sequence_range, RANGES + 1>   ranges_;            //  in order, apart; one more while one is added
 
         bool lost_before(size_t index, uint32_t mss) const noexcept;
     };

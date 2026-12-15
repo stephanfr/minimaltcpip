@@ -9,6 +9,7 @@
 
 #include <array>
 #include <concepts>
+#include <inplace_vector>
 #include <new>
 #include <result>
 #include <type_traits>
@@ -17,7 +18,6 @@
 #include "control_block.h"
 #include "control_block_sender.h"
 #include "ethernet.h"
-#include "inline_vector.h"
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "ipv4_link.h"
@@ -338,7 +338,7 @@ namespace minimaltcpip
         public:
             void add( control_block_id owner, send_failure failure ) noexcept
             {
-                failed_.append({.owner_ = owner, .failure_ = failure});
+                failed_.push_back({.owner_ = owner, .failure_ = failure});
             }
 
             void report( send_failure_listener &listener ) const
@@ -356,7 +356,7 @@ namespace minimaltcpip
                 send_failure            failure_ = send_failure::NOT_SENT;
             };
 
-            inline_vector<failed_send, HELD_PLACES>        failed_;         //  each place drops at most once
+            minstd::inplace_vector<failed_send, HELD_PLACES>        failed_;         //  each place drops at most once
         };
 
         static bool              waits_for( const held_datagram &held, const route_entry &way ) noexcept;

@@ -158,9 +158,9 @@ namespace minimaltcpip
     {
         tcp_sack_blocks blocks;
 
-        for (size_t at = 0; at < sack_.length(); at += SACK_BLOCK_LENGTH)
+        for (size_t at = 0; (at < sack_.length()) && (blocks.size() < blocks.capacity()); at += SACK_BLOCK_LENGTH)
         {
-            blocks.append({.begin_ = tcp_sequence(sack_.be32(at)), .end_ = tcp_sequence(sack_.be32(at + 4))});
+            blocks.push_back({.begin_ = tcp_sequence(sack_.be32(at)), .end_ = tcp_sequence(sack_.be32(at + 4))});
         }
 
         return blocks;

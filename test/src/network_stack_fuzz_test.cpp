@@ -17,6 +17,13 @@
 //      and connections.  Each frame answers what the stack sent, or quotes it, and is damaged before its checksums are
 //      computed, so it gets past the first checks and into every protocol.  The stack must not crash, read out of bounds or hang, and what it sends
 //      must stay well formed; the counters at the end show what was reached.
+//
+//      A seed decides the frames.  The counters are checked for the default one only, as another may not reach them
+//      all in ROUNDS.
+
+#ifndef NETWORK_FUZZ_SEED
+#define NETWORK_FUZZ_SEED 1
+#endif
 
 namespace
 {
@@ -67,7 +74,7 @@ namespace
         Counter::TCP_SYNS_DROPPED,        Counter::TCP_ICMP_IGNORED,
     }};
 
-    //  xorshift64 from a fixed seed: the same frames on every run.
+    //  xorshift64 from NETWORK_FUZZ_SEED: the same frames on every run.
 
     class Dice
     {
@@ -97,7 +104,9 @@ namespace
         }
 
     private:
-        uint64_t state_ = 0x9E3779B97F4A7C15ULL;
+        static_assert(NETWORK_FUZZ_SEED != 0, "xorshift never leaves zero");
+
+        uint64_t state_ = 0x9E3779B97F4A7C15ULL * NETWORK_FUZZ_SEED;
     };
 
     //  Keeps what the stack sends until the test takes it.  Always up.
@@ -1053,6 +1062,11 @@ namespace
 
             CHECK_TRUE(datagram.has_value());
 
+            if (datagram->source_port() == SERVICE_PORT)            //  a reply, to whatever port asked: 53 and 67 among them
+            {
+                return;
+            }
+
             if (datagram->destination_port() == DNS_PORT)
             {
                 last_.dns_query_.emplace(datagram->payload());
@@ -1168,6 +1182,11 @@ namespace
         for (round_ = 0; round_ < ROUNDS; round_++)
         {
             Round();
+        }
+
+        if (NETWORK_FUZZ_SEED != 1)
+        {
+            return;
         }
 
         for (const Counter counter : REACHED)

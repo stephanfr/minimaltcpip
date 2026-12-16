@@ -861,6 +861,11 @@ namespace
                 next = end ? minstd::min(next, end->NextLook()) : next;
             }
 
+            if ((next == NO_DEADLINE) && listener_ && AllSettled())     //  by what this step noticed, such as a peer closed
+            {
+                return;
+            }
+
             Insist(next != NO_DEADLINE, "nothing will ever happen again");
 
             now_ = minstd::max(now_, next);

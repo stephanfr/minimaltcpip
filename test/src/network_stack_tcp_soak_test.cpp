@@ -39,7 +39,8 @@ namespace
 
     //  The wire between the two: it drops, duplicates and damages frames, and holds each for up to MAX_DELAY, so frames
     //      sent close together arrive out of order.  Damage flips one bit inside an IPv4 datagram, which its checksums
-    //      always catch.
+    //      always catch.  A segment arriving again, a duplicate or an answer to one, may find its connection closed by
+    //      the first and draw a RST, which the link counts as explained; any other RST is not.
 
     class LossyLink
     {
@@ -57,6 +58,7 @@ namespace
             DUPLICATED,
             DAMAGED,
             REORDERED,
+            EXPLAINED_RESETS,
             SIZE
         };
 
@@ -83,7 +85,9 @@ namespace
 
                 for (uint32_t copy = 0; copy < copies; copy++)
                 {
-                    Put(die_.per_mille(DAMAGE_PER_MILLE) ? Damaged(*frame) : *frame, to_server, now);
+                    const minstd::optional<ethernet_frame> damaged = die_.per_mille(DAMAGE_PER_MILLE) ? Damaged(*frame) : minstd::nullopt;
+
+                    Put({.frame_ = damaged.value_or(*frame), .to_server_ = to_server, .damaged_ = damaged.has_value()}, now);
                 }
             }
         }
@@ -98,6 +102,7 @@ namespace
 
                 slot.used_ = false;
                 Add(Tally::CARRIED);
+                Add(Tally::DAMAGED, slot.damaged_ ? 1 : 0);
 
                 if (slot.order_ < delivered_order_)
                 {
@@ -106,13 +111,20 @@ namespace
 
                 delivered_order_ = (slot.order_ > delivered_order_) ? slot.order_ : delivered_order_;
 
-                if (slot.to_server_)
+                network_stack &stack = slot.to_server_ ? server : client;
+                const minstd::optional<Sighting> sighting = slot.damaged_ ? minstd::nullopt : SightingOf(slot);
+                const uint64_t resets = stack.count(Counter::TCP_RESETS_SENT);
+
+                stack.input(slot.to_server_ ? server_interface : client_interface, slot.frame_, now);
+
+                if (sighting && Seen(*sighting))
                 {
-                    server.input(server_interface, slot.frame_, now);
+                    Add(Tally::EXPLAINED_RESETS, stack.count(Counter::TCP_RESETS_SENT) - resets);
                 }
-                else
+
+                if (sighting)
                 {
-                    client.input(client_interface, slot.frame_, now);
+                    seen_[sightings_++ % seen_.size()] = *sighting;
                 }
             }
         }
@@ -130,13 +142,27 @@ namespace
         }
 
     private:
+        static constexpr size_t SIGHTINGS = 256;
+
         struct Slot
         {
             ethernet_frame frame_;
             stack_time arrives_;
             uint64_t order_ = 0;
             bool to_server_ = false;
+            bool damaged_ = false;
             bool used_ = false;
+        };
+
+        struct Sighting
+        {
+            bool to_server_ = false;
+            uint32_t sequence_ = 0;
+            uint32_t acknowledgment_ = 0;
+            size_t length_ = 0;
+            tcp_control control_;
+
+            bool operator==(const Sighting &) const = default;
         };
 
         die die_;
@@ -144,23 +170,26 @@ namespace
         minstd::array<uint64_t, static_cast<size_t>(Tally::SIZE)> tallies_{};
         uint64_t sent_order_ = 0;
         uint64_t delivered_order_ = 0;
+        minstd::array<Sighting, SIGHTINGS> seen_{};
+        uint64_t sightings_ = 0;
 
         void Add(Tally which, uint64_t by = 1)
         {
             tallies_[static_cast<size_t>(which)] += by;
         }
 
-        void Put(const ethernet_frame &frame, bool to_server, stack_time now)
+        //  'carried' gives the frame, its direction and whether it was damaged; the link gives the rest.
+
+        void Put(Slot carried, stack_time now)
         {
             for (Slot &slot : slots_)
             {
                 if (!slot.used_)
                 {
-                    slot = {.frame_ = frame,
-                            .arrives_ = now + milliseconds(die_.below(MAX_DELAY + 1)),
-                            .order_ = ++sent_order_,
-                            .to_server_ = to_server,
-                            .used_ = true};
+                    slot = carried;
+                    slot.arrives_ = now + milliseconds(die_.below(MAX_DELAY + 1));
+                    slot.order_ = ++sent_order_;
+                    slot.used_ = true;
                     return;
                 }
             }
@@ -168,13 +197,15 @@ namespace
             FAIL("the link is full");
         }
 
-        ethernet_frame Damaged(const ethernet_frame &frame)
+        //  Empty for a frame that holds no IPv4 datagram, which the link leaves alone.
+
+        minstd::optional<ethernet_frame> Damaged(const ethernet_frame &frame)
         {
             const ipv4_header::parse_result ip = ipv4_header::parse(frame);
 
             if (!ip)
             {
-                return frame;
+                return minstd::nullopt;
             }
 
             byte_buffer<ETHERNET_MAX_FRAME> bytes;
@@ -185,9 +216,42 @@ namespace
             const uint16_t word = bytes.view().be16(offset);
 
             bytes.put_be16(offset, static_cast<uint16_t>(word ^ (1U << die_.below(16))));
-            Add(Tally::DAMAGED);
 
             return ethernet_frame(bytes.view());
+        }
+
+        static minstd::optional<Sighting> SightingOf(const Slot &slot)
+        {
+            const ipv4_header::parse_result ip = ipv4_header::parse(slot.frame_);
+            const tcp_segment::parse_result segment = (ip && (ip->protocol() == ipv4_header::PROTOCOL_TCP))
+                                                          ? tcp_segment::parse(*ip)
+                                                          : tcp_segment::parse_result(minstd::unexpected(tcp_segment::parse_result_code::TOO_SHORT));
+
+            if (!segment)
+            {
+                return minstd::nullopt;
+            }
+
+            return Sighting{.to_server_ = slot.to_server_,
+                            .sequence_ = segment->sequence().value(),
+                            .acknowledgment_ = segment->acknowledgment().value(),
+                            .length_ = segment->payload().length(),
+                            .control_ = segment->control()};
+        }
+
+        bool Seen(const Sighting &sighting) const
+        {
+            const size_t held = (sightings_ < seen_.size()) ? static_cast<size_t>(sightings_) : seen_.size();
+
+            for (size_t i = 0; i < held; i++)
+            {
+                if (seen_[i] == sighting)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         //  The frame due first; of two due together, the one sent first.
@@ -208,6 +272,29 @@ namespace
 
             return earliest;
         }
+    };
+
+    //  A send or a read that leaves the stack work to do rings it, so the loop polls before moving time on.
+
+    class Bell : public network_activity_listener
+    {
+    public:
+        void activity() override
+        {
+            rung_ = true;
+        }
+
+        bool Take()
+        {
+            const bool rung = rung_;
+
+            rung_ = false;
+
+            return rung;
+        }
+
+    private:
+        bool rung_ = false;
     };
 
     //  One end of the transfer: writes its stream as the send buffer takes it, then shuts down, and reads and checks the
@@ -357,13 +444,19 @@ namespace
 
         static LossyLink Soak(uint64_t seed)
         {
+            Bell client_bell;
+            Bell server_bell;
             network_stack::create_result client_owner = create_test_stack(test_key(static_cast<uint8_t>(seed)));
             network_stack::create_result server_owner = create_test_stack(test_key(static_cast<uint8_t>(seed + 100)));
             network_stack &client = **client_owner;
             network_stack &server = **server_owner;
+
+            client.set_activity_listener(client_bell);
+            server.set_activity_listener(server_bell);
+
             Interface client_interface{CLIENT_MAC};
             Interface server_interface{SERVER_MAC};
-            LossyLink link(seed);
+            LossyLink link(seed * 0x9E3779B97F4A7C15ULL);           //  a die keeps only odd seeds: 2 and 3 would throw alike
             stack_time now = At(0);
 
             const binding client_binding = Started(client.bind(client_interface, Configuration(CLIENT), now));
@@ -408,8 +501,11 @@ namespace
                 stack_time next = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
                 const minstd::optional<stack_time> arrival = link.NextArrival();
 
+                const bool client_rung = client_bell.Take();
+                const bool server_rung = server_bell.Take();
+
                 next = (arrival && (*arrival < next)) ? *arrival : next;
-                now = (next > now) ? next : now;
+                now = ((next > now) && !client_rung && !server_rung) ? next : now;
 
                 link.Deliver(client, client_interface, server, server_interface, now);
                 client.poll(now);
@@ -418,8 +514,10 @@ namespace
 
             CHECK_EQUAL(STREAM_LENGTH, client_end.Received());
             CHECK_EQUAL(STREAM_LENGTH, server_end.Received());
-            CHECK_EQUAL(0, client.count(Counter::TCP_RESETS_SENT) + server.count(Counter::TCP_RESETS_SENT));
-            CHECK_EQUAL(0, client.count(Counter::TCP_RESETS_RECEIVED) + server.count(Counter::TCP_RESETS_RECEIVED));
+            const uint64_t resets = client.count(Counter::TCP_RESETS_SENT) + server.count(Counter::TCP_RESETS_SENT);
+
+            CHECK_EQUAL(link.Count(LossyLink::Tally::EXPLAINED_RESETS), resets);
+            CHECK_TRUE(client.count(Counter::TCP_RESETS_RECEIVED) + server.count(Counter::TCP_RESETS_RECEIVED) <= resets);
             CHECK_TRUE(client.count(Counter::TCP_OUT_OF_ORDER) + server.count(Counter::TCP_OUT_OF_ORDER) > 0);
             CHECK_TRUE(client.count(Counter::TCP_FAST_RETRANSMITS) + server.count(Counter::TCP_FAST_RETRANSMITS) > 0);
             CHECK_EQUAL(link.Count(LossyLink::Tally::DAMAGED), client.count(Counter::TCP_MALFORMED) + server.count(Counter::TCP_MALFORMED) +

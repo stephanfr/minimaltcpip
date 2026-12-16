@@ -1265,6 +1265,13 @@ namespace minimaltcpip
                                   } });
 
         time_wait_.poll(now);
+
+        //  What was sent since may have used a neighbour whose refresh was already due, which would leave it due.
+
+        for (uint32_t index = 0; index < MAX_BINDINGS; index++)
+        {
+            output_.poll_neighbours(index, now);
+        }
     }
 
     stack_time network_stack::next_deadline() const

@@ -333,11 +333,15 @@ namespace
             return gone_;
         }
 
-        //  Ended, or with nothing to say to a peer that has gone, which it then can't know.
+        //  Ended, or with nothing to say to a peer that has gone, which it then can't know.  A FIN not yet acknowledged
+        //      still has something to say: it goes again until it is, or R2 ends the connection.
 
         bool Settled(bool peer_gone) const
         {
-            return gone_ || Over(connection_.progress().state_) || (peer_gone && (connection_.status().queued_ == 0));
+            const State state = connection_.progress().state_;
+            const bool fin_unacknowledged = (state == State::FIN_WAIT_1) || (state == State::CLOSING) || (state == State::LAST_ACK);
+
+            return gone_ || Over(state) || (peer_gone && (connection_.status().queued_ == 0) && !fin_unacknowledged);
         }
 
         bool Interrupted() const
@@ -1067,9 +1071,11 @@ namespace
             Insist(now_ < progressed_ + STUCK_AFTER, "a connection is stuck");
         }
 
+        //  A full interface loses what it refuses and nothing sends again, as an ACK.
+
         bool Lossy() const
         {
-            return (conditions_.drop_per_mille_ > 0) || (conditions_.outage_per_mille_ > 0);
+            return (conditions_.drop_per_mille_ > 0) || (conditions_.outage_per_mille_ > 0) || (conditions_.full_per_mille_ > 0);
         }
 
         //  Whatever a FIN followed arrived whole, and nothing ends badly unless an end or the link made it.

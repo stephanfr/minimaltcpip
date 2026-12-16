@@ -560,7 +560,7 @@ connection.close();
 
 `shutdown()` sends a FIN after what is queued, and the connection can still read.  `close()`, or destroying the owner,
 hands the connection to the stack, which finishes the close alone: it sends what is queued and the FIN, waits for them
-to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 60 s.  Data that arrives
+to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 120 s.  Data that arrives
 after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
 too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
 ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that may be
@@ -642,7 +642,7 @@ buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` ho
 | Each TCP connection's buffers | 16 KB to send, 16 KB to receive: the most it has in flight each way |
 | Text past a gap a connection keeps | 4 ranges |
 | Ranges a connection remembers its peer holds past a gap | 16 |
-| TCP connections in TIME-WAIT | 32, for 60 s, holding no buffers |
+| TCP connections in TIME-WAIT | 32, for 120 s, holding no buffers |
 | ARP entries per interface | 16, of which other hosts' requests can take 4; kept 5 minutes, or while in use and still answering |
 | Datagrams held for ARP, across all interfaces | 4 |
 | Datagrams being reassembled | 4, for up to 60 s |

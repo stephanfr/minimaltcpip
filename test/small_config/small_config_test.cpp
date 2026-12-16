@@ -29,7 +29,7 @@ namespace
         CHECK_EQUAL(4096U, tcp_connection_block::SEND_BUFFER);
         CHECK_EQUAL(4096U, tcp_connection_block::RECEIVE_BUFFER);
         CHECK_EQUAL(1024U, network_stack_limits::MAX_TCP_READ);
-        CHECK_TRUE(network_stack_limits::TCP_TIME_WAIT == minstd::chrono::milliseconds(30000));
+        CHECK_TRUE(network_stack_limits::TCP_TIME_WAIT == minstd::chrono::milliseconds(110000));
 
         CHECK_TRUE(network_stack_limits::TCP_R2 == default_limits::TCP_R2);
         CHECK_EQUAL(default_limits::DNS_ATTEMPTS, network_stack_limits::DNS_ATTEMPTS);

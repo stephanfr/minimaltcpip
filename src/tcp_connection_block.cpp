@@ -1743,7 +1743,8 @@ namespace minimaltcpip
     }
 
     //  The segment that starts at 'from', which was sent before: a segment's worth of data, no more than 'most', or the
-    //      FIN.  Returns how much sequence space it covers: none if the interface was full.
+    //      FIN.  The FIN rides on the last of the data, so that a peer in TIME-WAIT restarts it (RFC 9293 3.10.7.4).
+    //      Returns how much sequence space it covers: none if the interface was full.
 
     uint32_t tcp_connection_block::send_again(tcp_sequence from, uint32_t most, stack_time now, control_block_sender &sender)
     {
@@ -1760,15 +1761,16 @@ namespace minimaltcpip
         const uint32_t wanted = minstd::min(most, room);
         const byte_pieces payload = send_buffer_.payload(offset, minstd::min(left, wanted));
         const bool last = (payload.length() == left) && (fin_sent_ || (unsent() == 0));
+        const bool fin = fin_sent_ && (payload.length() == left);
 
-        if (!send_segment(from, {.ack_ = true, .psh_ = last}, payload, sender))
+        if (!send_segment(from, {.ack_ = true, .psh_ = last, .fin_ = fin}, payload, sender))
         {
             return 0;
         }
 
         last_sent_ = now;
 
-        return static_cast<uint32_t>(payload.length());
+        return static_cast<uint32_t>(payload.length()) + (fin ? 1 : 0);
     }
 
     //  PSH marks the segment that leaves nothing queued (MUST-61).

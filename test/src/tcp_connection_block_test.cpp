@@ -2830,7 +2830,7 @@ namespace
         CheckWindow(2 * MSS, 2 * MSS);
     }
 
-    TEST(TcpCongestionWindowTests, AFinPresumedLostGoesAgainAfterTheData)
+    TEST(TcpCongestionWindowTests, AFinPresumedLostGoesAgainWithTheLastData)
     {
         CHECK_EQUAL(2 * MSS, a.Send(0, 2 * MSS).value());
         CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
@@ -2844,10 +2844,24 @@ namespace
         CHECK_TRUE(a.Quiet());
 
         Answer(1561, expired);
-        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true}, 301);
-        CheckSegment(a.Take(), 3021, {.ack_ = true, .fin_ = true}, 301);
+        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true, .fin_ = true}, 301);
         CHECK_TRUE(a.Quiet());
         Answer(3022, expired);
+        CheckState(a, State::FIN_WAIT_2);
+    }
+
+    TEST(TcpCongestionWindowTests, ATimeoutSendsTheLastDataAndTheFinTogether)
+    {
+        CHECK_EQUAL(100U, a.Send(0, 100).value());
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckSegment(a.Take(), 101, {.ack_ = true, .psh_ = true}, 301);
+        CheckSegment(a.Take(), 201, {.ack_ = true, .fin_ = true}, 301);
+
+        const stack_time expired = TimeOut();
+
+        CheckSegment(a.Take(), 101, {.ack_ = true, .psh_ = true, .fin_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+        Answer(202, expired);
         CheckState(a, State::FIN_WAIT_2);
     }
 

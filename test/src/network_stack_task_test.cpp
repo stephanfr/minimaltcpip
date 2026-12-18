@@ -91,9 +91,9 @@ namespace
 
         //  HOST on nic_, its address check skipped through on the clock.
 
-        binding bind_host()
+        attached_interface attach_host()
         {
-            binding bound = taken(stack_.bind(nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now()));
+            attached_interface bound = attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now());
 
             for (uint32_t step = 0; (step < 16) && !bound.configuration(); step++)
             {
@@ -124,7 +124,7 @@ namespace
     TEST(StackLockTests, LettingGoWakesTheQueuesOfTheOwnersItCompletedFor)
     {
         stack_fixture fixture;
-        const binding bound = fixture.bind_host();
+        const attached_interface bound = fixture.attach_host();
         const udp_socket first = taken(fixture.stack_.open_udp(udp_port(5000)));
         const udp_socket second = taken(fixture.stack_.open_udp(udp_port(5001)));
         const uint32_t any_wakes = fixture.platform_.wakes_[network_stack::ANY_QUEUE];
@@ -144,7 +144,7 @@ namespace
     TEST(StackLockTests, AnotherTasksCallRingsTheNetworkTaskOnlyForAnEarlierDeadline)
     {
         stack_fixture fixture;
-        const binding bound = fixture.bind_host();
+        const attached_interface bound = fixture.attach_host();
 
         fixture.stack_.run_once();
 
@@ -208,7 +208,7 @@ namespace
     TEST(StackWaitTests, ACheckMayCallWhatTakesTheLock)
     {
         stack_fixture fixture;
-        const binding bound = fixture.bind_host();
+        const attached_interface bound = fixture.attach_host();
         echo pinging = fixture.echo_soon();
         uint32_t checks = 0;
 
@@ -232,7 +232,7 @@ namespace
     TEST(StackWaitTests, AnOwnersWaitTakesWhatWasCompletedForIt)
     {
         stack_fixture fixture;
-        const binding bound = fixture.bind_host();
+        const attached_interface bound = fixture.attach_host();
         udp_socket socket = taken(fixture.stack_.open_udp(udp_port(5000)));
 
         fixture.stack_.input(fixture.nic_, datagram_to(udp_port(5000)), fixture.stack_.now());
@@ -262,12 +262,12 @@ namespace
         CHECK_EQUAL(0, fixture.platform_.waits_[socket.signal_index()]);
     }
 
-    TEST(StackWaitTests, AWaitOnAnyOwnerWatchesABindingByItsId)
+    TEST(StackWaitTests, AWaitOnAnyOwnerWatchesAnInterfaceByItsId)
     {
         stack_fixture fixture;
-        minstd::optional<binding> bound;
+        minstd::optional<attached_interface> bound;
 
-        bound.emplace(fixture.bind_host());
+        bound.emplace(fixture.attach_host());
 
         const control_block_id id = bound->id();
         uint32_t checks = 0;
@@ -275,7 +275,7 @@ namespace
         CHECK_FALSE(fixture.stack_.wait_any(fixture.stack_.now() + milliseconds(100), [&]()
                                             {
                                                 checks++;
-                                                return !fixture.stack_.binding_progress_of(id).bound_; }));
+                                                return !fixture.stack_.interface_progress_of(id).attached_; }));
 
         CHECK_EQUAL(1, fixture.platform_.waits_[network_stack::ANY_QUEUE]);
         CHECK_EQUAL(2, checks);
@@ -283,7 +283,7 @@ namespace
         bound.reset();
 
         CHECK_TRUE(fixture.stack_.wait_any(fixture.stack_.now() + milliseconds(100), [&]()
-                                           { return !fixture.stack_.binding_progress_of(id).bound_; }));
+                                           { return !fixture.stack_.interface_progress_of(id).attached_; }));
         CHECK_EQUAL(1, fixture.platform_.waits_[network_stack::ANY_QUEUE]);
     }
 
@@ -327,6 +327,7 @@ namespace
     {
         stack_fixture fixture;
         const ethernet_frame frame = datagram_to(udp_port(5000));
+        minstd::optional<attached_interface> attached;
 
         CHECK_TRUE(fixture.nic_.feed(frame));
         CHECK_TRUE(fixture.nic_.feed(frame));
@@ -335,14 +336,14 @@ namespace
 
         CHECK_EQUAL(2, fixture.nic_.waiting());
 
-        CHECK_TRUE(fixture.stack_.attach(fixture.nic_).has_value());
+        attached.emplace(taken(fixture.stack_.attach(fixture.nic_)));
         CHECK_TRUE(fixture.nic_.has_listener());
 
         fixture.stack_.run_once();
 
         CHECK_EQUAL(0, fixture.nic_.waiting());
 
-        fixture.stack_.detach(fixture.nic_);
+        attached.reset();
 
         CHECK_FALSE(fixture.nic_.has_listener());
         CHECK_TRUE(fixture.nic_.feed(frame));
@@ -352,69 +353,65 @@ namespace
         CHECK_EQUAL(1, fixture.nic_.waiting());
     }
 
+    TEST(StackNetworkTaskTests, AnInterfaceAttachedAsALinkDeviceIsLeftToTheCaller)
+    {
+        stack_fixture fixture;
+        const uint32_t rings = fixture.platform_.rings_;
+        const attached_interface attached = taken(fixture.stack_.attach(static_cast<link_device &>(fixture.nic_)));
+
+        CHECK_FALSE(fixture.nic_.has_listener());
+        CHECK_EQUAL(rings, fixture.platform_.rings_);
+        CHECK_TRUE(fixture.nic_.feed(datagram_to(udp_port(5000))));
+
+        fixture.stack_.run_once();
+
+        CHECK_EQUAL(1, fixture.nic_.waiting());
+    }
+
     TEST(StackNetworkTaskTests, AnAttachedInterfacesActivityRingsTheNetworkTask)
     {
         stack_fixture fixture;
+        const attached_interface attached = taken(fixture.stack_.attach(fixture.nic_));
+        const uint32_t rings = fixture.platform_.rings_;
 
-        CHECK_TRUE(fixture.stack_.attach(fixture.nic_).has_value());
-
-        const uint32_t attached = fixture.platform_.rings_;
-
-        CHECK_TRUE(attached > 0);
+        CHECK_TRUE(rings > 0);
         CHECK_TRUE(fixture.nic_.feed(datagram_to(udp_port(5000))));
-        CHECK_EQUAL(attached + 1, fixture.platform_.rings_);
-
-        fixture.stack_.detach(fixture.nic_);
+        CHECK_EQUAL(rings + 1, fixture.platform_.rings_);
     }
 
-    TEST(StackNetworkTaskTests, DestroyingTheStackLetsGoOfItsInterfaces)
-    {
-        fed_interface nic(HOST_MAC);
-
-        {
-            stack_fixture fixture;
-
-            CHECK_TRUE(fixture.stack_.attach(nic).has_value());
-            CHECK_TRUE(nic.has_listener());
-        }
-
-        CHECK_FALSE(nic.has_listener());
-    }
-
-    TEST(StackNetworkTaskTests, AttachingTwiceTakesOneSlotAndAFullTableRefuses)
+    TEST(StackNetworkTaskTests, AttachingTwiceOrPastTheTableIsRefused)
     {
         stack_fixture fixture;
         minstd::array<fed_interface, network_stack_limits::MAX_NETWORK_INTERFACES> others = {{fed_interface(HOST_MAC), fed_interface(HOST_MAC), fed_interface(HOST_MAC), fed_interface(HOST_MAC)}};
+        minstd::array<minstd::optional<attached_interface>, network_stack_limits::MAX_NETWORK_INTERFACES> attached;
 
         static_assert(network_stack_limits::MAX_NETWORK_INTERFACES == 4, "one interface named for each slot");
 
-        CHECK_TRUE(fixture.stack_.attach(fixture.nic_).has_value());
-        CHECK_TRUE(fixture.stack_.attach(fixture.nic_).has_value());
+        attached[0].emplace(taken(fixture.stack_.attach(fixture.nic_)));
 
-        for (uint32_t i = 0; i + 1 < others.size(); i++)
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::ALREADY_ATTACHED),
+                    static_cast<int>(fixture.stack_.attach(fixture.nic_).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::ALREADY_ATTACHED),
+                    static_cast<int>(fixture.stack_.attach(static_cast<link_device &>(fixture.nic_)).result_code()));
+
+        for (uint32_t i = 1; i < attached.size(); i++)
         {
-            CHECK_TRUE(fixture.stack_.attach(others[i]).has_value());
+            attached[i].emplace(taken(fixture.stack_.attach(others[i])));
         }
 
-        CHECK_FALSE(fixture.stack_.attach(others.back()).has_value());
-        CHECK_FALSE(others.back().has_listener());
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::TABLE_FULL), static_cast<int>(fixture.stack_.attach(others[0]).result_code()));
+        CHECK_FALSE(others[0].has_listener());
 
-        fixture.stack_.detach(fixture.nic_);
+        attached[0].reset();
 
-        CHECK_TRUE(fixture.stack_.attach(others.back()).has_value());
-
-        for (fed_interface &other : others)
-        {
-            fixture.stack_.detach(other);
-        }
+        attached[0].emplace(taken(fixture.stack_.attach(others[0])));
     }
 
     TEST(StackNetworkTaskTests, ABatchLeftWaitingIsReadBeforeSleeping)
     {
         stack_fixture fixture;
         const ethernet_frame frame = datagram_to(udp_port(5000));
-
-        CHECK_TRUE(fixture.stack_.attach(fixture.nic_).has_value());
+        const attached_interface attached = taken(fixture.stack_.attach(fixture.nic_));
 
         for (uint32_t i = 0; i < network_stack::RECEIVE_BATCH + 1; i++)
         {
@@ -430,8 +427,6 @@ namespace
 
         CHECK_EQUAL(0, fixture.nic_.waiting());
         CHECK_TRUE(fixture.platform_.slept_.has_value());
-
-        fixture.stack_.detach(fixture.nic_);
     }
 
     TEST(StackNetworkTaskTests, TheNetworkTaskReadsUnderTheLockAndLetsGoAfterEachFewFrames)
@@ -439,8 +434,7 @@ namespace
         stack_fixture fixture;
         lock_watching_interface nic(fixture.platform_);
         const ethernet_frame frame = datagram_to(udp_port(5000));
-
-        CHECK_TRUE(fixture.stack_.attach(nic).has_value());
+        const attached_interface attached = taken(fixture.stack_.attach(nic));
 
         for (uint32_t i = 0; i < 2 * network_stack::LOCKED_FRAMES + 1; i++)
         {
@@ -453,8 +447,6 @@ namespace
         CHECK_EQUAL(network_stack::LOCKED_FRAMES, nic.most());
         CHECK_TRUE(nic.always_locked());
         CHECK_FALSE(fixture.platform_.held_);
-
-        fixture.stack_.detach(nic);
     }
 
     TEST(StackNetworkTaskTests, TheNetworkTaskSleepsUntilTheNextDeadlineOrAtMostIdleWake)
@@ -465,7 +457,7 @@ namespace
 
         CHECK_EQUAL(network_stack::IDLE_WAKE.count(), fixture.platform_.slept_->count());
 
-        const binding bound = fixture.bind_host();
+        const attached_interface bound = fixture.attach_host();
         const echo pinging = fixture.echo_soon();
 
         fixture.stack_.run_once();

@@ -261,42 +261,57 @@ namespace minimaltcpip
         return "unknown";
     }
 
-    minstd::string_view network_stack::to_string(bind_result_code code) noexcept
+    minstd::string_view network_stack::to_string(attach_result_code code) noexcept
     {
         switch (code)
         {
-        case bind_result_code::SUCCESS:
-            return "bound";
-        case bind_result_code::BAD_PREFIX:
-            return "bad prefix";
-        case bind_result_code::BAD_ADDRESS:
-            return "bad address";
-        case bind_result_code::BAD_GATEWAY:
-            return "bad gateway";
-        case bind_result_code::BAD_DNS_SERVER:
-            return "bad DNS server";
-        case bind_result_code::ALREADY_BOUND:
-            return "already bound";
-        case bind_result_code::TABLE_FULL:
-            return "no free binding";
+        case attach_result_code::SUCCESS:
+            return "attached";
+        case attach_result_code::ALREADY_ATTACHED:
+            return "already attached";
+        case attach_result_code::TABLE_FULL:
+            return "no free interface";
         }
 
         return "unknown";
     }
 
-    minstd::string_view network_stack::to_string(binding_result_code code) noexcept
+    minstd::string_view network_stack::to_string(interface_result_code code) noexcept
     {
         switch (code)
         {
-        case binding_result_code::SUCCESS:
+        case interface_result_code::SUCCESS:
             return "success";
-        case binding_result_code::UNBOUND:
-            return "unbound";
-        case binding_result_code::NO_ADDRESS:
+        case interface_result_code::DETACHED:
+            return "detached";
+        case interface_result_code::NO_ADDRESS:
             return "no address in use";
-        case binding_result_code::NOT_DHCP:
+        case interface_result_code::NOT_DHCP:
             return "not DHCP";
-        case binding_result_code::RELEASING:
+        case interface_result_code::RELEASING:
+            return "release under way";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(configure_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case configure_result_code::SUCCESS:
+            return "configured";
+        case configure_result_code::BAD_PREFIX:
+            return "bad prefix";
+        case configure_result_code::BAD_ADDRESS:
+            return "bad address";
+        case configure_result_code::BAD_GATEWAY:
+            return "bad gateway";
+        case configure_result_code::BAD_DNS_SERVER:
+            return "bad DNS server";
+        case configure_result_code::DETACHED:
+            return "detached";
+        case configure_result_code::RELEASING:
             return "release under way";
         }
 

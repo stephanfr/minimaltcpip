@@ -367,16 +367,16 @@ namespace
         LinkEnd client_nic{CLIENT_MAC};
         LinkEnd server_nic{SERVER_MAC};
         stack_time now = At(0);
-        minstd::optional<binding> client_binding;
-        minstd::optional<binding> server_binding;
+        minstd::optional<attached_interface> client_binding;
+        minstd::optional<attached_interface> server_binding;
 
         //  Binds both, without a gateway, and polls them through their address checks, keeping what those send off the
         //      link.
 
         void setup() override
         {
-            client_binding.emplace(Started(client.bind(client_nic, Configuration(CLIENT), now)));
-            server_binding.emplace(Started(server.bind(server_nic, Configuration(SERVER), now)));
+            client_binding.emplace(attach_static(client, client_nic, Configuration(CLIENT), now));
+            server_binding.emplace(attach_static(server, server_nic, Configuration(SERVER), now));
 
             for (uint32_t polls = 0; !InUse(*client_binding) || !InUse(*server_binding); polls++)
             {
@@ -414,9 +414,9 @@ namespace
             return configuration;
         }
 
-        static bool InUse(const binding &bound)
+        static bool InUse(const attached_interface &bound)
         {
-            const binding::address_status_result status = bound.address_status();
+            const attached_interface::address_status_result status = bound.address_status();
 
             return status && (*status == network_stack::address_state::IN_USE);
         }

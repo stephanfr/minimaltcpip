@@ -462,8 +462,8 @@ namespace
             LossyLink link(seed * 0x9E3779B97F4A7C15ULL);           //  a die keeps only odd seeds: 2 and 3 would throw alike
             stack_time now = At(0);
 
-            const binding client_binding = Started(client.bind(client_interface, Configuration(CLIENT), now));
-            const binding server_binding = Started(server.bind(server_interface, Configuration(SERVER), now));
+            const attached_interface client_binding = attach_static(client, client_interface, Configuration(CLIENT), now);
+            const attached_interface server_binding = attach_static(server, server_interface, Configuration(SERVER), now);
             tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> connecting;
             Endpoint client_end(1, 2);

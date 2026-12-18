@@ -68,6 +68,31 @@ namespace minimaltcpip
         return create_test_stack(key, shared_test_platform());
     }
 
+    //  'device' attached and given a static address, or its DHCP client started; fails the test if either fails.  A
+    //      network_interface is attached as one, for run_once() to read.
+
+    template <typename DEVICE>
+    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration, stack_time now )
+    {
+        network_stack::attach_result attached = stack.attach(device);
+
+        CHECK_TRUE(attached.has_value());
+        CHECK_TRUE(attached->configure(configuration, now).has_value());
+
+        return minstd::move(*attached);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_dhcp( network_stack &stack, DEVICE &device, stack_time now )
+    {
+        network_stack::attach_result attached = stack.attach(device);
+
+        CHECK_TRUE(attached.has_value());
+        CHECK_TRUE(attached->start_dhcp(now).has_value());
+
+        return minstd::move(*attached);
+    }
+
     using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;
 
     struct counter_change

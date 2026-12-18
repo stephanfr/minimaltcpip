@@ -101,14 +101,14 @@ namespace minimaltcpip
 			address_claim                  claim_;
 			dhcp_client                    dhcp_;
 			uint32_t                       link_ups_ = 0;		   //  the interface's count when last seen
-			uint32_t                       generation_ = 0;		   //  advances each time an interface is bound or unbound
+			uint32_t                       generation_ = 0;		   //  advances each time an interface is attached or detached
 			minstd::optional<stack_time>   release_by_;			   //  while a release waits for ARP
 		};
 
 		using route_result = ipv4_output::route_result;
 		using send_result_code = ipv4_output::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
-		using binding_index_result = minstd::value_result<minimaltcpip::binding_result_code, uint32_t>;
+		using binding_index_result = minstd::value_result<minimaltcpip::interface_result_code, uint32_t>;
 
 		//  Who a connection answers to.  Only an OWNER hears of what it does.
 
@@ -332,7 +332,7 @@ namespace minimaltcpip
 		using lookup_status = minimaltcpip::lookup_status;
 
 		using address_state = minimaltcpip::address_state;
-		using binding_progress = minimaltcpip::binding_progress;
+		using interface_progress = minimaltcpip::interface_progress;
 		using dhcp_status = minimaltcpip::dhcp_status;
 
 		using received_datagram = minimaltcpip::received_datagram;
@@ -345,20 +345,15 @@ namespace minimaltcpip
 			BAD_BUFFER_SIZES,       //  a send buffer of 0, or a receive buffer under 2 * MAX_TCP_READ, or either past 1 GB
 		};
 
-		//  bind() checks the configuration before the interface: ALREADY_BOUND and TABLE_FULL mean it was valid.
-
-		enum class bind_result_code : uint32_t
+		enum class attach_result_code : uint32_t
 		{
 			SUCCESS = 0,
-			BAD_PREFIX,				//  outside 1-32
-			BAD_ADDRESS,			//  no host can have it, or it is the subnet's own address or broadcast
-			BAD_GATEWAY,			//  not another host on the subnet, or any other host for a /32
-			BAD_DNS_SERVER,			//  not another host
-			ALREADY_BOUND,			//  through another binding: close that first
-			TABLE_FULL,
+			ALREADY_ATTACHED,		//  through another attached_interface: close that first
+			TABLE_FULL,				//  network_stack_limits::MAX_NETWORK_INTERFACES are attached
 		};
 
-		using binding_result_code = minimaltcpip::binding_result_code;
+		using interface_result_code = minimaltcpip::interface_result_code;
+		using configure_result_code = minimaltcpip::configure_result_code;
 
 		enum class start_echo_result_code : uint32_t
 		{
@@ -414,7 +409,7 @@ namespace minimaltcpip
 
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
-		using bind_result = minstd::value_result<bind_result_code, binding>;
+		using attach_result = minstd::value_result<attach_result_code, attached_interface>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
@@ -424,8 +419,8 @@ namespace minimaltcpip
 
 		//  A stack in memory from 'resource', in two allocations: the stack, and every TCP connection's buffers, of
 		//      'tcp_buffers' sizes.  'resource' and 'platform' must outlive the stack, and the stack every reference to
-		//      it.  A success always holds one.  Destroying the stack sends nothing: begin_release() a binding first to give
-		//      its DHCP lease back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the
+		//      it.  A success always holds one.  Destroying the stack sends nothing: begin_release() an interface first to
+		//      give its DHCP lease back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the
 		//      caller was built with, to compare with the library's.
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
@@ -434,7 +429,7 @@ namespace minimaltcpip
                                              tcp_buffer_sizes                     tcp_buffers = {},
                                              uint32_t                             limits = network_stack_limits::SIGNATURE );
 
-		//  Every binding, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
+		//  Every interface, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
 		//      contract violation.
 
 		~network_stack();
@@ -443,25 +438,14 @@ namespace minimaltcpip
 
 		network_stack&               operator=( const network_stack& ) = delete;
 
-		//  Configures an interface with an empty ARP cache.  The address is used only once ARP finds no other host on it
-		//      (RFC 5227), up to address_claim::MAX_CHECK_TIME later; the binding's address_status() tells when.
+		//  Attaches an interface with no address: configure() or start_dhcp() gives it one.  run_once() reads it, and its
+		//      activity rings the network task.
 
-		bind_result                  bind( link_device&                interface,
-                                           const configuration&        configuration,
-                                           stack_time                  now );
+		attach_result                attach( network_interface&        interface );
 
-		//  Binds the interface with no address and starts its DHCP client; the configuration follows the lease.
+		//  For a network task that reads the interface itself and gives its frames to input().
 
-		bind_result                  start_dhcp( link_device&              interface,
-                                                 stack_time                now );
-
-		//  Has run_once() read the interface, and its activity ring the network task, until detached.  Attach an
-		//      interface once it is bound: frames an unbound interface carries wait for it.  A failure when
-		//      network_stack_limits::MAX_NETWORK_INTERFACES are attached already.
-
-		minstd::simple_result        attach( network_interface&        interface );
-
-		void                         detach( network_interface&        interface );
+		attach_result                attach( link_device&        interface );
 
 		//  The network task's loop body: up to RECEIVE_BATCH frames from each attached interface, the timers, then a
 		//      sleep until the next is due, an interface has frames, or another task's call needs the stack sooner.
@@ -542,21 +526,23 @@ namespace minimaltcpip
 			return wait_on(ANY_QUEUE, [this]() { return completions(); }, deadline, ready);
 		}
 
-		//  A binding's progress by its id, needing no lock: one closed, released, or replaced by another bind() reads as
-		//      unbound.  For a task that waits on a binding another task may close, without holding the owner.
+		//  An attached interface's progress by its id, needing no lock: one closed reads as detached.  For a task that
+		//      waits on an interface another task may close, without holding the owner.
 
-		binding_progress             binding_progress_of( control_block_id        binding ) const noexcept
+		interface_progress           interface_progress_of( control_block_id        interface ) const noexcept
 		{
-			return unpacked_binding(signals_.published(signal_index(binding), binding.generation_));
+			return unpacked_interface(signals_.published(signal_index(interface), interface.generation_));
 		}
 
 		static minstd::string_view   to_string( create_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( address_state        state ) noexcept;
 
-		static minstd::string_view   to_string( bind_result_code        code ) noexcept;
+		static minstd::string_view   to_string( attach_result_code        code ) noexcept;
 
-		static minstd::string_view   to_string( binding_result_code        code ) noexcept;
+		static minstd::string_view   to_string( interface_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( configure_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( echo_state        state ) noexcept;
 
@@ -604,7 +590,7 @@ namespace minimaltcpip
 		friend class network_stack_test_access;
 #endif
 
-		friend class binding;
+		friend class attached_interface;
 		friend class control_block_owner;
 		friend class echo;
 		friend class lookup;
@@ -639,7 +625,7 @@ namespace minimaltcpip
 		completion_signals<MAX_OWNERS>                                     signals_;
 
 		minstd::atomic<uint32_t>  completions_{0};
-		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups, echoes, connections and listeners
+		uint32_t          owners_ = 0;		   //  open interfaces, sockets, lookups, echoes, connections and listeners
 
 		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for poll(); set without the lock
 		stack_time        next_icmp_error_;
@@ -681,15 +667,15 @@ namespace minimaltcpip
 			return way;
 		}
 
-		//  What an echo, lookup, connection or binding owner reads of its state without the lock; nothing for other kinds.  Before
+		//  What an echo, lookup, connection or interface owner reads of its state without the lock; nothing for other kinds.  Before
 		//      any signal of the change, so a waiter woken by it sees it.
 
 		void                         publish_state( control_block_id        id );
 
 		static constexpr uint32_t    TCP_ENDING_SHIFT = 4;
-		static constexpr uint32_t    BINDING_BOUND = 1U << 2;
+		static constexpr uint32_t    INTERFACE_ATTACHED = 1U << 2;
 
-		static_assert(static_cast<uint32_t>(address_state::CONFLICT) < BINDING_BOUND);
+		static_assert(static_cast<uint32_t>(address_state::CONFLICT) < INTERFACE_ATTACHED);
 
 		static_assert(static_cast<uint32_t>(tcp_state::TIME_WAIT) < (1U << TCP_ENDING_SHIFT));
 		static_assert((static_cast<uint32_t>(tcp_ending::UNREACHABLE) << TCP_ENDING_SHIFT) <= completion_signals<MAX_OWNERS>::MAX_STATE);
@@ -702,9 +688,9 @@ namespace minimaltcpip
 			return static_cast<uint32_t>(status.state_) | (static_cast<uint32_t>(status.ending_) << TCP_ENDING_SHIFT);
 		}
 
-		static constexpr binding_progress unpacked_binding( uint32_t        state ) noexcept
+		static constexpr interface_progress unpacked_interface( uint32_t        state ) noexcept
 		{
-			return {.bound_ = (state & BINDING_BOUND) != 0, .address_ = static_cast<address_state>(state & (BINDING_BOUND - 1))};
+			return {.attached_ = (state & INTERFACE_ATTACHED) != 0, .address_ = static_cast<address_state>(state & (INTERFACE_ATTACHED - 1))};
 		}
 
 		static constexpr tcp_progress unpacked_progress( uint32_t        state ) noexcept
@@ -754,7 +740,8 @@ namespace minimaltcpip
 
 		bool                         receive_one( uint32_t        index );
 
-		minstd::optional<uint32_t>   attached_index( const network_interface&        interface ) const noexcept;
+		attach_result                attach_link( link_device&                interface,
+                                                  const attached_slot&        reader );
 
 		//  input(), poll() and next_deadline() under the lock.
 
@@ -802,16 +789,17 @@ namespace minimaltcpip
 
 		index_result                 find( const link_device&        interface ) const;
 
-		//  UNBOUND for an id that no longer names a binding.
+		//  DETACHED for an id that no longer names an attached interface.
 
 		binding_index_result         find( control_block_id        binding ) const;
 		index_result                 binding_with( ipv4_address    address ) const;
 
-		using claim_result = minstd::value_result<bind_result_code, uint32_t>;
+		//  Stops what runs on the binding and drops its address, sending nothing; the interface stays attached.  Whether
+		//      it had an address in use.
 
-		claim_result                 claim( link_device&        interface );
+		bool                         clear_address( uint32_t        index );
 
-		//  Stops what runs on the binding and frees it, sending nothing.
+		//  Clears the address and detaches the interface.
 
 		void                         forget_binding( uint32_t        index );
 
@@ -965,16 +953,23 @@ namespace minimaltcpip
 
 		echo_status                  echo_status_for( control_block_id        which ) const;
 
-		binding::configuration_result  configuration_for( control_block_id        binding ) const;
+		attached_interface::configure_result      configure_for( control_block_id                  binding,
+                                                             const interface_configuration&    configuration,
+                                                             stack_time                        now );
 
-		binding::address_status_result address_status_for( control_block_id        binding ) const;
+		attached_interface::start_dhcp_result     start_dhcp_for( control_block_id        binding,
+                                                              stack_time              now );
 
-		binding::dhcp_status_result    dhcp_status_for( control_block_id        binding ) const;
+		attached_interface::configuration_result  configuration_for( control_block_id        binding ) const;
 
-		binding::neighbours_result     neighbours_for( control_block_id        binding ) const;
+		attached_interface::address_status_result address_status_for( control_block_id        binding ) const;
 
-		binding::begin_release_result  begin_release_for( control_block_id        binding,
-                                                          stack_time              now );
+		attached_interface::dhcp_status_result    dhcp_status_for( control_block_id        binding ) const;
+
+		attached_interface::neighbours_result     neighbours_for( control_block_id        binding ) const;
+
+		attached_interface::begin_release_result  begin_release_for( control_block_id        binding,
+                                                                     stack_time              now );
 
 		//  Whether a release must wait for ARP: there is a lease, a route to its server over a link that is up, and the
 		//      next hop's hardware address isn't known yet.
@@ -985,7 +980,7 @@ namespace minimaltcpip
 		bool                         release_due( uint32_t        binding,
                                                   stack_time      now );
 
-		//  Sends the RELEASE if the next hop is known, then unbinds and completes RELEASED.
+		//  Sends the RELEASE if the next hop is known, then drops the address and completes RELEASED.
 
 		void                         finish_release( uint32_t        binding,
                                                      stack_time      now );

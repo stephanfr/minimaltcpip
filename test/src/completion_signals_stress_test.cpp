@@ -349,19 +349,16 @@ namespace
             .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
     }
 
-    //  A bound interface, attached, and a socket on ports 5000 up.  The clock is skipped through the address check.
+    //  An attached interface with a static address, and a socket on ports 5000 up.  The clock is skipped through the address check.
 
     class StackUnderTest
     {
     public:
         StackUnderTest()
         {
-            network_stack::bind_result bound = stack_.bind(nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now());
+            interface_.emplace(attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now()));
 
-            CHECK_TRUE(bound.has_value());
-            binding_.emplace(minstd::move(*bound));
-
-            for (uint32_t step = 0; (step < 16) && !binding_->configuration(); step++)
+            for (uint32_t step = 0; (step < 16) && !interface_->configuration(); step++)
             {
                 const stack_time now = stack_.now();
                 const stack_time next = stack_.next_deadline();
@@ -374,7 +371,7 @@ namespace
                 stack_.poll(stack_.now());
             }
 
-            CHECK_TRUE(binding_->configuration().has_value());
+            CHECK_TRUE(interface_->configuration().has_value());
 
             for (uint32_t i = 0; i < SOCKETS; i++)
             {
@@ -383,20 +380,16 @@ namespace
                 CHECK_TRUE(opened.has_value());
                 sockets_[i].emplace(minstd::move(*opened));
             }
-
-            CHECK_TRUE(stack_.attach(nic_).has_value());
         }
 
         ~StackUnderTest()
         {
-            stack_.detach(nic_);
-
             for (minstd::optional<udp_socket> &socket : sockets_)
             {
                 socket.reset();
             }
 
-            binding_.reset();
+            interface_.reset();
 
             CHECK_EQUAL(0, network_stack_test_access::owners(stack_));
         }
@@ -421,7 +414,7 @@ namespace
         network_stack::create_result owner_ = create_test_stack(test_key(), platform_);
         network_stack &stack_ = **owner_;
         fed_interface nic_{HOST_MAC};
-        minstd::optional<binding> binding_;
+        minstd::optional<attached_interface> interface_;
         minstd::array<minstd::optional<udp_socket>, SOCKETS> sockets_;
     };
 

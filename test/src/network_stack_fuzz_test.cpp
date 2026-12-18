@@ -240,8 +240,8 @@ namespace
                                                                      .prefix_length_ = 24,
                                                                      .gateway_ip_address_ = PEER,
                                                                      .dns_server_ip_address_ = PEER};
-        minstd::optional<binding> static_binding_;
-        minstd::optional<binding> leased_binding_;
+        minstd::optional<attached_interface> static_interface_;
+        minstd::optional<attached_interface> leased_interface_;
         minstd::optional<udp_socket> socket_;
         minstd::optional<lookup> lookup_;
         minstd::optional<echo> echo_;
@@ -261,8 +261,8 @@ namespace
 
         void setup() override
         {
-            static_binding_.emplace(Started(stack_.bind(lan_, static_configuration_, now_)));
-            leased_binding_.emplace(Started(stack_.start_dhcp(leasing_, now_)));
+            static_interface_.emplace(attach_static(stack_, lan_, static_configuration_, now_));
+            leased_interface_.emplace(attach_dhcp(stack_, leasing_, now_));
             socket_.emplace(Started(stack_.open_udp(SERVICE_PORT)));
             listener_.emplace(Started(stack_.listen_tcp(LISTENING_PORT, {})));
         }
@@ -806,7 +806,7 @@ namespace
             FeedLan(frame.frame());
         }
 
-        //  What a program on the stack does: lookups, echoes and datagrams, and binding again after a conflict.
+        //  What a program on the stack does: lookups, echoes and datagrams, and configuring or attaching again after a conflict.
 
         void Use()
         {
@@ -863,12 +863,16 @@ namespace
 
             UseTcp();
 
-            const binding::address_status_result status = static_binding_->address_status();
+            const attached_interface::address_status_result status = static_interface_->address_status();
 
-            if (status && (*status == address_state::CONFLICT))
+            if (status && (*status == address_state::CONFLICT) && dice_.OneIn(2))
             {
-                static_binding_.reset();
-                static_binding_.emplace(Started(stack_.bind(lan_, static_configuration_, now_)));
+                CHECK_TRUE(static_interface_->configure(static_configuration_, now_).has_value());
+            }
+            else if (status && (*status == address_state::CONFLICT))
+            {
+                static_interface_.reset();
+                static_interface_.emplace(attach_static(stack_, lan_, static_configuration_, now_));
             }
         }
 

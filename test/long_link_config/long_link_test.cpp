@@ -281,8 +281,8 @@ namespace
             static Wire to_client;
             stack_time now = At(0);
 
-            const binding client_binding = Started(client.bind(client_interface, Configuration(CLIENT), now));
-            const binding server_binding = Started(server.bind(server_interface, Configuration(SERVER), now));
+            const attached_interface client_attached = attach_static(client, client_interface, Configuration(CLIENT), now);
+            const attached_interface server_attached = attach_static(server, server_interface, Configuration(SERVER), now);
             tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> sender;
             minstd::optional<tcp_connection> receiver;
@@ -360,8 +360,8 @@ namespace
             {
                 CHECK_TRUE(now < At(600000));
 
-                if (!sender && client_binding.address_status() && (*client_binding.address_status() == network_stack::address_state::IN_USE) &&
-                    server_binding.address_status() && (*server_binding.address_status() == network_stack::address_state::IN_USE))
+                if (!sender && client_attached.address_status() && (*client_attached.address_status() == network_stack::address_state::IN_USE) &&
+                    server_attached.address_status() && (*server_attached.address_status() == network_stack::address_state::IN_USE))
                 {
                     sender.emplace(Started(client.connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {}, now)));
                 }

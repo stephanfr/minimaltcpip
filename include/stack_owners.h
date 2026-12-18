@@ -56,7 +56,7 @@ namespace minimaltcpip
         NONE = 0,                   //  DHCP has no address to check yet
         CHECKING,                   //  confirming it with ARP, or a lease with a DHCP server: the address isn't used yet
         IN_USE,
-        CONFLICT,                   //  another host has the static address: unused until bound again
+        CONFLICT,                   //  another host has the static address: unused until configured again
     };
 
     struct dhcp_status
@@ -66,20 +66,31 @@ namespace minimaltcpip
         dhcp_client::statistics          statistics_;
     };
 
-    //  Whether an interface is still bound through a binding, and its address state, read without the lock.
+    //  Whether an interface is still attached, and its address state, read without the lock.
 
-    struct binding_progress
+    struct interface_progress
     {
-        bool                    bound_ = false;           //  false once closed, moved from or released
+        bool                    attached_ = false;        //  false once closed or moved from
         address_state           address_ = address_state::NONE;
     };
 
-    enum class binding_result_code : uint32_t
+    enum class interface_result_code : uint32_t
     {
         SUCCESS = 0,
-        UNBOUND,                    //  the interface isn't bound through it: it was closed, moved from or released
-        NO_ADDRESS,                 //  none in use: still being checked, taken by another host, or no lease yet
-        NOT_DHCP,                   //  a static binding
+        DETACHED,                   //  closed or moved from
+        NO_ADDRESS,                 //  none in use: not configured, still being checked, taken by another host, or no lease
+        NOT_DHCP,
+        RELEASING,
+    };
+
+    enum class configure_result_code : uint32_t
+    {
+        SUCCESS = 0,
+        BAD_PREFIX,                 //  outside 1-32
+        BAD_ADDRESS,                //  no host can have it, or it is the subnet's own address or broadcast
+        BAD_GATEWAY,                //  not another host on the subnet, or any other host for a /32
+        BAD_DNS_SERVER,             //  not another host
+        DETACHED,
         RELEASING,
     };
 
@@ -103,7 +114,7 @@ namespace minimaltcpip
 
         void                                close();
 
-        //  The next three, the state() of an echo or lookup, and the progress() of a connection or binding, take no
+        //  The next three, the state() of an echo or lookup, and the progress() of a connection or interface, take no
         //      lock and are safe from any task or core.  Another owner of the same slot can move completions() too, so
         //      a waiter may wake for nothing.  0 once closed.
 
@@ -194,8 +205,8 @@ namespace minimaltcpip
                                                   byte_view                 payload,
                                                   stack_time                now );
 
-        //  To the request's source, from the address it was sent to, out of the binding it came in on, whatever the
-        //      routes say.  NO_ROUTE once that binding is closed or has lost that address, or has no way to the source.
+        //  To the request's source, from the address it was sent to, out of the interface it came in on, whatever the
+        //      routes say.  NO_ROUTE once that interface is detached or has lost that address, or has no way to the source.
 
         send_result                         reply( const received_datagram  &request,
                                                    byte_view                payload,
@@ -385,23 +396,36 @@ namespace minimaltcpip
         }
     };
 
-    //  An interface bound to the stack, from network_stack::bind() or start_dhcp().  The stack keeps a reference to the
-    //      interface while it is bound, so the interface must outlive the binding.  Closing it unbinds the interface at
-    //      once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
+    //  An interface attached to the stack, from network_stack::attach(), and how it gets its address.  The stack keeps a
+    //      reference to the interface until this is closed, so the interface must outlive it.  Closing it detaches the
+    //      interface at once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
     //
-    //      const binding::configuration_result in_use = bound->configuration();      //  NO_ADDRESS until checked
+    //      (void)wlan0->start_dhcp(now);
+    //      const attached_interface::configuration_result in_use = wlan0->configuration();     //  NO_ADDRESS until leased
 
-    class [[nodiscard]] binding : public control_block_owner
+    class [[nodiscard]] attached_interface : public control_block_owner
     {
     public:
-        using configuration_result = minstd::value_result<binding_result_code, interface_configuration>;
-        using address_status_result = minstd::value_result<binding_result_code, address_state>;
-        using dhcp_status_result = minstd::value_result<binding_result_code, dhcp_status>;
-        using neighbours_result = minstd::value_result<binding_result_code, arp_cache>;
-        using begin_release_result = minstd::status_result<binding_result_code>;
+        using configure_result = minstd::status_result<configure_result_code>;
+        using start_dhcp_result = minstd::status_result<interface_result_code>;
+        using configuration_result = minstd::value_result<interface_result_code, interface_configuration>;
+        using address_status_result = minstd::value_result<interface_result_code, address_state>;
+        using dhcp_status_result = minstd::value_result<interface_result_code, dhcp_status>;
+        using neighbours_result = minstd::value_result<interface_result_code, arp_cache>;
+        using begin_release_result = minstd::status_result<interface_result_code>;
 
-        binding( binding && ) noexcept = default;
-        binding &operator=( binding && ) noexcept = default;
+        attached_interface( attached_interface && ) noexcept = default;
+        attached_interface &operator=( attached_interface && ) noexcept = default;
+
+        //  A static address, in place of what it had, with an empty ARP cache.  The address is used only once ARP finds
+        //      no other host on it (RFC 5227), up to address_claim::MAX_CHECK_TIME later; address_status() tells when.
+
+        configure_result                    configure( const interface_configuration        &configuration,
+                                                       stack_time                           now );
+
+        //  Drops what it had and starts its DHCP client; the configuration follows the lease.
+
+        start_dhcp_result                   start_dhcp( stack_time        now );
 
         //  The configuration in use.
 
@@ -411,7 +435,7 @@ namespace minimaltcpip
 
         //  Without the lock.
 
-        binding_progress                    progress() const noexcept;
+        interface_progress                  progress() const noexcept;
 
         dhcp_status_result                  dhcp() const;
 
@@ -419,17 +443,17 @@ namespace minimaltcpip
 
         neighbours_result                   neighbours() const;
 
-        //  Gives a DHCP lease back, then unbinds the interface and completes RELEASED.  A RELEASE is unicast (RFC 2131
-        //      4.4.4), so it waits up to network_stack::MAX_RELEASE_WAIT for ARP to find the server, and isn't sent when
-        //      there is no lease, no route to the server, the link is down, or ARP never answers.  Until then the binding
-        //      reads as before.
+        //  Gives a DHCP lease back, then drops the address and completes RELEASED; the interface stays attached.  A RELEASE
+        //      is unicast (RFC 2131 4.4.4), so it waits up to network_stack::MAX_RELEASE_WAIT for ARP to find the server,
+        //      and isn't sent when there is no lease, no route to the server, the link is down, or ARP never answers.
+        //      Until then the interface reads as before.
 
         begin_release_result                begin_release( stack_time        now );
 
     private:
         friend class network_stack;
 
-        binding( network_stack &stack, control_block_id id ) noexcept
+        attached_interface( network_stack &stack, control_block_id id ) noexcept
             : control_block_owner(stack, id)
         {
         }

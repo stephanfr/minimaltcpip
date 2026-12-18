@@ -24,8 +24,8 @@ namespace
     using AddressState = network_stack::address_state;
     using EchoState = network_stack::echo_state;
     using StartEchoCode = network_stack::start_echo_result_code;
-    using BindCode = network_stack::bind_result_code;
-    using BindingCode = network_stack::binding_result_code;
+    using ConfigureCode = network_stack::configure_result_code;
+    using InterfaceCode = network_stack::interface_result_code;
 
     //  Long enough that no echo times out unless a test means it to.
 
@@ -229,12 +229,12 @@ namespace
 
     //  Checks the lock-free progress() agrees.
 
-    AddressState StatusOf(const binding &bound)
+    AddressState StatusOf(const attached_interface &bound)
     {
-        const binding::address_status_result status = bound.address_status();
+        const attached_interface::address_status_result status = bound.address_status();
 
         CHECK_TRUE(status.has_value());
-        CHECK_TRUE(bound.progress().bound_);
+        CHECK_TRUE(bound.progress().attached_);
         CHECK_EQUAL(static_cast<int>(*status), static_cast<int>(bound.progress().address_));
         return *status;
     }
@@ -242,7 +242,7 @@ namespace
     //  Polls 'stack' through the address check of 'bound', just bound to 'nic': probed, then announced twice.  Empties
     //      the interface of what that sent; the time the check ended.
 
-    stack_time Checked(network_stack &stack, FakeInterface &nic, const binding &bound)
+    stack_time Checked(network_stack &stack, FakeInterface &nic, const attached_interface &bound)
     {
         stack_time now;
 
@@ -283,7 +283,7 @@ namespace
         FakeInterface nic{HOST_MAC};
         ethernet_frame frame;
         stack_time now = At(1000);
-        minstd::optional<binding> bound;
+        minstd::optional<attached_interface> bound;
 
         void setup() override
         {
@@ -318,7 +318,7 @@ namespace
         void Bind(const network_stack::configuration &configuration)
         {
             bound.reset();
-            bound.emplace(Started(stack.bind(nic, configuration, now)));
+            bound.emplace(attach_static(stack, nic, configuration, now));
             now = Checked(stack, nic, *bound);
         }
 
@@ -342,7 +342,7 @@ namespace
         network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         ethernet_frame frame;
-        minstd::optional<binding> bound;
+        minstd::optional<attached_interface> bound;
 
         void setup() override
         {
@@ -350,7 +350,7 @@ namespace
 
             configuration.ip_address_ = HOST;
             configuration.prefix_length_ = 24;
-            bound.emplace(Started(stack.bind(nic, configuration, At(0))));
+            bound.emplace(attach_static(stack, nic, configuration, At(0)));
             (void)Checked(stack, nic, *bound);
         }
 
@@ -385,7 +385,7 @@ namespace
         FakeInterface nic{HOST_MAC};
         network_stack::configuration configuration;
         stack_time now = At(0);
-        minstd::optional<binding> bound;
+        minstd::optional<attached_interface> bound;
 
         void setup() override
         {
@@ -393,7 +393,7 @@ namespace
             configuration.prefix_length_ = 24;
             configuration.gateway_ip_address_ = PEER;
 
-            bound.emplace(Started(stack.bind(nic, configuration, At(0))));
+            bound.emplace(attach_static(stack, nic, configuration, At(0)));
             now = Checked(stack, nic, *bound);
             take_completions(stack);
         }
@@ -423,7 +423,7 @@ namespace
         network_stack &stack = **owner;
         FakeInterface nic{HOST_MAC};
         network_stack::configuration configuration;
-        minstd::optional<binding> bound;
+        minstd::optional<attached_interface> bound;
 
         void setup() override
         {
@@ -448,7 +448,7 @@ namespace
         void Bind(stack_time now)
         {
             bound.reset();
-            bound.emplace(Started(stack.bind(nic, configuration, now)));
+            bound.emplace(attach_static(stack, nic, configuration, now));
         }
 
         //  As Bind(), then polls through the address check; the time it ended.
@@ -461,7 +461,7 @@ namespace
 
         bool Configured()
         {
-            const binding::configuration_result in_use = bound->configuration();
+            const attached_interface::configuration_result in_use = bound->configuration();
 
             return in_use && (in_use->ip_address_ == HOST);
         }
@@ -505,7 +505,7 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
 
-        const binding bound = Started(stack.bind(nic, configuration, At(0)));
+        const attached_interface bound = attach_static(stack, nic, configuration, At(0));
         const stack_time now = Checked(stack, nic, bound);
 
         stack.input(nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now);
@@ -531,7 +531,7 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
 
-        const binding bound = Started(stack.bind(nic, configuration, At(0)));
+        const attached_interface bound = attach_static(stack, nic, configuration, At(0));
 
         const counter_values before_probe = counter_snapshot(stack);
 
@@ -705,7 +705,7 @@ namespace
     {
         bound.reset();
         take_completions(stack);
-        bound.emplace(Started(stack.bind(nic, configuration, now)));
+        bound.emplace(attach_static(stack, nic, configuration, now));
         stack.poll(stack.next_deadline());
         check_no_completions(stack);
 
@@ -713,29 +713,29 @@ namespace
         check_only_completion(stack, bound->id(), completion_event::ADDRESS_CHANGED);
     }
 
-    TEST(NetworkStackCompletionTests, ClosingABindingTellsWhoeverWatchesItById)
+    TEST(NetworkStackCompletionTests, ClosingAnInterfaceTellsWhoeverWatchesItById)
     {
         const control_block_id watched = bound->id();
 
         bound.reset();
         check_only_completion(stack, watched, completion_event::RELEASED);
-        CHECK_FALSE(stack.binding_progress_of(watched).bound_);
+        CHECK_FALSE(stack.interface_progress_of(watched).attached_);
     }
 
-    TEST(NetworkStackCompletionTests, ABindingsIdChangesWithEachUse)
+    TEST(NetworkStackCompletionTests, AnInterfacesIdChangesWithEachAttachment)
     {
         const control_block_id first = bound->id();
 
         CHECK_TRUE(first.generation_ != 0);
         bound.reset();
-        bound.emplace(Started(stack.bind(nic, configuration, now)));
+        bound.emplace(attach_static(stack, nic, configuration, now));
 
         const control_block_id second = bound->id();
 
         CHECK_TRUE(first.slot_ == second.slot_);
         CHECK_FALSE(first == second);
 
-        //  An address change names the binding that has the address now.
+        //  An address change names the interface that has the address now.
 
         FeedClaim(now + 1500ms);
         check_only_completion(stack, second, completion_event::ADDRESS_CHANGED);
@@ -807,7 +807,7 @@ namespace
 
             configuration.ip_address_ = HOST;
             configuration.prefix_length_ = 24;
-            const binding bound = Started(created_stack.bind(nic, configuration, At(0)));
+            const attached_interface bound = attach_static(created_stack, nic, configuration, At(0));
 
             (void)Checked(created_stack, nic, bound);
             CHECK_TRUE(created_stack.open_udp(udp_port(0)).has_value());
@@ -859,7 +859,7 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
 
-        const binding bound = Started(sized.bind(nic, configuration, At(0)));
+        const attached_interface bound = attach_static(sized, nic, configuration, At(0));
         const stack_time now = Checked(sized, nic, bound);
         static const minstd::array<uint8_t, 6000> data{};
         minstd::array<minstd::optional<tcp_connection>, CONNECTIONS> connections;
@@ -916,7 +916,8 @@ namespace
     TEST(NetworkStackConfigurationTests, EachRefusalNamesItsReason)
     {
         network_stack::configuration configuration;
-        const auto refusal = [&]() { return static_cast<int>(stack.bind(nic, configuration, At(0)).result_code()); };
+        attached_interface bound = Started(stack.attach(nic));
+        const auto refusal = [&]() { return static_cast<int>(bound.configure(configuration, At(0)).result_code()); };
 
         configuration.prefix_length_ = 24;
 
@@ -926,7 +927,7 @@ namespace
         for (const ipv4_address &address : bad)
         {
             configuration.ip_address_ = address;
-            CHECK_EQUAL(static_cast<int>(BindCode::BAD_ADDRESS), refusal());
+            CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_ADDRESS), refusal());
         }
 
         configuration.ip_address_ = HOST;
@@ -936,31 +937,29 @@ namespace
         for (uint32_t prefix : bad_prefixes)
         {
             configuration.prefix_length_ = prefix;
-            CHECK_EQUAL(static_cast<int>(BindCode::BAD_PREFIX), refusal());
+            CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_PREFIX), refusal());
         }
 
         configuration.prefix_length_ = 24;
         configuration.gateway_ip_address_ = ipv4_address(10, 0, 3, 1);
-        CHECK_EQUAL(static_cast<int>(BindCode::BAD_GATEWAY), refusal());
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_GATEWAY), refusal());
 
         configuration.gateway_ip_address_ = PEER;
 
         for (const ipv4_address &server : {ipv4_address(127, 0, 0, 1), ipv4_address(10, 0, 2, 255), HOST})
         {
             configuration.dns_server_ip_address_ = server;
-            CHECK_EQUAL(static_cast<int>(BindCode::BAD_DNS_SERVER), refusal());
+            CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_DNS_SERVER), refusal());
         }
 
         configuration.dns_server_ip_address_ = REMOTE;
+        CHECK_TRUE(bound.configure(configuration, At(0)).has_value());
 
-        const binding bound = Started(stack.bind(nic, configuration, At(0)));
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::ALREADY_ATTACHED), static_cast<int>(stack.attach(nic).result_code()));
 
-        //  The configuration is checked before the interface, so ALREADY_BOUND means it was valid.
-
-        CHECK_EQUAL(static_cast<int>(BindCode::ALREADY_BOUND), refusal());
-        CHECK_EQUAL(static_cast<int>(BindCode::ALREADY_BOUND), static_cast<int>(stack.start_dhcp(nic, At(0)).result_code()));
-        configuration.ip_address_ = ipv4_address();
-        CHECK_EQUAL(static_cast<int>(BindCode::BAD_ADDRESS), refusal());
+        bound.close();
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::DETACHED), refusal());
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(bound.start_dhcp(At(0)).result_code()));
     }
 
     //  10.0.2.14/31 and 10.0.2.15/31 are the two ends of a link (RFC 3021): neither is a network address or a
@@ -975,7 +974,7 @@ namespace
         configuration.prefix_length_ = 31;
         configuration.gateway_ip_address_ = other_end;
 
-        binding bound = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface bound = attach_static(stack, nic, configuration, At(0));
         const stack_time now = Checked(stack, nic, bound);
 
         CHECK_EQUAL(static_cast<int>(EchoState::WAITING), static_cast<int>(Started(stack.start_echo(other_end, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now)).status().state_));
@@ -989,10 +988,10 @@ namespace
         configuration.ip_address_ = other_end;
         configuration.gateway_ip_address_ = HOST;
         bound.close();
-        bound = Started(stack.bind(nic, configuration, now));
+        bound = attach_static(stack, nic, configuration, now);
 
         configuration.gateway_ip_address_ = PEER;
-        CHECK_EQUAL(static_cast<int>(BindCode::BAD_GATEWAY), static_cast<int>(stack.bind(nic, configuration, now).result_code()));
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_GATEWAY), static_cast<int>(bound.configure(configuration, now).result_code()));
     }
 
     TEST(NetworkStackConfigurationTests, ASlash32SendsEverythingThroughItsGateway)
@@ -1002,11 +1001,14 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 32;
         configuration.gateway_ip_address_ = HOST;
-        CHECK_EQUAL(static_cast<int>(BindCode::BAD_GATEWAY), static_cast<int>(stack.bind(nic, configuration, At(0)).result_code()));
+
+        attached_interface bound = Started(stack.attach(nic));
+
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_GATEWAY), static_cast<int>(bound.configure(configuration, At(0)).result_code()));
 
         configuration.gateway_ip_address_ = PEER;
+        CHECK_TRUE(bound.configure(configuration, At(0)).has_value());
 
-        const binding bound = Started(stack.bind(nic, configuration, At(0)));
         const stack_time now = Checked(stack, nic, bound);
         const minstd::array<ipv4_address, 3> destinations = {SILENT, PEER, REMOTE};
 
@@ -1033,11 +1035,11 @@ namespace
         }
     }
 
-    TEST(NetworkStackConfigurationTests, BindsUpToTheTableAndCloses)
+    TEST(NetworkStackConfigurationTests, AttachesUpToTheTableAndCloses)
     {
         minstd::array<FakeInterface, network_stack::MAX_BINDINGS> others = {FakeInterface(HOST_MAC), FakeInterface(HOST_MAC), FakeInterface(HOST_MAC),
                                                                            FakeInterface(HOST_MAC)};
-        minstd::array<minstd::optional<binding>, network_stack::MAX_BINDINGS> held;
+        minstd::array<minstd::optional<attached_interface>, network_stack::MAX_BINDINGS> held;
         network_stack::configuration configuration;
 
         configuration.prefix_length_ = 24;
@@ -1045,24 +1047,23 @@ namespace
         for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
         {
             configuration.ip_address_ = ipv4_address(10, 0, static_cast<uint8_t>(i), 15);
-            held[i].emplace(Started(stack.bind(others[i], configuration, At(0))));
+            held[i].emplace(attach_static(stack, others[i], configuration, At(0)));
             (void)Checked(stack, others[i], *held[i]);
         }
 
         configuration.ip_address_ = HOST;
-        CHECK_EQUAL(static_cast<int>(BindCode::TABLE_FULL), static_cast<int>(stack.bind(nic, configuration, At(0)).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::TABLE_FULL), static_cast<int>(stack.attach(nic).result_code()));
 
         held[2]->close();
 
-        binding bound = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface bound = attach_static(stack, nic, configuration, At(0));
 
         (void)Checked(stack, nic, bound);
         CHECK_EQUAL(HOST.value(), bound.configuration()->ip_address_.value());
         CHECK_EQUAL(2U, bound.id().slot_);
 
         configuration.ip_address_ = ipv4_address(10, 0, 2, 16);
-        bound.close();
-        bound = Started(stack.bind(nic, configuration, At(0)));
+        CHECK_TRUE(bound.configure(configuration, At(0)).has_value());
         (void)Checked(stack, nic, bound);
         CHECK_EQUAL(ipv4_address(10, 0, 2, 16).value(), bound.configuration()->ip_address_.value());
     }
@@ -1712,14 +1713,14 @@ namespace
         CHECK_EQUAL(0U, Count(Counter::TRANSMIT_FAILURES));
     }
 
-    TEST(NetworkStackTests, ClosingTheBindingDropsHeldFrames)
+    TEST(NetworkStackTests, ClosingTheInterfaceDropsHeldFrames)
     {
         const echo slot = Started(stack.start_echo(SILENT, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, now));
 
         bound->close();
         CHECK_EQUAL(static_cast<int>(EchoState::NOT_SENT), static_cast<int>(slot.status().state_));
         CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(bound->neighbours().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(bound->neighbours().result_code()));
     }
 
     TEST(NetworkStackHostileInputTests, EachMalformationIsCountedAndIgnored)
@@ -1785,7 +1786,7 @@ namespace
     {
         Bind(At(0));
         CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(StatusOf(*bound)));
-        CHECK_EQUAL(static_cast<int>(BindingCode::NO_ADDRESS), static_cast<int>(bound->configuration().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), static_cast<int>(bound->configuration().result_code()));
         CHECK(stack.next_deadline() <= At(0) + address_claim_test_access::PROBE_WAIT);
 
         //  Until the check is over the address is neither answered for nor sent from.
@@ -1858,7 +1859,7 @@ namespace
             CHECK_FALSE(Configured());
         }
 
-        //  Nothing more is sent from or for it, and binding again checks afresh.
+        //  Nothing more is sent from or for it, and attaching again checks afresh.
 
         nic.count = nic.taken = 0;
         stack.poll(At(100000));
@@ -2009,7 +2010,7 @@ namespace
         CHECK_EQUAL(1U, stack.count(Counter::ADDRESS_CONFLICTS));
         CHECK_FALSE(Configured());
 
-        //  It stays unused when the link comes up again: only binding again checks it afresh.
+        //  It stays unused when the link comes up again: only configuring it again checks it afresh.
 
         const uint64_t probes = stack.count(Counter::ARP_PROBES_SENT);
 
@@ -2020,11 +2021,11 @@ namespace
         CHECK_EQUAL(probes, stack.count(Counter::ARP_PROBES_SENT));
     }
 
-    TEST(NetworkStackStaticAddressTests, ClosingTheBindingEndsTheCheck)
+    TEST(NetworkStackStaticAddressTests, ClosingTheInterfaceEndsTheCheck)
     {
         Bind(At(0));
         bound->close();
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(bound->address_status().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(bound->address_status().result_code()));
         CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
 
         stack.poll(At(0) + address_claim_test_access::MAX_CHECK_TIME);
@@ -2032,7 +2033,7 @@ namespace
 
         //  DHCP on the interface then has nothing to check until it has a lease.
 
-        bound.emplace(Started(stack.start_dhcp(nic, At(0))));
+        bound.emplace(attach_dhcp(stack, nic, At(0)));
         CHECK_EQUAL(static_cast<int>(AddressState::NONE), static_cast<int>(StatusOf(*bound)));
     }
 
@@ -2187,7 +2188,7 @@ namespace
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(BindingOwnerTests)
+    TEST_GROUP(AttachedInterfaceOwnerTests)
     {
         network_stack::create_result owner = create_test_stack();
         network_stack &stack = **owner;
@@ -2213,158 +2214,195 @@ namespace
             return network_stack_test_access::owners(stack);
         }
 
-        //  Binding it again unbinds it again at once.
+        //  Attaching it again detaches it again at once.
 
-        bool Unbound(link_device &interface)
+        bool Detached(link_device &interface)
         {
-            return stack.bind(interface, configuration, At(0)).has_value();
+            return stack.attach(interface).has_value();
         }
 
-        int CodeOf(const binding::configuration_result &result)
+        int CodeOf(const attached_interface::configuration_result &result)
         {
             return static_cast<int>(result.result_code());
         }
     };
 #pragma GCC diagnostic pop
 
-    TEST(BindingOwnerTests, ABindingClosesWhenDestroyedAndOnce)
+    TEST(AttachedInterfaceOwnerTests, AnInterfaceDetachesWhenDestroyedAndOnce)
     {
         {
-            const binding bound = Started(stack.bind(nic, configuration, At(0)));
+            const attached_interface bound = attach_static(stack, nic, configuration, At(0));
 
-            CHECK_FALSE(Unbound(nic));
+            CHECK_FALSE(Detached(nic));
             CHECK_EQUAL(1, Owners());
         }
 
-        CHECK_TRUE(Unbound(nic));
+        CHECK_TRUE(Detached(nic));
         CHECK_EQUAL(0, Owners());
 
-        binding first = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface first = attach_static(stack, nic, configuration, At(0));
 
         first.close();
         CHECK_TRUE(first.id() == control_block_id());
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), CodeOf(first.configuration()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(first.address_status().result_code()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(first.dhcp().result_code()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(first.neighbours().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), CodeOf(first.configuration()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(first.address_status().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(first.dhcp().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(first.neighbours().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), static_cast<int>(first.begin_release(At(0)).result_code()));
 
-        //  Closing it again leaves alone the binding that took its interface and its slot.
+        //  Closing it again leaves alone the attachment that took its interface and its slot.
 
-        const binding second = Started(stack.bind(nic, configuration, At(0)));
+        const attached_interface second = attach_static(stack, nic, configuration, At(0));
 
         first.close();
-        CHECK_EQUAL(static_cast<int>(BindingCode::NO_ADDRESS), CodeOf(second.configuration()));
-        CHECK_FALSE(Unbound(nic));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(second.configuration()));
+        CHECK_FALSE(Detached(nic));
         CHECK_EQUAL(1, Owners());
     }
 
-    TEST(BindingOwnerTests, AMovedBindingIsClosedOnlyByItsNewOwner)
+    TEST(AttachedInterfaceOwnerTests, AMovedInterfaceIsClosedOnlyByItsNewOwner)
     {
-        binding first = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface first = attach_static(stack, nic, configuration, At(0));
         const control_block_id id = first.id();
-        binding second = minstd::move(first);
+        attached_interface second = minstd::move(first);
 
         CHECK_TRUE(second.id() == id);
         CHECK_TRUE(first.id() == control_block_id());
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), CodeOf(first.configuration()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::NO_ADDRESS), CodeOf(second.configuration()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), CodeOf(first.configuration()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(second.configuration()));
 
         first.close();
-        CHECK_FALSE(Unbound(nic));
+        CHECK_FALSE(Detached(nic));
         CHECK_EQUAL(1, Owners());
 
         //  Assigning closes the one it held.
 
-        binding moved = Started(stack.bind(other, configuration, At(0)));
+        attached_interface moved = attach_static(stack, other, configuration, At(0));
 
         second = minstd::move(moved);
-        CHECK_TRUE(Unbound(nic));
-        CHECK_FALSE(Unbound(other));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), CodeOf(moved.configuration()));
+        CHECK_TRUE(Detached(nic));
+        CHECK_FALSE(Detached(other));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::DETACHED), CodeOf(moved.configuration()));
         CHECK_EQUAL(1, Owners());
     }
 
-    //  A static binding has no lease to give back, so it is released at once.
-
-    TEST(BindingOwnerTests, AReleasedBindingReadsUnbound)
+    TEST(AttachedInterfaceOwnerTests, AnInterfaceAttachedWithoutAnAddressHasNone)
     {
-        binding first = Started(stack.bind(nic, configuration, At(0)));
+        const attached_interface bare = Started(stack.attach(nic));
+
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(bare.configuration()));
+        CHECK_EQUAL(static_cast<int>(AddressState::NONE), static_cast<int>(*bare.address_status()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NOT_DHCP), static_cast<int>(bare.dhcp().result_code()));
+        CHECK_TRUE(bare.neighbours().has_value());
+        CHECK_TRUE(bare.progress().attached_);
+        CHECK_EQUAL(static_cast<int>(AddressState::NONE), static_cast<int>(bare.progress().address_));
+        CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
+        CHECK_EQUAL(0U, nic.Pending());
+    }
+
+    //  A static address has no lease to give back, so it is released at once.
+
+    TEST(AttachedInterfaceOwnerTests, AReleasedInterfaceStaysAttachedWithNoAddress)
+    {
+        attached_interface first = attach_static(stack, nic, configuration, At(0));
+        const control_block_id id = first.id();
 
         CHECK_TRUE(first.begin_release(At(0)).has_value());
-        check_only_completion(stack, first.id(), completion_event::RELEASED);
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), CodeOf(first.configuration()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(first.neighbours().result_code()));
-        CHECK_EQUAL(static_cast<int>(BindingCode::UNBOUND), static_cast<int>(first.begin_release(At(0)).result_code()));
+        check_only_completion(stack, id, completion_event::RELEASED);
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(first.configuration()));
+        CHECK_EQUAL(static_cast<int>(AddressState::NONE), static_cast<int>(*first.address_status()));
+        CHECK_TRUE(first.progress().attached_);
+        CHECK_TRUE(stack.interface_progress_of(id).attached_);
+        CHECK_FALSE(Detached(nic));
+        CHECK_EQUAL(NO_DEADLINE, stack.next_deadline());
         CHECK_EQUAL(1, Owners());
 
-        //  Its interface bound again, in the same slot, is not its to close.
+        //  Configured again, under the same id, it checks its address afresh.
 
-        const binding second = Started(stack.bind(nic, configuration, At(0)));
-
-        CHECK_EQUAL(first.id().slot_, second.id().slot_);
-        first.close();
-        CHECK_FALSE(Unbound(nic));
-        CHECK_EQUAL(1, Owners());
+        CHECK_TRUE(first.configure(configuration, At(0)).has_value());
+        CHECK_TRUE(first.id() == id);
+        CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(*first.address_status()));
     }
 
-    TEST(BindingOwnerTests, ABindingReadsUnboundByItsIdOnceClosedReleasedOrReplaced)
+    TEST(AttachedInterfaceOwnerTests, AnInterfaceReadsDetachedByItsIdOnlyOnceClosed)
     {
-        binding closed = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface closed = attach_static(stack, nic, configuration, At(0));
         const control_block_id closed_id = closed.id();
 
-        CHECK_TRUE(stack.binding_progress_of(closed_id).bound_);
-        CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(stack.binding_progress_of(closed_id).address_));
+        CHECK_TRUE(stack.interface_progress_of(closed_id).attached_);
+        CHECK_EQUAL(static_cast<int>(AddressState::CHECKING), static_cast<int>(stack.interface_progress_of(closed_id).address_));
 
         closed.close();
-        CHECK_FALSE(stack.binding_progress_of(closed_id).bound_);
-        CHECK_FALSE(closed.progress().bound_);
+        CHECK_FALSE(stack.interface_progress_of(closed_id).attached_);
+        CHECK_FALSE(closed.progress().attached_);
 
-        binding released = Started(stack.bind(nic, configuration, At(0)));
+        attached_interface released = attach_static(stack, nic, configuration, At(0));
         const control_block_id released_id = released.id();
 
         CHECK_TRUE(released.begin_release(At(0)).has_value());
-        CHECK_FALSE(stack.binding_progress_of(released_id).bound_);
-        CHECK_FALSE(released.progress().bound_);
+        CHECK_TRUE(stack.interface_progress_of(released_id).attached_);
+        CHECK_EQUAL(static_cast<int>(AddressState::NONE), static_cast<int>(stack.interface_progress_of(released_id).address_));
 
-        //  The same slot bound again is another binding.
+        //  The same slot attached again is another attachment.
 
-        const binding again = Started(stack.bind(nic, configuration, At(0)));
+        released.close();
+
+        const attached_interface again = attach_static(stack, nic, configuration, At(0));
 
         CHECK_EQUAL(released_id.slot_, again.id().slot_);
-        CHECK_FALSE(stack.binding_progress_of(released_id).bound_);
-        CHECK_TRUE(again.progress().bound_);
+        CHECK_FALSE(stack.interface_progress_of(released_id).attached_);
+        CHECK_TRUE(again.progress().attached_);
 
-        binding moved = minstd::move(released);
+        attached_interface moved = minstd::move(released);
 
-        CHECK_FALSE(released.progress().bound_);
-        CHECK_FALSE(moved.progress().bound_);
+        CHECK_FALSE(released.progress().attached_);
+        CHECK_FALSE(moved.progress().attached_);
     }
 
-    TEST(BindingOwnerTests, OnlyADhcpBindingHasAClient)
+    TEST(AttachedInterfaceOwnerTests, OnlyAnInterfaceOnDhcpHasAClient)
     {
-        const binding fixed = Started(stack.bind(nic, configuration, At(0)));
-        const binding leasing = Started(stack.start_dhcp(other, At(0)));
+        const attached_interface fixed = attach_static(stack, nic, configuration, At(0));
+        const attached_interface leasing = attach_dhcp(stack, other, At(0));
 
-        CHECK_EQUAL(static_cast<int>(BindingCode::NOT_DHCP), static_cast<int>(fixed.dhcp().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NOT_DHCP), static_cast<int>(fixed.dhcp().result_code()));
         CHECK_EQUAL(static_cast<int>(dhcp_client::client_state::SELECTING), static_cast<int>(leasing.dhcp()->state_));
 
         //  With no lease yet, it has no address to check.
 
-        CHECK_EQUAL(static_cast<int>(BindingCode::NO_ADDRESS), CodeOf(leasing.configuration()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(leasing.configuration()));
         CHECK_EQUAL(static_cast<int>(network_stack::address_state::NONE), static_cast<int>(*leasing.address_status()));
         CHECK_EQUAL(static_cast<int>(network_stack::address_state::CHECKING), static_cast<int>(*fixed.address_status()));
     }
 
-    TEST(BindingOwnerTests, ARefusedBindingLeavesTheOneInPlace)
+    TEST(AttachedInterfaceOwnerTests, AConfigurationReplacesTheOneInPlaceUnlessRefused)
     {
-        const binding bound = Started(stack.bind(nic, configuration, At(0)));
-        const stack_time now = Checked(stack, nic, bound);
+        attached_interface bound = attach_static(stack, nic, configuration, At(0));
+        stack_time now = Checked(stack, nic, bound);
         network_stack::configuration moved = configuration;
 
-        moved.ip_address_ = ipv4_address(10, 0, 0, 16);
-        CHECK_EQUAL(static_cast<int>(BindCode::ALREADY_BOUND), static_cast<int>(stack.bind(nic, moved, now).result_code()));
-        CHECK_EQUAL(static_cast<int>(BindCode::ALREADY_BOUND), static_cast<int>(stack.start_dhcp(nic, now).result_code()));
+        take_completions(stack);
+        moved.prefix_length_ = 40;
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_PREFIX), static_cast<int>(bound.configure(moved, now).result_code()));
         CHECK_TRUE(bound.configuration()->ip_address_ == HOST);
+        check_no_completions(stack);
+
+        //  Its address goes out of use at once, and the new one is checked.
+
+        moved = configuration;
+        moved.ip_address_ = ipv4_address(10, 0, 2, 16);
+        CHECK_TRUE(bound.configure(moved, now).has_value());
+        check_only_completion(stack, bound.id(), completion_event::ADDRESS_CHANGED);
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::NO_ADDRESS), CodeOf(bound.configuration()));
+
+        now = Checked(stack, nic, bound);
+        CHECK_TRUE(bound.configuration()->ip_address_ == moved.ip_address_);
+        take_completions(stack);
+
+        //  DHCP in its place drops the static address too.
+
+        CHECK_TRUE(bound.start_dhcp(now).has_value());
+        check_only_completion(stack, bound.id(), completion_event::ADDRESS_CHANGED);
+        CHECK_EQUAL(static_cast<int>(dhcp_client::client_state::SELECTING), static_cast<int>(bound.dhcp()->state_));
         CHECK_EQUAL(1, Owners());
     }
 
@@ -2385,8 +2423,8 @@ namespace
         FakeInterface first{HOST_MAC};
         FakeInterface second{SECOND_MAC};
         stack_time now = At(1000);
-        minstd::optional<binding> first_binding;
-        minstd::optional<binding> second_binding;
+        minstd::optional<attached_interface> first_binding;
+        minstd::optional<attached_interface> second_binding;
 
         void teardown() override
         {
@@ -2401,12 +2439,12 @@ namespace
             configuration.ip_address_ = HOST;
             configuration.prefix_length_ = 24;
             configuration.gateway_ip_address_ = PEER;
-            first_binding.emplace(Started(stack.bind(first, configuration, now)));
+            first_binding.emplace(attach_static(stack, first, configuration, now));
             now = Checked(stack, first, *first_binding);
 
             configuration.ip_address_ = SECOND_ADDRESS;
             configuration.gateway_ip_address_ = second_gateway;
-            second_binding.emplace(Started(stack.bind(second, configuration, now)));
+            second_binding.emplace(attach_static(stack, second, configuration, now));
             now = Checked(stack, second, *second_binding);
             first.taken = first.count = 0;
         }
@@ -2569,21 +2607,21 @@ namespace
         udp_socket socket = Started(stack.open_udp(udp_port(5000)));
         const received_datagram request = Received(socket, FAR_HOST, SECOND_ADDRESS);
 
-        //  An address of ours, but not this binding's.
+        //  An address of ours, but not this interface's.
 
         received_datagram elsewhere = request;
 
         elsewhere.destination_ = HOST;
         CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, socket.reply(elsewhere, byte_view(answer), now));
 
-        //  Closed, and then bound again, which is another binding.
+        //  Closed, and then attached again, which is another attachment.
 
         network_stack::configuration configuration = *second_binding->configuration();
 
         second_binding.reset();
         CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, socket.reply(request, byte_view(answer), now));
 
-        second_binding.emplace(Started(stack.bind(second, configuration, now)));
+        second_binding.emplace(attach_static(stack, second, configuration, now));
         now = Checked(stack, second, *second_binding);
         LearnSecondGateway();
         second.taken = second.count;
@@ -2642,12 +2680,12 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
         configuration.dns_server_ip_address_ = PEER;
-        first_binding.emplace(Started(stack.bind(first, configuration, now)));
+        first_binding.emplace(attach_static(stack, first, configuration, now));
         now = Checked(stack, first, *first_binding);
 
         configuration.ip_address_ = SECOND_ADDRESS;
         configuration.dns_server_ip_address_ = SECOND_GATEWAY;
-        second_binding.emplace(Started(stack.bind(second, configuration, now)));
+        second_binding.emplace(attach_static(stack, second, configuration, now));
         now = Checked(stack, second, *second_binding);
         stack.input(second, ArpFrame(arp_packet::REQUEST, {.sender_mac_address_ = SECOND_GATEWAY_MAC, .sender_ip_address_ = SECOND_GATEWAY, .target_mac_address_ = mac_address(), .target_ip_address_ = SECOND_ADDRESS}), now);
         second.taken = second.count;
@@ -2669,12 +2707,12 @@ namespace
         configuration.ip_address_ = HOST;
         configuration.prefix_length_ = 24;
         configuration.dns_server_ip_address_ = SECOND_ADDRESS.subnet_broadcast(24);
-        first_binding.emplace(Started(stack.bind(first, configuration, now)));
+        first_binding.emplace(attach_static(stack, first, configuration, now));
         now = Checked(stack, first, *first_binding);
 
         configuration.ip_address_ = SECOND_ADDRESS;
         configuration.dns_server_ip_address_ = ipv4_address();
-        second_binding.emplace(Started(stack.bind(second, configuration, now)));
+        second_binding.emplace(attach_static(stack, second, configuration, now));
         now = Checked(stack, second, *second_binding);
         first.taken = first.count = 0;
 
@@ -3438,7 +3476,7 @@ namespace
             configuration.prefix_length_ = 24;
             configuration.gateway_ip_address_ = PEER;
 
-            const binding fresh_binding = Started(fresh.bind(other, configuration, At(1000)));
+            const attached_interface fresh_binding = attach_static(fresh, other, configuration, At(1000));
             const stack_time at = Checked(fresh, other, fresh_binding);
 
             fresh.input(other, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), at);
@@ -3574,7 +3612,7 @@ namespace
         configuration.prefix_length_ = 2;
         configuration.gateway_ip_address_ = wide_gateway;
 
-        binding bound = Started(stack.bind(nic, configuration, At(1000)));
+        attached_interface bound = attach_static(stack, nic, configuration, At(1000));
         stack_time now = Checked(stack, nic, bound);
 
         stack.input(nic, RedirectFrame({.from_ = wide_gateway, .to_ = wide_host, .gateway_ip_address_ = ipv4_address(224, 0, 0, 1), .about_ = ipv4_address(8, 8, 4, 4), .quoted_source_ = wide_host}), now);
@@ -3586,7 +3624,7 @@ namespace
         configuration.prefix_length_ = 32;
         configuration.gateway_ip_address_ = PEER;
         bound.close();
-        bound = Started(stack.bind(nic, configuration, now));
+        bound = attach_static(stack, nic, configuration, now);
         now = Checked(stack, nic, bound);
 
         stack.input(nic, RedirectFrame({}), now);

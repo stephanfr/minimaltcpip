@@ -203,14 +203,6 @@ namespace minimaltcpip
 
     network_stack::~network_stack()
     {
-        for (attached_slot &slot : interfaces_)
-        {
-            if (slot)
-            {
-                slot->get().clear_activity_listener();
-            }
-        }
-
         if (owners_ != 0)
         {
             minstd::contract_violation("network_stack destroyed with an owner still open", __FILE__, __LINE__);
@@ -250,45 +242,61 @@ namespace minimaltcpip
         }
     }
 
-    minstd::simple_result network_stack::attach(network_interface &interface)
+    network_stack::attach_result network_stack::attach(network_interface &interface)
     {
+        attach_result attached = attach_link(interface, minstd::reference_wrapper<network_interface>(interface));
+
+        if (attached)
         {
-            const lock_scope locked(*this);
-
-            if (!attached_index(interface))
-            {
-                uint32_t free = 0;
-
-                while ((free < interfaces_.size()) && interfaces_[free])
-                {
-                    free++;
-                }
-
-                if (free == interfaces_.size())
-                {
-                    return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-                }
-
-                interfaces_[free] = minstd::reference_wrapper<network_interface>(interface);
-                interface.set_activity_listener(doorbell_);
-            }
+            platform_.ring();
         }
 
-        platform_.ring();
-
-        return {};
+        return attached;
     }
 
-    void network_stack::detach(network_interface &interface)
+    network_stack::attach_result network_stack::attach(link_device &interface)
+    {
+        return attach_link(interface, attached_slot());
+    }
+
+    network_stack::attach_result network_stack::attach_link(link_device &interface, const attached_slot &reader)
     {
         const lock_scope locked(*this);
-        const minstd::optional<uint32_t> index = attached_index(interface);
 
-        if (index)
+        if (find(interface))
         {
-            interfaces_[*index].reset();
-            interface.clear_activity_listener();
+            return minstd::unexpected(attach_result_code::ALREADY_ATTACHED);
         }
+
+        uint32_t index = 0;
+
+        while ((index < MAX_BINDINGS) && links_[index].bound())
+        {
+            index++;
+        }
+
+        if (index == MAX_BINDINGS)
+        {
+            return minstd::unexpected(attach_result_code::TABLE_FULL);
+        }
+
+        binding_record &binding = bindings_[index];
+
+        links_[index] = {.device_ = minstd::reference_wrapper<link_device>(interface), .config_ = configuration()};
+        binding.link_ups_ = interface.link_ups();
+        binding.generation_ = next_generation(binding.generation_);
+        interfaces_[index] = reader;
+
+        if (reader)
+        {
+            reader->get().set_activity_listener(doorbell_);
+        }
+
+        attached_interface attached(*this, binding_id(index));
+
+        publish_state(attached.id());
+
+        return attached;
     }
 
     void network_stack::run_once()
@@ -369,19 +377,6 @@ namespace minimaltcpip
         return true;
     }
 
-    minstd::optional<uint32_t> network_stack::attached_index(const network_interface &interface) const noexcept
-    {
-        for (uint32_t index = 0; index < interfaces_.size(); index++)
-        {
-            if (interfaces_[index] && (&interfaces_[index]->get() == &interface))
-            {
-                return index;
-            }
-        }
-
-        return {};
-    }
-
     void network_stack::input(link_device &interface, const ethernet_frame &frame, stack_time now)
     {
         const lock_scope locked(*this, lock_holder::NETWORK_TASK);
@@ -423,7 +418,7 @@ namespace minimaltcpip
         if ((binding.kind_ != control_block_kind::BINDING) || (binding.slot_ >= MAX_BINDINGS) || !links_[binding.slot_].bound() ||
             (binding.generation_ != bindings_[binding.slot_].generation_))
         {
-            return minstd::unexpected(binding_result_code::UNBOUND);
+            return minstd::unexpected(interface_result_code::DETACHED);
         }
 
         return binding.slot_;
@@ -442,122 +437,123 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    //  A free binding for the interface, emptied of what it held.
-
-    network_stack::claim_result network_stack::claim(link_device &interface)
+    attached_interface::configure_result network_stack::configure_for(control_block_id binding, const configuration &configuration, stack_time now)
     {
-        if (find(interface))
-        {
-            return minstd::unexpected(bind_result_code::ALREADY_BOUND);
-        }
-
-        claim_result index = minstd::unexpected(bind_result_code::TABLE_FULL);
-
-        for (uint32_t i = 0; !index && (i < MAX_BINDINGS); i++)
-        {
-            if (!links_[i].bound())
-            {
-                index = i;
-            }
-        }
-
-        if (!index)
-        {
-            return index;
-        }
-
-        forget_link_state(*index);
-        dispatcher_.unbind(binding_id(*index));
-
-        binding_record &binding = bindings_[*index];
-
-        links_[*index] = {.device_ = minstd::reference_wrapper<link_device>(interface), .config_ = configuration()};
-        binding.requested_ = configuration();
-        binding.claim_.stop();
-        binding.dhcp_.stop();
-        binding.link_ups_ = interface.link_ups();
-        binding.generation_ = next_generation(binding.generation_);
-
-        return index;
-    }
-
-    network_stack::bind_result network_stack::bind(link_device &interface, const configuration &configuration, stack_time now)
-    {
-        const lock_scope locked(*this);
-
         const ipv4_address address = configuration.ip_address_;
         const uint32_t prefix = configuration.prefix_length_;
 
         if ((prefix < MIN_PREFIX) || (prefix > MAX_PREFIX))
         {
-            return minstd::unexpected(bind_result_code::BAD_PREFIX);
+            return minstd::unexpected(configure_result_code::BAD_PREFIX);
         }
 
         if (!address.is_assignable_host() || address.is_network_or_broadcast_of(address, prefix))
         {
-            return minstd::unexpected(bind_result_code::BAD_ADDRESS);
+            return minstd::unexpected(configure_result_code::BAD_ADDRESS);
         }
 
         if (!configuration.gateway_ip_address_.is_unspecified() && !configuration.gateway_ip_address_.is_gateway_for(address, prefix))
         {
-            return minstd::unexpected(bind_result_code::BAD_GATEWAY);
+            return minstd::unexpected(configure_result_code::BAD_GATEWAY);
         }
 
         if (!configuration.dns_server_ip_address_.is_unspecified() && !configuration.dns_server_ip_address_.is_another_host_from(address, prefix))
         {
-            return minstd::unexpected(bind_result_code::BAD_DNS_SERVER);
+            return minstd::unexpected(configure_result_code::BAD_DNS_SERVER);
         }
 
-        const claim_result index = claim(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
-            return minstd::unexpected(index.result_code());
+            return minstd::unexpected(configure_result_code::DETACHED);
         }
 
-        binding_record &binding = bindings_[*index];
+        binding_record &record = bindings_[*index];
 
-        binding.requested_ = configuration;
-        binding.claim_.start(interface.address(), address, local_network_random_(), now);
+        if (record.release_by_)
+        {
+            return minstd::unexpected(configure_result_code::RELEASING);
+        }
 
-        return minimaltcpip::binding(*this, binding_id(*index));
+        if (clear_address(*index))
+        {
+            complete_address_change(*index);
+        }
+
+        record.link_ups_ = links_[*index].device().link_ups();
+        record.requested_ = configuration;
+        record.claim_.start(links_[*index].device().address(), address, local_network_random_(), now);
+        publish_state(binding);
+
+        return {};
     }
 
-    network_stack::bind_result network_stack::start_dhcp(link_device &interface, stack_time now)
+    attached_interface::start_dhcp_result network_stack::start_dhcp_for(control_block_id binding, stack_time now)
     {
-        const lock_scope locked(*this);
-
-        const claim_result index = claim(interface);
+        const binding_index_result index = find(binding);
 
         if (!index)
         {
             return minstd::unexpected(index.result_code());
         }
 
+        binding_record &record = bindings_[*index];
+
+        if (record.release_by_)
+        {
+            return minstd::unexpected(interface_result_code::RELEASING);
+        }
+
+        if (clear_address(*index))
+        {
+            complete_address_change(*index);
+        }
+
+        record.link_ups_ = links_[*index].device().link_ups();
+
+        const mac_address hardware = links_[*index].device().address();
         binding_sender sender(*this, *index, now);
 
-        bindings_[*index].dhcp_.start(interface.address(), local_network_random_.fork(interface.address()), now, sender);
-        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding_id(*index));     //  can't fail: claim() freed it
+        record.dhcp_.start(hardware, local_network_random_.fork(hardware), now, sender);
+        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding);     //  can't fail: clear_address() freed it
+        publish_state(binding);
 
-        return minimaltcpip::binding(*this, binding_id(*index));
+        return {};
     }
 
-    void network_stack::forget_binding(uint32_t index)
+    bool network_stack::clear_address(uint32_t index)
     {
         binding_record &binding = bindings_[index];
+        const bool had_address = links_[index].has_address();
 
         binding.dhcp_.stop();
         forget_link_state(index);
         dispatcher_.unbind(binding_id(index));
 
-        links_[index] = ipv4_link();
+        links_[index].config_ = configuration();
         binding.requested_ = configuration();
         binding.claim_.stop();
-        binding.generation_ = next_generation(binding.generation_);
         binding.release_by_.reset();
+
+        return had_address;
     }
 
-    binding::configuration_result network_stack::configuration_for(control_block_id binding) const
+    void network_stack::forget_binding(uint32_t index)
+    {
+        (void)clear_address(index);
+
+        if (interfaces_[index])
+        {
+            interfaces_[index]->get().clear_activity_listener();
+            interfaces_[index].reset();
+        }
+
+        links_[index] = ipv4_link();
+        bindings_[index].generation_ = next_generation(bindings_[index].generation_);
+    }
+
+    attached_interface::configuration_result network_stack::configuration_for(control_block_id binding) const
     {
         const binding_index_result index = find(binding);
 
@@ -568,13 +564,13 @@ namespace minimaltcpip
 
         if (!links_[*index].has_address())
         {
-            return minstd::unexpected(binding_result_code::NO_ADDRESS);
+            return minstd::unexpected(interface_result_code::NO_ADDRESS);
         }
 
         return links_[*index].config_;
     }
 
-    binding::address_status_result network_stack::address_status_for(control_block_id binding) const
+    attached_interface::address_status_result network_stack::address_status_for(control_block_id binding) const
     {
         const binding_index_result index = find(binding);
 
@@ -596,12 +592,14 @@ namespace minimaltcpip
             return address_state::CHECKING;
         }
 
-        return (record.dhcp_.state() == dhcp_client::client_state::STOPPED) ? address_state::CONFLICT : address_state::NONE;
+        const bool conflict = (record.dhcp_.state() == dhcp_client::client_state::STOPPED) && !record.requested_.ip_address_.is_unspecified();
+
+        return conflict ? address_state::CONFLICT : address_state::NONE;
     }
 
-    //  A static binding's client is always STOPPED, and a DHCP binding's never is.
+    //  The client is STOPPED unless start_dhcp() started it.
 
-    binding::dhcp_status_result network_stack::dhcp_status_for(control_block_id binding) const
+    attached_interface::dhcp_status_result network_stack::dhcp_status_for(control_block_id binding) const
     {
         const binding_index_result index = find(binding);
 
@@ -614,13 +612,13 @@ namespace minimaltcpip
 
         if (client.state() == dhcp_client::client_state::STOPPED)
         {
-            return minstd::unexpected(binding_result_code::NOT_DHCP);
+            return minstd::unexpected(interface_result_code::NOT_DHCP);
         }
 
         return dhcp_status{client.state(), client.current_lease(), client.counts()};
     }
 
-    binding::neighbours_result network_stack::neighbours_for(control_block_id binding) const
+    attached_interface::neighbours_result network_stack::neighbours_for(control_block_id binding) const
     {
         const binding_index_result index = find(binding);
 
@@ -629,10 +627,10 @@ namespace minimaltcpip
             return minstd::unexpected(index.result_code());
         }
 
-        return *output_.neighbours(*index);         //  can't fail: the link is bound
+        return *output_.neighbours(*index);         //  can't fail: the link is attached
     }
 
-    binding::begin_release_result network_stack::begin_release_for(control_block_id binding, stack_time now)
+    attached_interface::begin_release_result network_stack::begin_release_for(control_block_id binding, stack_time now)
     {
         recheck_links(now);
 
@@ -647,7 +645,7 @@ namespace minimaltcpip
 
         if (record.release_by_)
         {
-            return minstd::unexpected(binding_result_code::RELEASING);
+            return minstd::unexpected(interface_result_code::RELEASING);
         }
 
         if (!release_waits(*index, now))
@@ -698,7 +696,7 @@ namespace minimaltcpip
             record.dhcp_.release(sender);
         }
 
-        forget_binding(binding);
+        (void)clear_address(binding);
         complete({.which_ = id, .event_ = completion_event::RELEASED});
     }
 
@@ -2513,9 +2511,9 @@ namespace minimaltcpip
 
         case control_block_kind::BINDING:
         {
-            const binding::address_status_result status = address_status_for(id);
+            const attached_interface::address_status_result status = address_status_for(id);
 
-            signals_.publish(signal_index(id), id.generation_, status ? (BINDING_BOUND | static_cast<uint32_t>(*status)) : 0);
+            signals_.publish(signal_index(id), id.generation_, status ? (INTERFACE_ATTACHED | static_cast<uint32_t>(*status)) : 0);
             break;
         }
 

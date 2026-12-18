@@ -619,7 +619,7 @@ namespace
 
         void Run()
         {
-            const minstd::array<binding, 2> bound = {Bind(0), Bind(1)};
+            const minstd::array<attached_interface, 2> bound = {Attach(0), Attach(1)};
 
             while (!(InUse(bound[0]) && InUse(bound[1])))
             {
@@ -708,17 +708,17 @@ namespace
             }
         }
 
-        binding Bind(size_t side)
+        attached_interface Attach(size_t side)
         {
             network_stack::configuration configuration;
 
             configuration.ip_address_ = ADDRESSES[side];
             configuration.prefix_length_ = 24;
 
-            return Started(Stack(side).bind(interfaces_[side], configuration, now_));
+            return attach_static(Stack(side), interfaces_[side], configuration, now_);
         }
 
-        static bool InUse(const binding &bound)
+        static bool InUse(const attached_interface &bound)
         {
             return bound.address_status() && (*bound.address_status() == network_stack::address_state::IN_USE);
         }

@@ -34,7 +34,7 @@ namespace minimaltcpip
         using milliseconds = minstd::chrono::milliseconds;
         using seconds = minstd::chrono::seconds;
 
-        //  Interfaces, each with one binding
+        //  Interfaces, each with one address
 
         static constexpr uint32_t MAX_NETWORK_INTERFACES = 4;
 

@@ -124,11 +124,11 @@ namespace minimaltcpip
             for (uint32_t index = 0; index < network_stack::MAX_BINDINGS; index++)
             {
                 const control_block_id which = stack.binding_id(index);
-                const binding::address_status_result status = stack.address_status_for(which);
+                const attached_interface::address_status_result status = stack.address_status_for(which);
 
                 if (status)
                 {
-                    agree(which, network_stack::BINDING_BOUND | static_cast<uint32_t>(*status));
+                    agree(which, network_stack::INTERFACE_ATTACHED | static_cast<uint32_t>(*status));
                 }
             }
 

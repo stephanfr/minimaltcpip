@@ -177,9 +177,9 @@ namespace minimaltcpip
         return stack_->get().tcp_status_for(id_);
     }
 
-    binding_progress binding::progress() const noexcept
+    interface_progress attached_interface::progress() const noexcept
     {
-        return stack_ ? stack_->get().binding_progress_of(id_) : binding_progress();
+        return stack_ ? stack_->get().interface_progress_of(id_) : interface_progress();
     }
 
     tcp_progress tcp_connection::progress() const noexcept
@@ -235,11 +235,35 @@ namespace minimaltcpip
         return stack_->get().echo_status_for(id_);
     }
 
-    binding::configuration_result binding::configuration() const
+    attached_interface::configure_result attached_interface::configure(const interface_configuration &configuration, stack_time now)
     {
         if (!stack_)
         {
-            return configuration_result(minstd::unexpected(binding_result_code::UNBOUND));
+            return configure_result(minstd::unexpected(configure_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().configure_for(id_, configuration, now);
+    }
+
+    attached_interface::start_dhcp_result attached_interface::start_dhcp(stack_time now)
+    {
+        if (!stack_)
+        {
+            return start_dhcp_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().start_dhcp_for(id_, now);
+    }
+
+    attached_interface::configuration_result attached_interface::configuration() const
+    {
+        if (!stack_)
+        {
+            return configuration_result(minstd::unexpected(interface_result_code::DETACHED));
         }
 
         const network_stack::lock_scope locked(stack_->get());
@@ -247,11 +271,11 @@ namespace minimaltcpip
         return stack_->get().configuration_for(id_);
     }
 
-    binding::address_status_result binding::address_status() const
+    attached_interface::address_status_result attached_interface::address_status() const
     {
         if (!stack_)
         {
-            return address_status_result(minstd::unexpected(binding_result_code::UNBOUND));
+            return address_status_result(minstd::unexpected(interface_result_code::DETACHED));
         }
 
         const network_stack::lock_scope locked(stack_->get());
@@ -259,11 +283,11 @@ namespace minimaltcpip
         return stack_->get().address_status_for(id_);
     }
 
-    binding::dhcp_status_result binding::dhcp() const
+    attached_interface::dhcp_status_result attached_interface::dhcp() const
     {
         if (!stack_)
         {
-            return dhcp_status_result(minstd::unexpected(binding_result_code::UNBOUND));
+            return dhcp_status_result(minstd::unexpected(interface_result_code::DETACHED));
         }
 
         const network_stack::lock_scope locked(stack_->get());
@@ -271,11 +295,11 @@ namespace minimaltcpip
         return stack_->get().dhcp_status_for(id_);
     }
 
-    binding::neighbours_result binding::neighbours() const
+    attached_interface::neighbours_result attached_interface::neighbours() const
     {
         if (!stack_)
         {
-            return neighbours_result(minstd::unexpected(binding_result_code::UNBOUND));
+            return neighbours_result(minstd::unexpected(interface_result_code::DETACHED));
         }
 
         const network_stack::lock_scope locked(stack_->get());
@@ -283,11 +307,11 @@ namespace minimaltcpip
         return stack_->get().neighbours_for(id_);
     }
 
-    binding::begin_release_result binding::begin_release(stack_time now)
+    attached_interface::begin_release_result attached_interface::begin_release(stack_time now)
     {
         if (!stack_)
         {
-            return begin_release_result(minstd::unexpected(binding_result_code::UNBOUND));
+            return begin_release_result(minstd::unexpected(interface_result_code::DETACHED));
         }
 
         const network_stack::lock_scope locked(stack_->get());

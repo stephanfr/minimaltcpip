@@ -37,10 +37,11 @@ then fails, so test the result first.  `network_stack::to_string()` names the st
 
 **Any task may call it.**  The stack takes its own lock, from the `stack_platform` given to `create()`, for each call
 that needs it, and lets go before it returns, so no caller ever holds it.  The same goes for every owner it gave out
-(`binding`, `udp_socket`, `lookup`, `echo`, `tcp_connection`, `tcp_listener`).  Some calls never take it, and are safe
-from any task or core: the stack's `completions()`, `binding_progress_of()`, `count()` and `statistics()`, and an
+(`attached_interface`, `udp_socket`, `lookup`, `echo`, `tcp_connection`, `tcp_listener`).  Some calls never take it,
+and are safe from any task or core: the stack's `completions()`, `interface_progress_of()`, `count()` and `statistics()`,
+and an
 owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of an `echo` or `lookup`, and the
-`progress()` of a `tcp_connection` or `binding`.  A `tcp_connection`'s `send()` and `receive()` don't either, for one
+`progress()` of a `tcp_connection` or `attached_interface`.  A `tcp_connection`'s `send()` and `receive()` don't either, for one
 task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a `udp_socket`'s `receive()` and
 `take_error()`, for one task receiving: see [A UDP client](#a-udp-client).
 
@@ -56,15 +57,15 @@ size no connection could use, a send buffer of 0 or a receive buffer under twice
 `BAD_BUFFER_SIZES`.  The resource and the platform must outlive the stack.  Everything else is fixed: see
 [Limits](#limits).
 
-**Owners close themselves.**  `bind()`, `start_dhcp()`, `open_udp()`, `start_lookup()`, `start_echo()`, `connect_tcp()`,
+**Owners close themselves.**  `attach()`, `open_udp()`, `start_lookup()`, `start_echo()`, `connect_tcp()`,
 `listen_tcp()` and a listener's `accept()` each return a move-only owner, which holds its slot until it is closed or
 destroyed, from any task.  Close or destroy every owner before the stack.
 
-**Interfaces outlive their use.**  The stack keeps a reference to a bound `link_device`, and to an attached
-`network_interface` until it is detached.  A `transmit()` is called with the stack's lock held, from any task.
+**Interfaces outlive their attachment.**  The stack keeps a reference to an attached interface until its
+`attached_interface` is closed.  A `transmit()` is called with the stack's lock held, from any task.
 
-**Frames given to it are not kept.**  An `ethernet_frame` given to `input()` is read during the call.  A `binding`'s
-`neighbours()` is a copy of its ARP cache.
+**Frames given to it are not kept.**  An `ethernet_frame` given to `input()` is read during the call.  An
+`attached_interface`'s `neighbours()` is a copy of its ARP cache.
 
 **What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
 socket's a reference to the datagram in its queue, so neither is copied to the task's stack.  Both are valid until the
@@ -102,34 +103,41 @@ if (!created)
 network_stack &stack = **created;                                                //  'created' owns it
 ```
 
-An interface is anything that implements `link_device`: its MAC address, its MTU once known, whether its link is up,
-a count of the times it came up, and `transmit()`.  Bind it with a static configuration or with DHCP:
+An interface is a `network_interface`: a `link_device`, which has a MAC address, an MTU once known, whether its link is
+up, a count of the times it came up, and `transmit()`, that can also `receive()` frames and say when it has some.
+`attach()` gives back an `attached_interface`, its owner, with no address yet.  Give it a static one or start DHCP:
 
 ```cpp
-network_stack::bind_result bound = stack.bind(eth0,
-                                              {.ip_address_ = ipv4_address(192, 168, 1, 50),
-                                               .prefix_length_ = 24,
-                                               .gateway_ip_address_ = ipv4_address(192, 168, 1, 1),
-                                               .dns_server_ip_address_ = ipv4_address(192, 168, 1, 1)},
-                                              now);
+network_stack::attach_result eth0 = stack.attach(eth0_device);
+network_stack::attach_result wlan0 = stack.attach(wlan0_device);
 
-network_stack::bind_result leased = stack.start_dhcp(wlan0, now);
+if (eth0 && wlan0)
+{
+    (void)eth0->configure({.ip_address_ = ipv4_address(192, 168, 1, 50),
+                           .prefix_length_ = 24,
+                           .gateway_ip_address_ = ipv4_address(192, 168, 1, 1),
+                           .dns_server_ip_address_ = ipv4_address(192, 168, 1, 1)},
+                          now);
+
+    (void)wlan0->start_dhcp(now);
+}
 ```
 
-`bind()` checks the configuration before the interface, so `ALREADY_BOUND` and `TABLE_FULL` mean the configuration was
-valid.  Neither address is used at once.  A static one is used once ARP finds no other host has it (RFC 5227), up to
-`address_claim::MAX_CHECK_TIME`, 7 s, later, and a leased one once DHCP has a lease and ARP has checked it.  Until then
-the binding's `configuration()` is `NO_ADDRESS`.  Its `ADDRESS_CHANGED` completion says when that changes, and its
-`progress()`, which needs no lock, gives its address state.
+`attach()` is `ALREADY_ATTACHED` for an interface attached already, and `TABLE_FULL` past
+`network_stack_limits::MAX_NETWORK_INTERFACES`.  Neither address is used at once.  A static one is used once ARP finds
+no other host has it (RFC 5227), up to `address_claim::MAX_CHECK_TIME`, 7 s, later, and a leased one once DHCP has a
+lease and ARP has checked it.  Until then the interface's `configuration()` is `NO_ADDRESS`.  Its `ADDRESS_CHANGED`
+completion says when that changes, and its `progress()`, which needs no lock, gives its address state.  `configure()`
+or `start_dhcp()` again replaces what it had: its address goes out of use at once.
 
 A link that comes up again may be on another network, so its address goes out of use until ARP has checked it again.
 The stack notices that by itself.
 
-To give a lease back, call `begin_release()`, then keep running the loop until the binding's `RELEASED` completion.  A
-DHCP RELEASE is unicast, so it may wait up to `network_stack::MAX_RELEASE_WAIT` for ARP to find the server.  Closing a
-binding instead unbinds the interface at once and sends nothing.  A task that must wait for a binding another task may
-close can watch it by id, without the owner or the lock: `binding_progress_of(id)` reads unbound once it is closed,
-released, or replaced by another `bind()`.
+To give a lease back, call `begin_release()`, then keep running the loop until the interface's `RELEASED` completion.
+A DHCP RELEASE is unicast, so it may wait up to `network_stack::MAX_RELEASE_WAIT` for ARP to find the server.  The
+interface stays attached, with no address.  Closing the `attached_interface` instead detaches the interface at once
+and sends nothing.  A task that must wait for an interface another task may close can watch it by id, without the
+owner or the lock: `interface_progress_of(id)` reads detached once it is closed.
 
 ## The platform
 
@@ -168,8 +176,6 @@ twice, and calls `wait()`, `wake_all()` and `ring()` without it.  `test/src/pthr
 threads.  The atomics the stack's lock-free calls use are 32-bit, so any target with 32-bit atomics will do.
 
 ```cpp
-(void)stack.attach(eth0);                          //  once bound; fails only past MAX_NETWORK_INTERFACES
-
 for (;;) { stack.run_once(); }                     //  the network task
 
 network_stack::start_lookup_result started = stack.start_lookup("example.com", stack.now());      //  any task
@@ -195,20 +201,20 @@ once the deadline passes.  The check runs without the lock, so it may call anyth
 connection's `send()` and `receive()` or a socket's `receive()`, which take no lock, or a `status()`, which does.  A
 task waiting for a lookup, an echo, a datagram, or a connection to open, close, take more or give more need never take
 the lock until it is done.  `wait()` sleeps until something completes for the owner and takes the events, as
-`take_events()` does.  The stack's `wait_any()` wakes on any owner's completion, for a task waiting on several, or on a
-binding watched by id.
+`take_events()` does.  The stack's `wait_any()` wakes on any owner's completion, for a task waiting on several, or on an
+interface watched by id.
 
 ## The network loop
 
-`run_once()` is the network loop.  A network task that reads its interfaces itself, rather than attaching them, makes
-the calls `run_once()` does:
+`run_once()` is the network loop.  A network task that reads an interface itself attaches it as a `link_device`, which
+`run_once()` leaves alone, and makes the calls `run_once()` does:
 
 ```cpp
 for (;;)
 {
     while (const optional<received_frame> received = eth0_driver.receive())      //  your driver
     {
-        stack.input(eth0, ethernet_frame(received->bytes()), stack.now());
+        stack.input(eth0_device, ethernet_frame(received->bytes()), stack.now());
     }
 
     stack.poll(stack.now());
@@ -237,8 +243,8 @@ completion for one owner, signalled to it as one of these:
 | `SETTLED` | a lookup or echo reached a final state, or a TCP connection ended |
 | `RECEIVED` | a socket has datagrams to read, or a TCP connection has bytes or the peer's FIN |
 | `ERROR_REPORTED` | an ICMP error about what a socket or connection sent, or a TCP segment sent `TCP_R1` times |
-| `ADDRESS_CHANGED` | a binding's address came into or went out of use |
-| `RELEASED` | a binding's release was sent or given up, or it was closed: the interface is unbound |
+| `ADDRESS_CHANGED` | an interface's address came into or went out of use |
+| `RELEASED` | an interface's release was sent or given up, so it has no address, or it was closed |
 | `CONNECTED` | a TCP connection's handshake finished |
 | `SENDABLE` | after a `send()` found too little room, a TCP connection has more, or was shut down |
 | `ACCEPTABLE` | a TCP listener has a connection to accept |
@@ -261,7 +267,7 @@ if (events.contains(completion_event::SETTLED))
 Another owner of the same slot can move the count, so a waiter may wake for nothing; `wait_until()` checks again.
 
 The status to look at can need no lock either.  The stack publishes the `state()` of an `echo` or `lookup`, the
-`progress()` of a `tcp_connection`, its state and ending, and of a `binding`, before it signals the change, so a check
+`progress()` of a `tcp_connection`, its state and ending, and of an `attached_interface`, before it signals the change, so a check
 that reads it never misses one:
 
 ```cpp
@@ -360,7 +366,7 @@ network_stack::open_udp_result opened = stack.open_udp(udp_port(5000));
 ```
 
 A request sent to a broadcast is answered from the address of the interface it came in on.  `reply()` is `NO_ROUTE`
-once that binding is closed or has lost the address.
+once that interface is detached or has lost the address.
 
 ### An echo
 
@@ -582,7 +588,7 @@ buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` ho
 
 | What | How many |
 |---|---|
-| Interfaces, each with one binding | 4 |
+| Interfaces, each with one address | 4 |
 | Echoes, lookups, UDP sockets at once | 8, 4, 4 |
 | Datagrams queued on a socket | 4 |
 | TCP connections, listeners | 8, accepted, connected and half-open together; 4 |
@@ -632,8 +638,8 @@ a datagram while ARP resolves its next hop.  It reads the stack's `ipv4_links`, 
 be tested by itself too.
 
 Each owner holds a `control_block_id`: a kind, a slot and a generation, so an old id never reaches the slot's next
-owner.  The control block in the slot (`icmp_echo`, `dns_lookup`, `udp_socket_block`, `tcp_connection_block`, or a
-binding's DHCP client and address claim) meets the `control_block` concept in `include/control_block.h`.  It never calls
+owner.  The control block in the slot (`icmp_echo`, `dns_lookup`, `udp_socket_block`, `tcp_connection_block`, or an
+interface's DHCP client and address claim) meets the `control_block` concept in `include/control_block.h`.  It never calls
 the stack back: each call returns a `step`, with the counters to add to and anything that completed, and the stack
 signals that to the block's owner.
 

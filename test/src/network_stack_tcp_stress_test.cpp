@@ -38,7 +38,7 @@ namespace
         return pthread_platform::clock() + WAIT_TIMEOUT;
     }
 
-    //  A stack, bound and attached.
+    //  A stack with its interface attached.
 
     class End
     {
@@ -52,21 +52,17 @@ namespace
 
         ~End()
         {
-            Stack().detach(nic_);
-            binding_.reset();
+            interface_.reset();
         }
 
-        void Bind()
+        void Attach()
         {
-            network_stack::bind_result bound = Stack().bind(nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}, Stack().now());
-
-            CHECK_TRUE(bound.has_value());
-            binding_.emplace(minstd::move(*bound));
+            interface_.emplace(attach_static(Stack(), nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}, Stack().now()));
         }
 
         bool Configured()
         {
-            return binding_->configuration().has_value();
+            return interface_->configuration().has_value();
         }
 
         stack_time NextDeadline()
@@ -77,11 +73,6 @@ namespace
         void Poll()
         {
             Stack().poll(Stack().now());
-        }
-
-        void Attach()
-        {
-            CHECK_TRUE(Stack().attach(nic_).has_value());
         }
 
         network_stack &Stack()
@@ -99,7 +90,7 @@ namespace
         network_stack::create_result owner_;
         fed_interface nic_;
         ipv4_address ip_address_;
-        minstd::optional<binding> binding_;
+        minstd::optional<attached_interface> interface_;
     };
 
     //  Writes the stream in pieces of random size, each attempt inside the wait so no SENDABLE is missed, then shuts down.
@@ -255,8 +246,8 @@ namespace
         Flag stop;
 
         client.Nic().link(server.Nic());
-        client.Bind();
-        server.Bind();
+        client.Attach();
+        server.Attach();
 
         //  The clock skips through both address checks, and what they send waits on the interfaces, which drop the rest.
 
@@ -275,9 +266,6 @@ namespace
             client.Poll();
             server.Poll();
         }
-
-        client.Attach();
-        server.Attach();
 
         auto client_network = [&]()
         {

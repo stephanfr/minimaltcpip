@@ -8,7 +8,10 @@ namespace minimaltcpip
 {
     step udp_socket_block::on_input(const udp_input &input, control_block_sender &)
     {
-        const size_t waiting_already = queue_.size() - __atomic_load_n(&reading_, __ATOMIC_SEQ_CST);
+        //  In this order, a receive() between the two reads can only make it count one too many.
+
+        const size_t queued_already = queue_.size();
+        const size_t waiting_already = queued_already - reading_.load();
         const ring_queue<received_datagram, QUEUE_DEPTH + 1>::claim_result queued = queue_.claim_back();
 
         if (!queued || (waiting_already >= QUEUE_DEPTH))
@@ -24,9 +27,7 @@ namespace minimaltcpip
 
         (void)queue_.commit_back();         //  can't fail: claim_back() found room, and only this adds
 
-        const bool waiting = (__atomic_load_n(&receiver_waiting_, __ATOMIC_SEQ_CST) != 0) && (__atomic_exchange_n(&receiver_waiting_, 0U, __ATOMIC_SEQ_CST) != 0);
-
-        return waiting ? step{.event_ = completion_event::RECEIVED} : step{};
+        return receiver_waiting_.take() ? step{.event_ = completion_event::RECEIVED} : step{};
     }
 
     step udp_socket_block::on_icmp_error(const icmp_report &report)
@@ -54,14 +55,14 @@ namespace minimaltcpip
     {
         //  Cleared first, so the stack never counts fewer waiting than there are.
 
-        if (__atomic_exchange_n(&reading_, 0U, __ATOMIC_SEQ_CST) != 0)
+        if (reading_.exchange(0) != 0)
         {
             (void)queue_.pop_front();         //  can't fail: it was found, and only this takes
         }
 
         if (queue_.size() <= 1)
         {
-            __atomic_store_n(&receiver_waiting_, 1U, __ATOMIC_SEQ_CST);
+            receiver_waiting_.set();
         }
 
         const ring_queue<received_datagram, QUEUE_DEPTH + 1>::front_result oldest = queue_.front();
@@ -71,7 +72,7 @@ namespace minimaltcpip
             return minstd::unexpected(receive_udp_result_code::EMPTY);
         }
 
-        __atomic_store_n(&reading_, 1U, __ATOMIC_SEQ_CST);
+        reading_.store(1);
 
         return *oldest;
     }

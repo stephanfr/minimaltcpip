@@ -7,10 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <array>
-#include <optional>
 #include <result>
 
+#include "expiring_entries.h"
 #include "network_stack_limits.h"
 #include "stack_time.h"
 #include "tcp.h"
@@ -24,7 +23,7 @@ namespace minimaltcpip
         tcp_endpoints           endpoints_;
         tcp_sequence            snd_nxt_;
         tcp_sequence            rcv_nxt_;
-        stack_time              ends_;
+        stack_time              expires_;
     };
 
     enum class tcp_time_wait_answer : uint32_t
@@ -37,7 +36,7 @@ namespace minimaltcpip
     //  The connections in TIME-WAIT (RFC 9293 3.10.7.4), so a closed connection needs no slot or buffers.  When it is
     //      full, the entry that would end soonest makes room.
     //
-    //      table.add({.endpoints_ = endpoints, .snd_nxt_ = next, .rcv_nxt_ = expected, .ends_ = now + table.DURATION});
+    //      table.add({.endpoints_ = endpoints, .snd_nxt_ = next, .rcv_nxt_ = expected, .expires_ = now + table.DURATION});
     //
     //      if (table.input(endpoints, segment, now) == tcp_time_wait_answer::ACKNOWLEDGE) ...
 
@@ -69,10 +68,6 @@ namespace minimaltcpip
         size_t size() const noexcept;
 
     private:
-        minstd::array<minstd::optional<tcp_time_wait_entry>, ENTRIES> entries_;
-
-        using slot_result = minstd::reference_result<minstd::simple_success_or_failure, minstd::optional<tcp_time_wait_entry>>;
-
-        slot_result slot_for(const tcp_endpoints &endpoints) noexcept;
+        expiring_entries<tcp_time_wait_entry, ENTRIES> entries_;
     };
 } // namespace minimaltcpip

@@ -7,13 +7,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <inplace_vector>
 #include <optional>
 
 #include "byte_ring.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "tcp.h"
+#include "wake_flag.h"
 
 namespace minimaltcpip
 {
@@ -24,10 +28,21 @@ namespace minimaltcpip
     //      rest.  An append that finds too little room asks to hear when there is more: take_wants_room() tells the
     //      stack, which never misses one.
 
-    template <size_t CAPACITY>
     class tcp_send_buffer
     {
     public:
+        //  The region must outlive the buffer.
+
+        explicit tcp_send_buffer(byte_region storage) noexcept
+            : ring_(storage)
+        {
+        }
+
+        size_t capacity() const noexcept
+        {
+            return ring_.capacity();
+        }
+
         size_t length() const noexcept
         {
             return ring_.length();
@@ -48,7 +63,7 @@ namespace minimaltcpip
 
             while ((taken < data.length()) && !ring_.sealed())
             {
-                __atomic_store_n(&wants_room_, 1U, __ATOMIC_SEQ_CST);
+                wants_room_.set();
 
                 if (ring_.remaining() == 0)
                 {
@@ -73,11 +88,12 @@ namespace minimaltcpip
             ring_.seal();
         }
 
-        //  Whether an append found too little room and there is room now, clearing it if so.
+        //  Whether an append found too little room and another would fare differently, as there is room now or it is
+        //      sealed, clearing it if so.
 
         bool take_wants_room() noexcept
         {
-            return (ring_.remaining() > 0) && !ring_.sealed() && (__atomic_exchange_n(&wants_room_, 0U, __ATOMIC_SEQ_CST) != 0);
+            return ((ring_.remaining() > 0) || ring_.sealed()) && wants_room_.take();
         }
 
         //  What a segment carries: at most 'length' bytes from 'offset' after SND.UNA, and no more than a segment holds.
@@ -85,7 +101,7 @@ namespace minimaltcpip
 
         byte_pieces payload(size_t offset, size_t length) const noexcept
         {
-            return ring_.pieces(offset, (length < tcp_segment::MAX_PAYLOAD) ? length : tcp_segment::MAX_PAYLOAD);
+            return ring_.pieces(offset, minstd::min(length, tcp_segment::MAX_PAYLOAD));
         }
 
         //  Frees the first 'length' bytes, which the peer has acknowledged.
@@ -96,8 +112,8 @@ namespace minimaltcpip
         }
 
     private:
-        byte_ring<CAPACITY>     ring_;
-        uint32_t                wants_room_ = 0;
+        byte_ring               ring_;
+        wake_flag               wants_room_;
     };
 
     //  What a connection has received and the application hasn't read: in order, then up to RANGES ranges past a gap,
@@ -108,7 +124,7 @@ namespace minimaltcpip
     //      there is more, and window_update_due() tells the reader when it has freed enough that the stack should
     //      offer a wider window.  What a read gave stays in the buffer until the next read, so it is not yet free.
 
-    template <size_t CAPACITY, size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
+    template <size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
     class tcp_receive_buffer
     {
     private:
@@ -130,9 +146,21 @@ namespace minimaltcpip
             size_t              end_ = 0;
         };
 
-        using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::MAX_BLOCKS>;
+        using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::capacity()>;
 
         static constexpr size_t MAX_READ = network_stack_limits::MAX_TCP_READ;
+
+        //  The region must outlive the buffer.
+
+        explicit tcp_receive_buffer(byte_region storage) noexcept
+            : ring_(storage)
+        {
+        }
+
+        size_t capacity() const noexcept
+        {
+            return ring_.capacity();
+        }
 
         //  What is in order and hasn't been read.
 
@@ -148,7 +176,7 @@ namespace minimaltcpip
 
         size_t ranges_past_a_gap() const noexcept
         {
-            return range_count_;
+            return ranges_.size();
         }
 
         //  The ranges past a gap written to last, the latest first: what a SACK option reports (RFC 2018 4).
@@ -162,7 +190,7 @@ namespace minimaltcpip
             {
                 minstd::optional<size_t> found;
 
-                for (size_t i = 0; i < range_count_; i++)
+                for (size_t i = 0; i < ranges_.size(); i++)
                 {
                     if (before(ranges_[i].written_, older_than) && (!found || before(ranges_[*found].written_, ranges_[i].written_)))
                     {
@@ -186,31 +214,31 @@ namespace minimaltcpip
 
         bool finished() const noexcept
         {
-            return __atomic_load_n(&finished_, __ATOMIC_SEQ_CST) != 0;
+            return finished_.load() != 0;
         }
 
         void finish() noexcept
         {
-            __atomic_store_n(&finished_, 1U, __ATOMIC_SEQ_CST);
+            finished_.store(1);
         }
 
         //  Whether a read left nothing since this last returned true, clearing it.  True before the first read.
 
         bool take_reader_waiting() noexcept
         {
-            return (__atomic_load_n(&reader_waiting_, __ATOMIC_SEQ_CST) != 0) && (__atomic_exchange_n(&reader_waiting_, 0U, __ATOMIC_SEQ_CST) != 0);
+            return reader_waiting_.take();
         }
 
         //  The stack sets the free space at which it would offer more, and checks window() against it after setting it.
 
         void set_window_update_at(size_t free) noexcept
         {
-            __atomic_store_n(&window_update_at_, static_cast<uint32_t>((free < NO_WINDOW_UPDATE) ? free : NO_WINDOW_UPDATE), __ATOMIC_SEQ_CST);
+            window_update_at_.store(static_cast<uint32_t>(minstd::min<size_t>(free, NO_WINDOW_UPDATE)));
         }
 
         bool window_update_due() const noexcept
         {
-            return window() >= __atomic_load_n(&window_update_at_, __ATOMIC_SEQ_CST);
+            return window() >= window_update_at_.load();
         }
 
         //  Writes the bytes that start 'offset' past RCV.NXT, as many as fit, and returns how far what is in order grew:
@@ -226,7 +254,7 @@ namespace minimaltcpip
                 return 0;
             }
 
-            if ((offset == 0) && (range_count_ == 0))
+            if ((offset == 0) && ranges_.empty())
             {
                 return ring_.extend(written);
             }
@@ -241,12 +269,13 @@ namespace minimaltcpip
             const size_t grown = ranges_[0].end_;
 
             ring_.extend(grown);
-            range_count_--;
 
-            for (size_t i = 0; i < range_count_; i++)
+            for (size_t i = 1; i < ranges_.size(); i++)
             {
-                ranges_[i] = {.begin_ = ranges_[i + 1].begin_ - grown, .end_ = ranges_[i + 1].end_ - grown, .written_ = ranges_[i + 1].written_};
+                ranges_[i - 1] = {.begin_ = ranges_[i].begin_ - grown, .end_ = ranges_[i].end_ - grown, .written_ = ranges_[i].written_};
             }
+
+            ranges_.pop_back();
 
             return grown;
         }
@@ -262,7 +291,7 @@ namespace minimaltcpip
 
             if (ring_.unread() == 0)
             {
-                __atomic_store_n(&reader_waiting_, 1U, __ATOMIC_SEQ_CST);
+                reader_waiting_.set();
 
                 if (bytes.empty())
                 {
@@ -276,12 +305,11 @@ namespace minimaltcpip
     private:
         static constexpr uint32_t NO_WINDOW_UPDATE = UINT32_MAX;
 
-        byte_ring<CAPACITY>                 ring_;
-        uint32_t                            finished_ = 0;
-        uint32_t                            reader_waiting_ = 1;
-        uint32_t                            window_update_at_ = NO_WINDOW_UPDATE;
-        minstd::array<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
-        size_t                              range_count_ = 0;
+        byte_ring                           ring_;
+        minstd::atomic<uint32_t>            finished_{0};
+        wake_flag                           reader_waiting_{true};
+        minstd::atomic<uint32_t>            window_update_at_{NO_WINDOW_UPDATE};
+        minstd::inplace_vector<range, RANGES + 1>    ranges_;            //  in order, apart; one more while one is added
         uint32_t                            writes_ = 0;        //  that found or made a gap
 
         //  Counts of writes, which wrap.
@@ -295,34 +323,33 @@ namespace minimaltcpip
 
         void hold(range added) noexcept
         {
-            size_t count = 0;
             bool placed = false;
-            minstd::array<range, RANGES + 1> joined;
+            minstd::inplace_vector<range, RANGES + 1> joined;
 
-            const auto keep = [&joined, &count](range next)
+            const auto keep = [&joined](range next)
             {
-                if ((count > 0) && (next.begin_ <= joined[count - 1].end_))
+                if (!joined.empty() && (next.begin_ <= joined.back().end_))
                 {
-                    range &last = joined[count - 1];
+                    range &last = joined.back();
 
-                    last.end_ = (next.end_ > last.end_) ? next.end_ : last.end_;
+                    last.end_ = minstd::max(next.end_, last.end_);
                     last.written_ = before(last.written_, next.written_) ? next.written_ : last.written_;
                 }
                 else
                 {
-                    joined[count++] = next;
+                    joined.push_back(next);
                 }
             };
 
-            for (size_t i = 0; i < range_count_; i++)
+            for (const range &held : ranges_)
             {
-                if (!placed && (added.begin_ < ranges_[i].begin_))
+                if (!placed && (added.begin_ < held.begin_))
                 {
                     keep(added);
                     placed = true;
                 }
 
-                keep(ranges_[i]);
+                keep(held);
             }
 
             if (!placed)
@@ -330,8 +357,12 @@ namespace minimaltcpip
                 keep(added);
             }
 
+            if (joined.size() > RANGES)
+            {
+                joined.pop_back();
+            }
+
             ranges_ = joined;
-            range_count_ = (count < RANGES) ? count : RANGES;
         }
     };
 } // namespace minimaltcpip

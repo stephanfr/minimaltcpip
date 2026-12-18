@@ -30,13 +30,13 @@ namespace minimaltcpip
         using string_type = minstd::fixed_string<STRING_LENGTH>;
 
         constexpr mac_address() noexcept
-            : ip_address_{0, 0, 0, 0, 0, 0}
+            : bytes_{0, 0, 0, 0, 0, 0}
         {
         }
 
         explicit mac_address(const uint8_t (&bytes)[LENGTH]) noexcept
         {
-            memcpy(ip_address_.data(), bytes, LENGTH);
+            memcpy(bytes_.data(), bytes, LENGTH);
         }
 
         //  The first LENGTH bytes, zero-filled if there are fewer.
@@ -45,17 +45,17 @@ namespace minimaltcpip
         {
             for (size_t i = 0; i < LENGTH; i++)
             {
-                ip_address_[i] = bytes[i];
+                bytes_[i] = bytes[i];
             }
         }
 
         explicit mac_address(const minstd::array<uint8_t, LENGTH> &bytes) noexcept
         {
-            memcpy(ip_address_.data(), bytes.data(), LENGTH);
+            memcpy(bytes_.data(), bytes.data(), LENGTH);
         }
 
         constexpr mac_address(uint8_t byte0, uint8_t byte1, uint8_t byte2, uint8_t byte3, uint8_t byte4, uint8_t byte5) noexcept
-            : ip_address_{byte0, byte1, byte2, byte3, byte4, byte5}
+            : bytes_{byte0, byte1, byte2, byte3, byte4, byte5}
         {
         }
 
@@ -72,12 +72,12 @@ namespace minimaltcpip
 
         uint8_t operator[](size_t index) const noexcept
         {
-            return (index < LENGTH) ? ip_address_[index] : 0;
+            return (index < LENGTH) ? bytes_[index] : 0;
         }
 
         byte_view bytes() const & noexcept
         {
-            return byte_view(ip_address_);
+            return byte_view(bytes_);
         }
 
         byte_view bytes() const && = delete;
@@ -86,7 +86,7 @@ namespace minimaltcpip
 
         bool operator==(const mac_address &address) const noexcept
         {
-            return memcmp(ip_address_.data(), address.ip_address_.data(), LENGTH) == 0;
+            return bytes_ == address.bytes_;
         }
 
         //  Lower-case hex.
@@ -94,7 +94,7 @@ namespace minimaltcpip
         string_type to_string() const noexcept;
 
     private:
-        minstd::array<uint8_t, LENGTH> ip_address_;
+        minstd::array<uint8_t, LENGTH> bytes_;
     };
 
     static_assert(sizeof(mac_address) == mac_address::LENGTH, "mac_address must be exactly six bytes with no padding");

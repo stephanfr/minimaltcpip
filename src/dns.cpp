@@ -4,6 +4,8 @@
 
 #include "dns.h"
 
+#include <algorithm>
+
 namespace minimaltcpip
 {
     namespace
@@ -114,6 +116,154 @@ namespace minimaltcpip
 
                 at += 1 + label;
             }
+        }
+
+        struct answer_record
+        {
+            bool matches_ = false;      //  of the Internet class, and for the name asked about
+            uint16_t type_ = 0;
+            uint32_t ttl_ = 0;
+            size_t data_ = 0;
+            size_t next_ = 0;           //  just past its data
+
+            bool is_address() const noexcept
+            {
+                return (type_ == TYPE_A) && (next_ - data_ == 4);
+            }
+        };
+
+        using read_record_result = minstd::value_result<minstd::simple_success_or_failure, answer_record>;
+
+        read_record_result read_record(byte_view message, size_t offset, minstd::string_view name)
+        {
+            const read_name_result owner = read_name(message, offset);
+
+            if (!owner || (owner->next_ + RECORD_FIXED > message.length()))
+            {
+                return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            }
+
+            const size_t fields = owner->next_;
+            const uint32_t ttl = message.be32(fields + 4);
+            const size_t data = fields + RECORD_FIXED;
+            const size_t next = data + message.be16(fields + 8);
+
+            if (next > message.length())
+            {
+                return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+            }
+
+            return answer_record{.matches_ = (message.be16(fields + 2) == CLASS_IN) && (owner->name_ == name),
+                                 .type_ = message.be16(fields),
+                                 .ttl_ = ((ttl & TTL_TOP_BIT) != 0) ? 0 : ttl,          //  RFC 2181 8
+                                 .data_ = data,
+                                 .next_ = next};
+        }
+
+        struct answer_section
+        {
+            size_t first_ = 0;
+            uint16_t count_ = 0;
+        };
+
+        using answers_result = minstd::value_result<dns_response::parse_result_code, answer_section>;
+
+        //  The answers to our query, every one of them whole.
+
+        answers_result answers_to(byte_view message, uint16_t id, const dns_name &name)
+        {
+            using parse_result_code = dns_response::parse_result_code;
+
+            if (message.length() < DNS_HEADER_SIZE)
+            {
+                return minstd::unexpected(parse_result_code::MALFORMED);
+            }
+
+            const uint16_t flags = message.be16(2);
+
+            if ((message.be16(0) != id) || ((flags & FLAG_RESPONSE) == 0) || ((flags & FLAG_OPCODE) != 0) || (message.be16(4) != 1))
+            {
+                return minstd::unexpected(parse_result_code::NOT_OURS);
+            }
+
+            const read_name_result question = read_name(message, DNS_HEADER_SIZE);
+
+            if (!question || (question->next_ + 4 > message.length()))
+            {
+                return minstd::unexpected(parse_result_code::MALFORMED);
+            }
+
+            size_t offset = question->next_;
+
+            if (!(question->name_ == name.text()) || (message.be16(offset) != TYPE_A) || (message.be16(offset + 2) != CLASS_IN))
+            {
+                return minstd::unexpected(parse_result_code::NOT_OURS);
+            }
+
+            offset += 4;
+
+            if ((flags & FLAG_TRUNCATED) != 0)
+            {
+                return minstd::unexpected(parse_result_code::TRUNCATED);
+            }
+
+            const uint16_t rcode = flags & RCODE_MASK;
+
+            if (rcode == RCODE_NAME_ERROR)
+            {
+                return minstd::unexpected(parse_result_code::NO_ADDRESS);
+            }
+
+            if (rcode != 0)
+            {
+                return minstd::unexpected(parse_result_code::SERVER_FAILED);
+            }
+
+            const answer_section answers = {.first_ = offset, .count_ = message.be16(6)};
+
+            for (uint16_t i = 0; i < answers.count_; i++)
+            {
+                const read_record_result record = read_record(message, offset, name.text());
+
+                if (!record)
+                {
+                    return minstd::unexpected(parse_result_code::MALFORMED);
+                }
+
+                offset = record->next_;
+            }
+
+            return answers;
+        }
+
+        //  The address or the CNAME a name leads to.  Its TTL is the least of the name's records up to that one.
+
+        read_record_result next_in_chain(byte_view message, const answer_section &answers, minstd::string_view name)
+        {
+            size_t offset = answers.first_;
+            uint32_t ttl = 0xFFFFFFFFU;
+
+            for (uint16_t i = 0; i < answers.count_; i++)
+            {
+                read_record_result record = read_record(message, offset, name);
+
+                offset = record->next_;
+
+                if (!record->matches_ || (record->is_address() && !ipv4_address(message.be32(record->data_)).is_assignable_host()))
+                {
+                    continue;
+                }
+
+                ttl = minstd::min(record->ttl_, ttl);
+
+                if (record->is_address() || (record->type_ == TYPE_CNAME))
+                {
+                    record->ttl_ = ttl;
+                    return record;
+                }
+            }
+
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
     } // namespace
 
@@ -254,67 +404,11 @@ namespace minimaltcpip
 
     dns_response::parse_result dns_response::parse(byte_view message, uint16_t id, const dns_name &name) noexcept
     {
-        if (message.length() < DNS_HEADER_SIZE)
+        const answers_result answers = answers_to(message, id, name);
+
+        if (!answers)
         {
-            return minstd::unexpected(parse_result_code::MALFORMED);
-        }
-
-        const uint16_t flags = message.be16(2);
-
-        if ((message.be16(0) != id) || ((flags & FLAG_RESPONSE) == 0) || ((flags & FLAG_OPCODE) != 0) || (message.be16(4) != 1))
-        {
-            return minstd::unexpected(parse_result_code::NOT_OURS);
-        }
-
-        const read_name_result question = read_name(message, DNS_HEADER_SIZE);
-
-        if (!question || (question->next_ + 4 > message.length()))
-        {
-            return minstd::unexpected(parse_result_code::MALFORMED);
-        }
-
-        size_t offset = question->next_;
-
-        if (!(question->name_ == name.text()) || (message.be16(offset) != TYPE_A) || (message.be16(offset + 2) != CLASS_IN))
-        {
-            return minstd::unexpected(parse_result_code::NOT_OURS);
-        }
-
-        offset += 4;
-
-        if ((flags & FLAG_TRUNCATED) != 0)
-        {
-            return minstd::unexpected(parse_result_code::TRUNCATED);
-        }
-
-        const uint16_t rcode = flags & RCODE_MASK;
-
-        if (rcode == RCODE_NAME_ERROR)
-        {
-            return minstd::unexpected(parse_result_code::NO_ADDRESS);
-        }
-
-        if (rcode != 0)
-        {
-            return minstd::unexpected(parse_result_code::SERVER_FAILED);
-        }
-
-        //  Check every answer record once, then follow the chain over them.
-
-        const uint16_t answers = message.be16(6);
-        const size_t first_answer = offset;
-
-        for (uint16_t i = 0; i < answers; i++)
-        {
-            const read_name_result owner = read_name(message, offset);
-
-            if (!owner || (owner->next_ + RECORD_FIXED > message.length()) ||
-                (owner->next_ + RECORD_FIXED + message.be16(owner->next_ + 8) > message.length()))
-            {
-                return minstd::unexpected(parse_result_code::MALFORMED);
-            }
-
-            offset = owner->next_ + RECORD_FIXED + message.be16(owner->next_ + 8);
+            return minstd::unexpected(answers.error());
         }
 
         dns_name::string_type current(name.text());
@@ -322,65 +416,32 @@ namespace minimaltcpip
 
         for (uint32_t link = 0; link <= MAX_CHAIN; link++)
         {
-            bool moved = false;
+            const read_record_result record = next_in_chain(message, *answers, current);
 
-            offset = first_answer;
-
-            for (uint16_t i = 0; (i < answers) && !moved; i++)
-            {
-                const read_name_result owner = read_name(message, offset);
-                const size_t fields = owner->next_;
-                const uint16_t type = message.be16(fields);
-                const uint16_t record_class = message.be16(fields + 2);
-                const uint32_t received_ttl = message.be32(fields + 4);
-                const uint32_t record_ttl = ((received_ttl & TTL_TOP_BIT) != 0) ? 0 : received_ttl; //  RFC 2181 8
-                const uint16_t data_length = message.be16(fields + 8);
-                const size_t record_data = fields + RECORD_FIXED;
-
-                offset = record_data + data_length;
-
-                if ((record_class != CLASS_IN) || !(owner->name_ == current))
-                {
-                    continue;
-                }
-
-                const bool is_address = (type == TYPE_A) && (data_length == 4);
-                const ipv4_address address(message.be32(record_data));
-
-                if (is_address && !address.is_assignable_host())
-                {
-                    continue;
-                }
-
-                ttl = (record_ttl < ttl) ? record_ttl : ttl;
-
-                if (is_address)
-                {
-                    dns_response response;
-
-                    response.ip_address_ = address;
-                    response.ttl_seconds_ = ttl;
-                    return response;
-                }
-
-                if (type == TYPE_CNAME)
-                {
-                    const read_name_result target = read_name(message.first(record_data + data_length), record_data);
-
-                    if (!target)
-                    {
-                        return minstd::unexpected(parse_result_code::MALFORMED);
-                    }
-
-                    current = target->name_;
-                    moved = true;
-                }
-            }
-
-            if (!moved)
+            if (!record)
             {
                 break;
             }
+
+            ttl = minstd::min(record->ttl_, ttl);
+
+            if (record->is_address())
+            {
+                dns_response response;
+
+                response.ip_address_ = ipv4_address(message.be32(record->data_));
+                response.ttl_seconds_ = ttl;
+                return response;
+            }
+
+            const read_name_result target = read_name(message.first(record->next_), record->data_);
+
+            if (!target)
+            {
+                return minstd::unexpected(parse_result_code::MALFORMED);
+            }
+
+            current = target->name_;
         }
 
         return minstd::unexpected(parse_result_code::NO_ADDRESS);
@@ -418,15 +479,15 @@ namespace minimaltcpip
 
     dns_cache::lookup_result dns_cache::lookup(const dns_name &name, stack_time now) const noexcept
     {
-        for (const entry &cached : entries_)
+        const auto cached = entries_.find([&](const entry &held)
+                                          { return (now < held.expires_) && (held.name_ == name); });
+
+        if (!cached)
         {
-            if (cached.used_ && (now < cached.expires_) && (cached.name_ == name))
-            {
-                return cached.ip_address_;
-            }
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        return cached->ip_address_;
     }
 
     void dns_cache::insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, stack_time now) noexcept
@@ -436,41 +497,16 @@ namespace minimaltcpip
             return;
         }
 
-        //  The entry for the name if there is one; else a free one; else the one that expires first.
+        const seconds ttl = minstd::min(seconds(ttl_seconds), MAX_TTL);
 
-        uint32_t chosen = 0;
-
-        for (uint32_t i = 0; i < ENTRIES; i++)
-        {
-            const entry &candidate = entries_[i];
-            const entry &current = entries_[chosen];
-
-            if (candidate.used_ && (candidate.name_ == name))
-            {
-                chosen = i;
-                break;
-            }
-
-            if (current.used_ && (!candidate.used_ || (candidate.expires_ < current.expires_)))
-            {
-                chosen = i;
-            }
-        }
-
-        const seconds ttl = (seconds(ttl_seconds) < MAX_TTL) ? seconds(ttl_seconds) : MAX_TTL;
-        entry &slot = entries_[chosen];
-
-        slot.used_ = true;
-        slot.name_ = name;
-        slot.ip_address_ = address;
-        slot.expires_ = now + ttl;
+        entries_.replace([&](const entry &held)
+                         { return held.name_ == name; },
+                         {.name_ = name, .ip_address_ = address, .expires_ = now + ttl});
     }
 
     void dns_cache::clear() noexcept
     {
-        for (entry &cached : entries_)
-        {
-            cached.used_ = false;
-        }
+        entries_.forget([](const entry &)
+                        { return true; });
     }
 } // namespace minimaltcpip

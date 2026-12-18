@@ -161,6 +161,15 @@ namespace minimaltcpip
 
     uint32_t ipv4_pseudo_header_sum(const ipv4_endpoints &endpoints, uint8_t protocol, size_t length) noexcept;
 
+    //  The checksum of a UDP datagram or TCP segment.  Over one that holds its own correct checksum, this is 0.
+
+    uint16_t ipv4_transport_checksum(const ipv4_endpoints &endpoints, uint8_t protocol, byte_view segment) noexcept;
+
+    //  The same for a header built apart from its data.  The header must be of even length, so the data's sum carries on
+    //      from its.
+
+    uint16_t ipv4_transport_checksum(const ipv4_endpoints &endpoints, uint8_t protocol, byte_view header, const byte_pieces &data) noexcept;
+
     //  What a datagram carries after its IPv4 header: a transport header built apart from its data, then the data.
     //      Either may be empty.
 

@@ -113,19 +113,4 @@ namespace minimaltcpip
 
         return event::CLAIMED;
     }
-
-    minstd::string_view address_claim::to_string( claim_state   state ) noexcept
-    {
-        switch (state)
-        {
-        case claim_state::IDLE:
-            return "idle";
-        case claim_state::PROBING:
-            return "probing";
-        case claim_state::CLAIMED:
-            return "claimed";
-        }
-
-        return "unknown";
-    }
 } // namespace minimaltcpip

@@ -6,6 +6,8 @@
 #include <array>
 #include <statistics_table>
 
+#include "enum_set.h"
+
 namespace minimaltcpip
 {
     enum class stack_counters : uint32_t
@@ -155,41 +157,5 @@ namespace minimaltcpip
 
     //  Counters one packet or one step bumps, each by one.
 
-    class counter_set
-    {
-    public:
-        constexpr counter_set() noexcept = default;
-
-        constexpr counter_set &add( stack_counters which ) noexcept
-        {
-            bits_ |= (1ULL << static_cast<uint32_t>(which));
-            return *this;
-        }
-
-        constexpr bool contains( stack_counters which ) const noexcept
-        {
-            return (bits_ & (1ULL << static_cast<uint32_t>(which))) != 0;
-        }
-
-        constexpr counter_set &merge( const counter_set &other ) noexcept
-        {
-            bits_ |= other.bits_;
-            return *this;
-        }
-
-        template <typename F>
-        void for_each( F &&f ) const
-        {
-            for (uint32_t i = 0; i < static_cast<uint32_t>(stack_counters::COUNT); i++)
-            {
-                if ((bits_ & (1ULL << i)) != 0)
-                {
-                    f(static_cast<stack_counters>(i));
-                }
-            }
-        }
-
-    private:
-        uint64_t        bits_ = 0;
-    };
+    using counter_set = enum_set<stack_counters, uint64_t>;
 } // namespace minimaltcpip

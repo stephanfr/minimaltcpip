@@ -8,8 +8,11 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 #include <result>
 #include <string_view>
+
+#include "ring_indices.h"
 
 namespace minimaltcpip
 {
@@ -58,22 +61,10 @@ namespace minimaltcpip
     template <typename T, size_t CAPACITY>
     class ring_queue
     {
-        static_assert((CAPACITY > 0) && (CAPACITY < (1U << 30)), "indices run over twice the capacity in 32 bits");
-
     private:
-        //  Indices run from 0 to twice the capacity, so a full queue and an empty one differ.
+        static_assert((CAPACITY > 0) && (CAPACITY <= ring_indices::MAX_CAPACITY));
 
-        static constexpr uint32_t SPAN = 2 * static_cast<uint32_t>(CAPACITY);
-
-        static constexpr uint32_t advanced( uint32_t index ) noexcept
-        {
-            return (index + 1) % SPAN;
-        }
-
-        static constexpr uint32_t between( uint32_t from, uint32_t to ) noexcept
-        {
-            return (to + SPAN - from) % SPAN;
-        }
+        static constexpr ring_indices indices{CAPACITY};
 
     public:
         using status_result = minstd::status_result<ring_queue_result_code>;
@@ -82,14 +73,14 @@ namespace minimaltcpip
 
         bool empty() const noexcept
         {
-            return load(start_) == load(end_);
+            return start_.load() == end_.load();
         }
 
         //  How many wait, the front included; another may be added, or taken, at once.
 
         size_t size() const noexcept
         {
-            return between(load(start_), load(end_));
+            return indices.between(start_.load(), end_.load());
         }
 
         status_result push_back( const T &value )
@@ -111,9 +102,9 @@ namespace minimaltcpip
 
         claim_result claim_back() noexcept
         {
-            const uint32_t end = load(end_);
+            const uint32_t end = end_.load();
 
-            if (between(load(start_), end) == CAPACITY)
+            if (indices.between(start_.load(), end) == CAPACITY)
             {
                 return minstd::unexpected(ring_queue_result_code::FULL);
             }
@@ -123,14 +114,14 @@ namespace minimaltcpip
 
         status_result commit_back() noexcept
         {
-            const uint32_t end = load(end_);
+            const uint32_t end = end_.load();
 
-            if (between(load(start_), end) == CAPACITY)
+            if (indices.between(start_.load(), end) == CAPACITY)
             {
                 return minstd::unexpected(ring_queue_result_code::FULL);
             }
 
-            __atomic_store_n(&end_, advanced(end), __ATOMIC_SEQ_CST);
+            end_.store(indices.advanced(end, 1));
 
             return {};
         }
@@ -139,9 +130,9 @@ namespace minimaltcpip
 
         front_result front() const noexcept
         {
-            const uint32_t start = load(start_);
+            const uint32_t start = start_.load();
 
-            if (start == load(end_))
+            if (start == end_.load())
             {
                 return minstd::unexpected(ring_queue_result_code::EMPTY);
             }
@@ -151,26 +142,21 @@ namespace minimaltcpip
 
         status_result pop_front() noexcept
         {
-            const uint32_t start = load(start_);
+            const uint32_t start = start_.load();
 
-            if (start == load(end_))
+            if (start == end_.load())
             {
                 return minstd::unexpected(ring_queue_result_code::EMPTY);
             }
 
-            __atomic_store_n(&start_, advanced(start), __ATOMIC_SEQ_CST);
+            start_.store(indices.advanced(start, 1));
 
             return {};
         }
 
     private:
-        uint32_t                         start_ = 0;         //  the consumer's
-        uint32_t                         end_ = 0;           //  the producer's
+        minstd::atomic<uint32_t>         start_{0};         //  the consumer's
+        minstd::atomic<uint32_t>         end_{0};           //  the producer's
         minstd::array<T, CAPACITY>       elements_;
-
-        static uint32_t load( const uint32_t &index ) noexcept
-        {
-            return __atomic_load_n(&index, __ATOMIC_SEQ_CST);
-        }
     };
 } // namespace minimaltcpip

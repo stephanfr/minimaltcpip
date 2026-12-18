@@ -4,6 +4,8 @@
 
 #include "ipv4_output.h"
 
+#include <algorithm>
+
 namespace minimaltcpip
 {
     ipv4_output::ipv4_output(const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener) noexcept
@@ -232,7 +234,7 @@ namespace minimaltcpip
                                                        .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REPLIES_SENT);
-        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
+        (void)send_arp(link, packet);          //  ARP retries
     }
 
     minstd::simple_result ipv4_output::send_arp_probe(uint32_t link, ipv4_address address)
@@ -249,7 +251,7 @@ namespace minimaltcpip
                                                          .target_mac_address_ = mac_address(),
                                                          .target_ip_address_ = address}};
 
-        const send_result sent = send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));
+        const send_result sent = send_arp(link, packet);
 
         if (!sent)
         {
@@ -276,7 +278,7 @@ namespace minimaltcpip
                                                          .target_ip_address_ = address}};
 
         statistics_.increment(stack_counters::ARP_ANNOUNCEMENTS_SENT);
-        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
+        (void)send_arp(link, packet);          //  ARP retries
     }
 
     void ipv4_output::learn_neighbour(uint32_t link, ipv4_address address, const mac_address &hardware, stack_time now, bool create)
@@ -412,7 +414,7 @@ namespace minimaltcpip
         stack_time next = routes_.next_deadline();
 
         const auto consider = [&next](stack_time deadline)
-        { next = (deadline < next) ? deadline : next; };
+        { next = minstd::min(deadline, next); };
 
         consider(paths_.next_deadline());
 
@@ -487,6 +489,11 @@ namespace minimaltcpip
         return {};
     }
 
+    ipv4_output::send_result ipv4_output::send_arp(uint32_t link, const arp_packet &packet)
+    {
+        return send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));
+    }
+
     void ipv4_output::send_arp_request(uint32_t link, ipv4_address target, const mac_address &target_hardware)
     {
         const arp_packet packet = {arp_packet::REQUEST, {.sender_mac_address_ = links_[link].device().address(),
@@ -495,7 +502,7 @@ namespace minimaltcpip
                                                          .target_ip_address_ = target}};
 
         statistics_.increment(stack_counters::ARP_REQUESTS_SENT);
-        (void)send_frame(link, outgoing_.build([&packet]() { return packet.to_frame(); }));          //  counted there if it fails; ARP retries
+        (void)send_arp(link, packet);          //  ARP retries
     }
 
     void ipv4_output::start_arp(const route_entry &way, stack_time now, arp_cache::entry_use use)

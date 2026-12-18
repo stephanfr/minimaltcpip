@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <functional>
@@ -356,7 +357,7 @@ namespace minimaltcpip
 
                 const stack_time next = stack_.next_deadline();
 
-                wake = more ? now : ((next < now + IDLE_WAKE) ? next : now + IDLE_WAKE);
+                wake = more ? now : minstd::min(next, now + IDLE_WAKE);
                 network_task_wake_ = wake;
             }
 

@@ -93,7 +93,7 @@ namespace
         {
             send_failure failure_;
             State state_;
-        } failures[] = {{send_failure::NO_ROUTE, State::NO_ROUTE}, {send_failure::UNRESOLVED, State::UNRESOLVED}, {send_failure::NOT_SENT, State::NOT_SENT}};
+        } failures[] = {{send_failure::UNRESOLVED, State::UNRESOLVED}, {send_failure::NOT_SENT, State::NOT_SENT}};
 
         for (const auto &failure : failures)
         {

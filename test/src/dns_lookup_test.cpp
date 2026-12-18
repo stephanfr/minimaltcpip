@@ -136,7 +136,7 @@ namespace
         Start();
         CheckState(State::WAITING);
 
-        for (const send_failure failure : {send_failure::NO_ROUTE, send_failure::UNRESOLVED, send_failure::NOT_SENT})
+        for (const send_failure failure : {send_failure::UNRESOLVED, send_failure::NOT_SENT})
         {
             check_step(lookup.on_send_failed(failure), delivery::ACCEPTED, minstd::nullopt);
         }

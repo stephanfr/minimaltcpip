@@ -8,8 +8,10 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 
 #include "control_block.h"
+#include "enum_set.h"
 
 namespace minimaltcpip
 {
@@ -17,44 +19,7 @@ namespace minimaltcpip
     class network_stack_test_access;
 #endif
 
-    //  Completion events, as a set.
-
-    class completion_events
-    {
-    public:
-        constexpr completion_events() noexcept = default;
-
-        constexpr explicit completion_events( uint32_t bits ) noexcept
-            : bits_(bits)
-        {
-        }
-
-        static constexpr uint32_t bit( completion_event event ) noexcept
-        {
-            return 1U << static_cast<uint32_t>(event);
-        }
-
-        constexpr completion_events &add( completion_event event ) noexcept
-        {
-            bits_ |= bit(event);
-            return *this;
-        }
-
-        constexpr bool contains( completion_event event ) const noexcept
-        {
-            return (bits_ & bit(event)) != 0;
-        }
-
-        constexpr bool empty() const noexcept
-        {
-            return bits_ == 0;
-        }
-
-        constexpr bool operator==( const completion_events & ) const noexcept = default;
-
-    private:
-        uint32_t        bits_ = 0;
-    };
+    using completion_events = enum_set<completion_event, uint32_t>;
 
     //  The signal indexes of the owners signalled since the last take.
 
@@ -153,8 +118,8 @@ namespace minimaltcpip
                 return;
             }
 
-            uint32_t &slot = events_[index];
-            uint32_t word = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+            minstd::atomic<uint32_t> &slot = events_[index];
+            uint32_t word = slot.load(minstd::memory_order_relaxed);
             uint32_t wanted;
 
             do
@@ -162,18 +127,18 @@ namespace minimaltcpip
                 const uint32_t kept = same_generation(word, generation) ? payload_of(word) : 0;
 
                 wanted = tagged(generation, kept | completion_events::bit(event));
-            } while (!__atomic_compare_exchange_n(&slot, &word, wanted, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            } while (!slot.compare_exchange_strong(word, wanted, minstd::memory_order_release, minstd::memory_order_relaxed));
 
             //  One writer: a load and a store, not a read-modify-write.  The events are written first, so a waiter that
             //      sees the new sequence takes them.
 
-            __atomic_store_n(&sequences_[index], sequences_[index] + 1, __ATOMIC_RELEASE);
-            __atomic_fetch_or(&signalled_[index / 32], 1U << (index % 32), __ATOMIC_RELEASE);
+            sequences_[index].store(sequences_[index].load(minstd::memory_order_relaxed) + 1, minstd::memory_order_release);
+            signalled_[index / 32].fetch_or(1U << (index % 32), minstd::memory_order_release);
         }
 
         uint32_t sequence( uint32_t index ) const noexcept
         {
-            return (index < OWNERS) ? __atomic_load_n(&sequences_[index], __ATOMIC_ACQUIRE) : 0;
+            return (index < OWNERS) ? sequences_[index].load(minstd::memory_order_acquire) : 0;
         }
 
         //  The events signalled for this generation of the slot's owner since its last take, and none for another.
@@ -184,8 +149,8 @@ namespace minimaltcpip
                 return {};
             }
 
-            uint32_t &slot = events_[index];
-            uint32_t word = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+            minstd::atomic<uint32_t> &slot = events_[index];
+            uint32_t word = slot.load(minstd::memory_order_acquire);
 
             do
             {
@@ -193,7 +158,7 @@ namespace minimaltcpip
                 {
                     return {};
                 }
-            } while (!__atomic_compare_exchange_n(&slot, &word, tagged(generation, 0), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+            } while (!slot.compare_exchange_strong(word, tagged(generation, 0), minstd::memory_order_acq_rel, minstd::memory_order_acquire));
 
             return completion_events(payload_of(word));
         }
@@ -203,7 +168,7 @@ namespace minimaltcpip
         {
             if (index < OWNERS)
             {
-                __atomic_store_n(&states_[index], tagged(generation, state), __ATOMIC_RELEASE);
+                states_[index].store(tagged(generation, state), minstd::memory_order_release);
             }
         }
 
@@ -215,7 +180,7 @@ namespace minimaltcpip
                 return 0;
             }
 
-            const uint32_t word = __atomic_load_n(&states_[index], __ATOMIC_ACQUIRE);
+            const uint32_t word = states_[index].load(minstd::memory_order_acquire);
 
             return same_generation(word, generation) ? payload_of(word) : 0;
         }
@@ -226,7 +191,7 @@ namespace minimaltcpip
 
             for (size_t word = 0; word < SIGNALLED_WORDS; word++)
             {
-                bits |= static_cast<uint64_t>(__atomic_exchange_n(&signalled_[word], 0, __ATOMIC_ACQ_REL)) << (32 * word);
+                bits |= static_cast<uint64_t>(signalled_[word].exchange(0, minstd::memory_order_acq_rel)) << (32 * word);
             }
 
             return signalled_owners(bits);
@@ -237,9 +202,9 @@ namespace minimaltcpip
         friend class network_stack_test_access;
 #endif
 
-        minstd::array<uint32_t, OWNERS>              events_{};
-        minstd::array<uint32_t, OWNERS>              sequences_{};
-        minstd::array<uint32_t, OWNERS>              states_{};
-        minstd::array<uint32_t, SIGNALLED_WORDS>     signalled_{};
+        minstd::array<minstd::atomic<uint32_t>, OWNERS>              events_{};
+        minstd::array<minstd::atomic<uint32_t>, OWNERS>              sequences_{};
+        minstd::array<minstd::atomic<uint32_t>, OWNERS>              states_{};
+        minstd::array<minstd::atomic<uint32_t>, SIGNALLED_WORDS>     signalled_{};
     };
 } // namespace minimaltcpip

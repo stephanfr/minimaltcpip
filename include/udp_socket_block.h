@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <optional>
 #include <result>
 
@@ -19,6 +19,7 @@
 #include "ring_queue.h"
 #include "stack_time.h"
 #include "udp.h"
+#include "wake_flag.h"
 
 namespace minimaltcpip
 {
@@ -108,8 +109,8 @@ namespace minimaltcpip
         udp_port                                              port_;
         latest_value<udp_error>                               error_;
         ring_queue<received_datagram, QUEUE_DEPTH + 1>        queue_;                    //  one more for what is being read
-        uint32_t                                              reading_ = 0;              //  the receiver's: it has the front
-        uint32_t                                              receiver_waiting_ = 1;
+        minstd::atomic<uint32_t>                              reading_{0};              //  the receiver's: it has the front
+        wake_flag                                             receiver_waiting_{true};
     };
 
     static_assert(control_block<udp_socket_block>);

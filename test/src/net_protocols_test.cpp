@@ -37,6 +37,9 @@ namespace
     TEST_GROUP(ByteBufferTests)
     {};
 
+    TEST_GROUP(ByteRegionTests)
+    {};
+
     TEST_GROUP(EthernetFrameTests)
     {};
 
@@ -239,6 +242,37 @@ namespace
                 CHECK_EQUAL(internet_checksum(data.view().first(length)), checksum_finish(checksum_add(0, pieces)));
             }
         }
+    }
+
+    TEST(ByteRegionTests, AWriteIsCutToTheRegionAndNothingOutsideItChanges)
+    {
+        minstd::array<uint8_t, 8> bytes{};
+        const byte_region whole(bytes);
+        const byte_region middle = whole.subregion(2, 4);
+        const uint8_t written[] = {1, 2, 3, 4, 5, 6};
+
+        CHECK_EQUAL(4U, middle.length());
+        CHECK_EQUAL(3U, byte_region(middle).put(1, byte_view(written)));
+        CHECK_EQUAL(0U, byte_region(middle).put(4, byte_view(written)));
+
+        const uint8_t expected[] = {0, 0, 0, 1, 2, 3, 0, 0};
+
+        CHECK_TRUE(whole.view() == byte_view(expected));
+        CHECK_TRUE(middle.view() == byte_view(expected).subview(2, 4));
+    }
+
+    TEST(ByteRegionTests, ASubregionIsCutToTheRegionAndEmptyPastIt)
+    {
+        minstd::array<uint8_t, 8> bytes{};
+        const byte_region whole(bytes);
+
+        CHECK_EQUAL(3U, whole.subregion(5).length());
+        CHECK_EQUAL(3U, whole.subregion(5, 100).length());
+        CHECK_EQUAL(0U, whole.subregion(8).length());
+        CHECK_EQUAL(0U, whole.subregion(SIZE_MAX, 1).length());
+        CHECK_EQUAL(0U, byte_region().length());
+        CHECK_EQUAL(0U, byte_region(nullptr, 5).length());
+        CHECK_EQUAL(0U, byte_region(bytes.data(), 0).put(0, whole.view()));
     }
 
     TEST(EthernetFrameTests, AReceivedFrameIsCutOffAtCapacity)

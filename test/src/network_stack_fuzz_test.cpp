@@ -17,6 +17,13 @@
 //      and connections.  Each frame answers what the stack sent, or quotes it, and is damaged before its checksums are
 //      computed, so it gets past the first checks and into every protocol.  The stack must not crash, read out of bounds or hang, and what it sends
 //      must stay well formed; the counters at the end show what was reached.
+//
+//      A seed decides the frames.  The counters are checked for the default one only, as another may not reach them
+//      all in ROUNDS.
+
+#ifndef NETWORK_FUZZ_SEED
+#define NETWORK_FUZZ_SEED 1
+#endif
 
 namespace
 {
@@ -39,6 +46,8 @@ namespace
     constexpr udp_port DHCP_SERVER_PORT(67);
     constexpr udp_port DHCP_CLIENT_PORT(68);
     constexpr tcp_port LISTENING_PORT(80);
+    constexpr uint32_t FLOOD_INTERVAL = 10000;                  //  rounds between SYN floods
+    constexpr uint32_t FLOOD_PORTS = 40000;                     //  the first source port a flood uses
 
     constexpr uint32_t ROUNDS = 100000;
     constexpr size_t QUOTE_LENGTH = ipv4_header::SIZE + 8;
@@ -65,7 +74,7 @@ namespace
         Counter::TCP_SYNS_DROPPED,        Counter::TCP_ICMP_IGNORED,
     }};
 
-    //  xorshift64 from a fixed seed: the same frames on every run.
+    //  xorshift64 from NETWORK_FUZZ_SEED: the same frames on every run.
 
     class Dice
     {
@@ -95,7 +104,9 @@ namespace
         }
 
     private:
-        uint64_t state_ = 0x9E3779B97F4A7C15ULL;
+        static_assert(NETWORK_FUZZ_SEED != 0, "xorshift never leaves zero");
+
+        uint64_t state_ = 0x9E3779B97F4A7C15ULL * NETWORK_FUZZ_SEED;
     };
 
     //  Keeps what the stack sends until the test takes it.  Always up.
@@ -459,6 +470,31 @@ namespace
                 byte_editor<ipv4_datagram::MAX_CONTENTS> sending(segment.bytes());
 
                 Seal(sending, {.source_ = sent.endpoints_.destination_, .destination_ = sent.endpoints_.source_});
+            }
+        }
+
+        //  More SYNs to the listener than the stack has slots, from ports no other flood used, so some find no room.
+
+        void SynFlood()
+        {
+            const ipv4_endpoints endpoints = {.source_ = PEER, .destination_ = HOST};
+
+            for (uint32_t i = 0; i <= network_stack_limits::MAX_TCP_CONNECTIONS; i++)
+            {
+                byte_editor<ipv4_datagram::MAX_CONTENTS> segment;
+
+                segment.set_be16(0, static_cast<uint16_t>(FLOOD_PORTS + (round_ / FLOOD_INTERVAL) * 64 + i));
+                segment.set_be16(2, LISTENING_PORT.value());
+                segment.set_be32(4, static_cast<uint32_t>(round_ + i));
+                segment.set_be32(8, 0);
+                segment.set(12, static_cast<uint8_t>((tcp_segment::HEADER_SIZE / 4) << 4));
+                segment.set(13, 0x02);
+                segment.set_be16(14, 16384);
+                segment.set_be16(18, 0);
+                segment.set_length(tcp_segment::HEADER_SIZE);
+                segment.set_be16(16, checksum_finish(checksum_add(ipv4_pseudo_header_sum(endpoints, ipv4_header::PROTOCOL_TCP, segment.length()), segment.bytes())));
+
+                FeedLan(ipv4_datagram(ipv4_header::PROTOCOL_TCP, endpoints, 5, {.header_ = segment.bytes()}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}));
             }
         }
 
@@ -1026,6 +1062,11 @@ namespace
 
             CHECK_TRUE(datagram.has_value());
 
+            if (datagram->source_port() == SERVICE_PORT)            //  a reply, to whatever port asked: 53 and 67 among them
+            {
+                return;
+            }
+
             if (datagram->destination_port() == DNS_PORT)
             {
                 last_.dns_query_.emplace(datagram->payload());
@@ -1080,6 +1121,11 @@ namespace
 
         void Round()
         {
+            if ((round_ % FLOOD_INTERVAL) == (FLOOD_INTERVAL / 2))
+            {
+                SynFlood();
+            }
+
             switch (dice_.Below(11))
             {
             case 0:
@@ -1136,6 +1182,11 @@ namespace
         for (round_ = 0; round_ < ROUNDS; round_++)
         {
             Round();
+        }
+
+        if (NETWORK_FUZZ_SEED != 1)
+        {
+            return;
         }
 
         for (const Counter counter : REACHED)

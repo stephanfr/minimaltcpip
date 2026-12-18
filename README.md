@@ -51,11 +51,12 @@ contract violation.  The lock-free reads never ask.
 **The caller gives it the time.**  The stack never reads a clock.  Pass `now` as a `stack_time`: milliseconds on any
 monotonic clock, from any start.  Intervals are `milliseconds`, so a time and an interval can't be swapped.
 
-**Memory is allocated once.**  `create()` takes the stack's 325 KB, with the default [limits](#limits), from a
-`memory_resource`, and nothing
-after that.
-Most of it is TCP's: a 16 KB send buffer and a 16 KB receive buffer for each of its eight connections.
-The resource must outlive the stack.  Everything else is fixed: see [Limits](#limits).
+**Memory is allocated once.**  `create()` takes two allocations from a `memory_resource`, and nothing after that: the
+stack, 70 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
+16 KB receive buffer for each of its eight connections.  Their sizes are `create()`'s, so one build can give a board
+with little memory small ones and another large ones: `create(resource, key, {.send_ = 65536, .receive_ = 65536})`.  A
+size no connection could use, a send buffer of 0 or a receive buffer under twice `MAX_TCP_READ`, is refused,
+`BAD_BUFFER_SIZES`.  The resource must outlive the stack.  Everything else is fixed: see [Limits](#limits).
 
 **Owners close themselves.**  `bind()`, `start_dhcp()`, `open_udp()`, `start_lookup()`, `start_echo()`, `connect_tcp()`,
 `listen_tcp()` and a listener's `accept()` each return a move-only owner, which holds its slot until it is closed or
@@ -262,9 +263,9 @@ completion for one owner, signalled to it as one of these:
 | `RECEIVED` | a socket has datagrams to read, or a TCP connection has bytes or the peer's FIN |
 | `ERROR_REPORTED` | an ICMP error about what a socket or connection sent, or a TCP segment sent `TCP_R1` times |
 | `ADDRESS_CHANGED` | a binding's address came into or went out of use |
-| `RELEASED` | a binding's release was sent or given up, and the interface unbound |
+| `RELEASED` | a binding's release was sent or given up, or it was closed: the interface is unbound |
 | `CONNECTED` | a TCP connection's handshake finished |
-| `SENDABLE` | a TCP connection has room again after a `send()` found too little |
+| `SENDABLE` | after a `send()` found too little room, a TCP connection has more, or was shut down |
 | `ACCEPTABLE` | a TCP listener has a connection to accept |
 
 There are three ways to hear of them.
@@ -506,11 +507,11 @@ while (sent < data.length())
 }
 ```
 
-`send()` copies what fits into the connection's 16 KB send buffer and says how much, so it may take less than all.
-When none fits it is `FULL`, and `SENDABLE` follows once there is room.  It is `CLOSING` after `shutdown()`, and
-`CLOSED` once the connection has ended.  The network task sends what is queued at its next `poll()`.  It waits for a
-full segment while data is unacknowledged, unless `no_delay_` is set, and paces what it sends by the peer's window and
-the congestion window.
+`send()` copies what fits into the connection's send buffer, 16 KB by default, and says how much, so it may take less than all.
+When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`, and `SETTLED` instead if
+the connection ends.  It is `CLOSING` after `shutdown()`, and `CLOSED` once the connection has ended.  The network task
+sends what is queued at its next `poll()`.  It waits for a full segment while data is unacknowledged, unless
+`no_delay_` is set, and paces what it sends by the peer's window and the congestion window.
 
 ### Receiving
 
@@ -560,10 +561,11 @@ connection.close();
 
 `shutdown()` sends a FIN after what is queued, and the connection can still read.  `close()`, or destroying the owner,
 hands the connection to the stack, which finishes the close alone: it sends what is queued and the FIN, waits for them
-to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 60 s.  Data that arrives
+to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 120 s.  Data that arrives
 after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
 too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
-ends the connection at once, with a RST if the peer expects more.
+ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that may be
+waiting on it, as it is after a `shutdown()` in SYN-SENT, before the peer has answered, which ends it too.
 
 ### Errors
 
@@ -586,9 +588,9 @@ as `RETRANSMITTING`.  The stack then forgets any redirect to that host and asks 
 
 A connection moves at most a window each round trip, so over a long link its speed is the smallest of both ends'
 buffers divided by the round trip.  The default 16 KB is plenty on a local network, but carries only 1.3 Mbit/s over
-100 ms.  Larger buffers, in your [limits](#limits), are all it takes:
+100 ms.  Larger buffers, given to `create()`, are all it takes:
 
-| `TCP_SEND_BUFFER`, `TCP_RECEIVE_BUFFER` | 1 ms | 20 ms | 100 ms |
+| Each buffer | 1 ms | 20 ms | 100 ms |
 |---|---|---|---|
 | 16 KB | 131 Mbit/s | 6.6 | 1.3 |
 | 64 KB | 524 | 26 | 5.2 |
@@ -638,10 +640,10 @@ buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` ho
 | Echoes, lookups, UDP sockets at once | 8, 4, 4 |
 | Datagrams queued on a socket | 4 |
 | TCP connections, listeners | 8, accepted, connected and half-open together; 4 |
-| Each TCP connection's buffers | 16 KB to send, 16 KB to receive: the most it has in flight each way |
+| Each TCP connection's buffers | 16 KB to send, 16 KB to receive, unless `create()` is given others: the most it has in flight each way |
 | Text past a gap a connection keeps | 4 ranges |
 | Ranges a connection remembers its peer holds past a gap | 16 |
-| TCP connections in TIME-WAIT | 32, for 60 s, holding no buffers |
+| TCP connections in TIME-WAIT | 32, for 120 s, holding no buffers |
 | ARP entries per interface | 16, of which other hosts' requests can take 4; kept 5 minutes, or while in use and still answering |
 | Datagrams held for ARP, across all interfaces | 4 |
 | Datagrams being reassembled | 4, for up to 60 s |

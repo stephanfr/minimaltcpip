@@ -7,6 +7,8 @@
 #include "byte_ring.h"
 #include "net_bytes.h"
 
+#include "sized_buffers.h"
+
 namespace
 {
     using namespace minimaltcpip;
@@ -27,7 +29,7 @@ namespace
         return bytes;
     }
 
-    void CheckHeld(const byte_ring<SMALL> &ring, uint8_t first, size_t length)
+    void CheckHeld(const byte_ring &ring, uint8_t first, size_t length)
     {
         const byte_buffer<SMALL> expected = Bytes(first, length);
         byte_buffer<SMALL> held;
@@ -46,7 +48,7 @@ namespace
 
     TEST(ByteRingPastTheEndTests, BytesPutPastTheEndAreHeldOnlyOnceExtended)
     {
-        byte_ring<SMALL> ring;
+        SizedByteRing<SMALL> ring;
         const byte_buffer<SMALL> head = Bytes(0, 4);
         const byte_buffer<SMALL> tail = Bytes(8, 4);
         const byte_buffer<SMALL> middle = Bytes(4, 4);
@@ -63,7 +65,7 @@ namespace
 
     TEST(ByteRingPastTheEndTests, NeitherGoesPastTheCapacity)
     {
-        byte_ring<SMALL> ring;
+        SizedByteRing<SMALL> ring;
         const byte_buffer<SMALL> head = Bytes(0, 4);
         const byte_buffer<SMALL> rest = Bytes(4, 12);
         const byte_buffer<SMALL> more = Bytes(100, 10);
@@ -81,7 +83,7 @@ namespace
 
     TEST(ByteRingPastTheEndTests, BytesPutPastTheEndWrapAround)
     {
-        byte_ring<SMALL> ring;
+        SizedByteRing<SMALL> ring;
         const byte_buffer<SMALL> filler = Bytes(200, 12);
         const byte_buffer<SMALL> first = Bytes(0, 2);
         const byte_buffer<SMALL> second = Bytes(2, 8);
@@ -103,7 +105,7 @@ namespace
 
     TEST(ByteRingSealTests, ASealedRingAddsNothingAndStillGivesWhatItHolds)
     {
-        byte_ring<SMALL> ring;
+        SizedByteRing<SMALL> ring;
         const byte_buffer<SMALL> head = Bytes(0, 4);
         const byte_buffer<SMALL> more = Bytes(4, 4);
 
@@ -131,7 +133,7 @@ namespace
     TEST(ByteRingSealTests, AnOddCapacityWrapsWithoutLosingAByte)
     {
         constexpr size_t ODD = 7;
-        byte_ring<ODD> ring;
+        SizedByteRing<ODD> ring;
         uint8_t next_in = 0;
         uint8_t next_out = 0;
 

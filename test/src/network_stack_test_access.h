@@ -89,10 +89,7 @@ namespace minimaltcpip
         {
             using signals = completion_signals<network_stack::MAX_OWNERS>;
 
-            uint32_t &slot = stack.signals_.events_[index];
-            const uint32_t word = slot;
-
-            slot = word & ~signals::PAYLOAD_MASK;
+            const uint32_t word = stack.signals_.events_[index].fetch_and(~signals::PAYLOAD_MASK);
 
             return {.which_ = id_at(index, word >> signals::PAYLOAD_BITS), .events_ = completion_events(signals::payload_of(word))};
         }
@@ -136,6 +133,33 @@ namespace minimaltcpip
             }
 
             return agrees;
+        }
+
+        //  Those whose owners have closed them included.
+
+        static size_t connections(const network_stack &stack)
+        {
+            size_t count = 0;
+
+            stack.connections_.for_each([&count](control_block_id, const network_stack::tcp_connection_record &)
+                                        { count++; });
+
+            return count;
+        }
+
+        //  Whether a datagram sent earlier still waits for ARP.
+
+        static bool holds_datagrams(const network_stack &stack)
+        {
+            for (const ipv4_output::held_datagram &held : stack.output_.held_)
+            {
+                if (held.used_)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         static size_t time_wait_size(const network_stack &stack)

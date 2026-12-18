@@ -26,10 +26,10 @@ namespace
     {
         CHECK_EQUAL(2U, network_stack_test_access::MAX_UDP_SOCKETS);
         CHECK_EQUAL(1U, network_stack::MAX_BINDINGS);
-        CHECK_EQUAL(4096U, tcp_connection_block::SEND_BUFFER);
-        CHECK_EQUAL(4096U, tcp_connection_block::RECEIVE_BUFFER);
+        CHECK_EQUAL(4096U, network_stack_limits::TCP_SEND_BUFFER);
+        CHECK_EQUAL(4096U, network_stack_limits::TCP_RECEIVE_BUFFER);
         CHECK_EQUAL(1024U, network_stack_limits::MAX_TCP_READ);
-        CHECK_TRUE(network_stack_limits::TCP_TIME_WAIT == minstd::chrono::milliseconds(30000));
+        CHECK_TRUE(network_stack_limits::TCP_TIME_WAIT == minstd::chrono::milliseconds(110000));
 
         CHECK_TRUE(network_stack_limits::TCP_R2 == default_limits::TCP_R2);
         CHECK_EQUAL(default_limits::DNS_ATTEMPTS, network_stack_limits::DNS_ATTEMPTS);

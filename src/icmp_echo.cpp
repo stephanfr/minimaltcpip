@@ -70,9 +70,6 @@ namespace minimaltcpip
     {
         switch (failure)
         {
-        case send_failure::NO_ROUTE:
-            return settle(echo_state::NO_ROUTE);
-
         case send_failure::UNRESOLVED:
             return settle(echo_state::UNRESOLVED);
 

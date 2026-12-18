@@ -76,72 +76,37 @@ namespace minimaltcpip
 
     udp_socket::send_result udp_socket::send(const udp_endpoint &destination, byte_view payload, stack_time now)
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(send_udp_result_code::CLOSED);
-        }
-
-        return stack_->get().send_udp(id_, destination, payload, now);
+        return stack_ ? stack_->get().send_udp(id_, destination, payload, now) : send_result(minstd::unexpected(send_udp_result_code::CLOSED));
     }
 
     udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload, stack_time now)
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(send_udp_result_code::CLOSED);
-        }
-
-        return stack_->get().reply_udp(id_, request, payload, now);
+        return stack_ ? stack_->get().reply_udp(id_, request, payload, now) : send_result(minstd::unexpected(send_udp_result_code::CLOSED));
     }
 
     udp_socket::receive_result udp_socket::receive() noexcept
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(receive_udp_result_code::CLOSED);
-        }
-
-        return stack_->get().receive_udp(id_);
+        return stack_ ? stack_->get().receive_udp(id_) : receive_result(minstd::unexpected(receive_udp_result_code::CLOSED));
     }
 
     udp_socket::error_result udp_socket::take_error() noexcept
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(receive_udp_result_code::CLOSED);
-        }
-
-        return stack_->get().take_udp_error(id_);
+        return stack_ ? stack_->get().take_udp_error(id_) : error_result(minstd::unexpected(receive_udp_result_code::CLOSED));
     }
 
     tcp_connection::send_result tcp_connection::send(byte_view data) noexcept
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
-        }
-
-        return stack_->get().send_tcp_data(id_, data);
+        return stack_ ? stack_->get().send_tcp_data(id_, data) : send_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
     tcp_connection::receive_result tcp_connection::receive() noexcept
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
-        }
-
-        return stack_->get().receive_tcp(id_);
+        return stack_ ? stack_->get().receive_tcp(id_) : receive_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
     tcp_connection::shutdown_result tcp_connection::shutdown(stack_time now)
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
-        }
-
-        return stack_->get().shutdown_tcp(id_, now);
+        return stack_ ? stack_->get().shutdown_tcp(id_, now) : shutdown_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
     void tcp_connection::abort(stack_time now)
@@ -154,12 +119,7 @@ namespace minimaltcpip
 
     tcp_status tcp_connection::status() const
     {
-        if (!stack_)
-        {
-            return tcp_status();
-        }
-
-        return stack_->get().tcp_status_for(id_);
+        return stack_ ? stack_->get().tcp_status_for(id_) : tcp_status();
     }
 
     binding_progress binding::progress() const noexcept
@@ -174,91 +134,46 @@ namespace minimaltcpip
 
     tcp_connection::error_result tcp_connection::take_error()
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(tcp_connection_result_code::CLOSED);
-        }
-
-        return stack_->get().take_tcp_error(id_);
+        return stack_ ? stack_->get().take_tcp_error(id_) : error_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
     tcp_listener::accept_result tcp_listener::accept()
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(accept_tcp_result_code::CLOSED);
-        }
-
-        return stack_->get().accept_tcp(id_);
+        return stack_ ? stack_->get().accept_tcp(id_) : accept_result(minstd::unexpected(accept_tcp_result_code::CLOSED));
     }
 
     lookup_status lookup::status() const
     {
-        if (!stack_)
-        {
-            return lookup_status();
-        }
-
-        return stack_->get().lookup_status_for(id_);
+        return stack_ ? stack_->get().lookup_status_for(id_) : lookup_status();
     }
 
     echo_status echo::status() const
     {
-        if (!stack_)
-        {
-            return echo_status();
-        }
-
-        return stack_->get().echo_status_for(id_);
+        return stack_ ? stack_->get().echo_status_for(id_) : echo_status();
     }
 
     binding::configuration_result binding::configuration() const
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(binding_result_code::UNBOUND);
-        }
-
-        return stack_->get().configuration_for(id_);
+        return stack_ ? stack_->get().configuration_for(id_) : configuration_result(minstd::unexpected(binding_result_code::UNBOUND));
     }
 
     binding::address_status_result binding::address_status() const
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(binding_result_code::UNBOUND);
-        }
-
-        return stack_->get().address_status_for(id_);
+        return stack_ ? stack_->get().address_status_for(id_) : address_status_result(minstd::unexpected(binding_result_code::UNBOUND));
     }
 
     binding::dhcp_status_result binding::dhcp() const
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(binding_result_code::UNBOUND);
-        }
-
-        return stack_->get().dhcp_status_for(id_);
+        return stack_ ? stack_->get().dhcp_status_for(id_) : dhcp_status_result(minstd::unexpected(binding_result_code::UNBOUND));
     }
 
     binding::neighbours_result binding::neighbours() const
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(binding_result_code::UNBOUND);
-        }
-
-        return stack_->get().neighbours_for(id_);
+        return stack_ ? stack_->get().neighbours_for(id_) : neighbours_result(minstd::unexpected(binding_result_code::UNBOUND));
     }
 
     binding::begin_release_result binding::begin_release(stack_time now)
     {
-        if (!stack_)
-        {
-            return minstd::unexpected(binding_result_code::UNBOUND);
-        }
-
-        return stack_->get().begin_release_for(id_, now);
+        return stack_ ? stack_->get().begin_release_for(id_, now) : begin_release_result(minstd::unexpected(binding_result_code::UNBOUND));
     }
 } // namespace minimaltcpip

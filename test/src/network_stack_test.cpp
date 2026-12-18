@@ -704,12 +704,22 @@ namespace
     TEST(NetworkStackCompletionTests, AConflictFoundWhileProbingChangesTheAddress)
     {
         bound.reset();
+        take_completions(stack);
         bound.emplace(Started(stack.bind(nic, configuration, now)));
         stack.poll(stack.next_deadline());
         check_no_completions(stack);
 
         FeedClaim(now + 1500ms);
         check_only_completion(stack, bound->id(), completion_event::ADDRESS_CHANGED);
+    }
+
+    TEST(NetworkStackCompletionTests, ClosingABindingTellsWhoeverWatchesItById)
+    {
+        const control_block_id watched = bound->id();
+
+        bound.reset();
+        check_only_completion(stack, watched, completion_event::RELEASED);
+        CHECK_FALSE(stack.binding_progress_of(watched).bound_);
     }
 
     TEST(NetworkStackCompletionTests, ABindingsIdChangesWithEachUse)
@@ -731,34 +741,35 @@ namespace
         check_only_completion(stack, second, completion_event::ADDRESS_CHANGED);
     }
 
-    //  Gives out memory while 'allowed_', and counts what it gave and took back.
+    //  Gives out up to 'allowed_' allocations, and counts what it gave and took back.
 
     class CountingResource : public minstd::pmr::memory_resource
     {
     public:
-        bool allowed_ = true;
+        uint32_t allowed_ = UINT32_MAX;
         uint32_t given_ = 0;
         uint32_t returned_ = 0;
-        size_t size_ = 0;
+        size_t outstanding_ = 0;            //  bytes given and not returned
 
     private:
         void *do_allocate(size_t bytes, size_t alignment) override
         {
-            if (!allowed_)
+            if (given_ == allowed_)
             {
                 return nullptr;
             }
 
             given_++;
-            size_ = bytes;
+            outstanding_ += bytes;
 
             return memory_.allocate(bytes, alignment);
         }
 
         void do_deallocate(void *block, size_t bytes, size_t alignment) override
         {
-            CHECK_EQUAL(size_, bytes);
+            CHECK_TRUE(bytes <= outstanding_);
             returned_++;
+            outstanding_ -= bytes;
             memory_.deallocate(block, bytes, alignment);
         }
 
@@ -774,7 +785,7 @@ namespace
 
     static_assert(!minstd::is_constructible_v<network_stack> && !minstd::is_constructible_v<network_stack, const stack_key &>);
 
-    TEST(NetworkStackConfigurationTests, AStackIsOneAllocationThatItsOwnerReturns)
+    TEST(NetworkStackConfigurationTests, AStackIsTwoAllocationsThatItsOwnerReturns)
     {
         CountingResource resource;
 
@@ -783,7 +794,7 @@ namespace
 
             CHECK_TRUE(created.has_value());
             CHECK_TRUE(static_cast<bool>(*created));
-            CHECK_EQUAL(sizeof(network_stack), resource.size_);
+            CHECK_EQUAL(sizeof(network_stack) + (network_stack_limits::MAX_TCP_CONNECTIONS * (network_stack_limits::TCP_SEND_BUFFER + network_stack_limits::TCP_RECEIVE_BUFFER)), resource.outstanding_);
 
             //  Moving its owner leaves it where it is.
 
@@ -800,24 +811,93 @@ namespace
 
             (void)Checked(created_stack, nic, bound);
             CHECK_TRUE(created_stack.open_udp(udp_port(0)).has_value());
-            CHECK_EQUAL(1U, resource.given_);
+            CHECK_EQUAL(2U, resource.given_);
             CHECK_EQUAL(0U, resource.returned_);
         }
 
-        CHECK_EQUAL(1U, resource.given_);
-        CHECK_EQUAL(1U, resource.returned_);
+        CHECK_EQUAL(2U, resource.given_);
+        CHECK_EQUAL(2U, resource.returned_);
+        CHECK_EQUAL(0U, resource.outstanding_);
     }
+
+    //  With no memory for the buffers, or for the stack after them: what was given is returned.
 
     TEST(NetworkStackConfigurationTests, WithNoMemoryThereIsNoStack)
     {
+        for (const uint32_t allowed : {0U, 1U})
+        {
+            CountingResource resource;
+
+            resource.allowed_ = allowed;
+
+            const network_stack::create_result created = network_stack::create(resource, test_key());
+
+            CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::OUT_OF_MEMORY), static_cast<int>(created.result_code()));
+            CHECK_EQUAL(allowed, resource.given_);
+            CHECK_EQUAL(allowed, resource.returned_);
+        }
+    }
+
+    //  Every slot's connection, not only the first's: each takes as much to send as its buffer holds.
+
+    TEST(NetworkStackConfigurationTests, EachConnectionHasBuffersOfTheSizesGiven)
+    {
+        constexpr uint32_t CONNECTIONS = network_stack_limits::MAX_TCP_CONNECTIONS;
+        CountingResource resource;
+        network_stack::create_result created = network_stack::create(resource, test_key(), {.send_ = 5000, .receive_ = 70000});
+
+        CHECK_TRUE(created.has_value());
+
+        network_stack &sized = **created;
+
+        CHECK_EQUAL(5000U, sized.buffer_sizes().send_);
+        CHECK_EQUAL(70000U, sized.buffer_sizes().receive_);
+        CHECK_EQUAL(sizeof(network_stack) + (CONNECTIONS * 75000), resource.outstanding_);
+
+        network_stack::configuration configuration;
+
+        configuration.ip_address_ = HOST;
+        configuration.prefix_length_ = 24;
+
+        const binding bound = Started(sized.bind(nic, configuration, At(0)));
+        const stack_time now = Checked(sized, nic, bound);
+        static const minstd::array<uint8_t, 6000> data{};
+        minstd::array<minstd::optional<tcp_connection>, CONNECTIONS> connections;
+
+        for (minstd::optional<tcp_connection> &connection : connections)
+        {
+            connection.emplace(Started(sized.connect_tcp({.ip_address_ = PEER, .port_ = tcp_port(80)}, {}, now)));
+
+            const tcp_connection::send_result taken = connection->send(byte_view(data));
+
+            CHECK_TRUE(taken.has_value());
+            CHECK_EQUAL(5000U, *taken);
+        }
+    }
+
+    //  Refused before anything is allocated.
+
+    TEST(NetworkStackConfigurationTests, BufferSizesNoConnectionCouldUseAreRefused)
+    {
+        constexpr size_t LEAST_RECEIVE = 2 * network_stack_limits::MAX_TCP_READ;
+        const tcp_buffer_sizes refused[] = {{.send_ = 0, .receive_ = LEAST_RECEIVE},
+                                            {.send_ = 1, .receive_ = LEAST_RECEIVE - 1},
+                                            {.send_ = ring_indices::MAX_CAPACITY + 1, .receive_ = LEAST_RECEIVE},
+                                            {.send_ = 1, .receive_ = tcp_connection_block::MAX_RECEIVE_BUFFER + 1}};
+
+        for (const tcp_buffer_sizes &sizes : refused)
+        {
+            CountingResource resource;
+            const network_stack::create_result created = network_stack::create(resource, test_key(), sizes);
+
+            CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::BAD_BUFFER_SIZES), static_cast<int>(created.result_code()));
+            CHECK_EQUAL(0U, resource.given_);
+        }
+
         CountingResource resource;
 
-        resource.allowed_ = false;
-
-        const network_stack::create_result created = network_stack::create(resource, test_key());
-
-        CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::OUT_OF_MEMORY), static_cast<int>(created.result_code()));
-        CHECK_EQUAL(0U, resource.returned_);
+        CHECK_TRUE(network_stack::create(resource, test_key(), {.send_ = 1, .receive_ = LEAST_RECEIVE}).has_value());
+        CHECK_TRUE(network_stack::to_string(network_stack::create_result_code::BAD_BUFFER_SIZES) == minstd::string_view("bad TCP buffer sizes"));
     }
 
     //  As a caller built with other limits than the library would: nothing is allocated.
@@ -826,7 +906,7 @@ namespace
     {
         CountingResource resource;
 
-        const network_stack::create_result created = network_stack::create(resource, test_key(), network_stack_limits::SIGNATURE + 1);
+        const network_stack::create_result created = network_stack::create(resource, test_key(), {}, network_stack_limits::SIGNATURE + 1);
 
         CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::LIMITS_DIFFER), static_cast<int>(created.result_code()));
         CHECK_EQUAL(0U, resource.given_);

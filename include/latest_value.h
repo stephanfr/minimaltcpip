@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 #include <optional>
 
 namespace minimaltcpip
@@ -37,27 +38,27 @@ namespace minimaltcpip
         void put( const T &value ) noexcept
         {
             slots_[producers_] = value;
-            producers_ = __atomic_exchange_n(&shared_, producers_ | FRESH, __ATOMIC_SEQ_CST) & SLOT_MASK;
+            producers_ = shared_.exchange(producers_ | FRESH) & SLOT_MASK;
         }
 
         //  Only the producer sets FRESH, so once seen it stays until this exchange takes it.
 
         minstd::optional<T> take() noexcept
         {
-            if ((__atomic_load_n(&shared_, __ATOMIC_SEQ_CST) & FRESH) == 0)
+            if ((shared_.load() & FRESH) == 0)
             {
                 return minstd::nullopt;
             }
 
-            consumers_ = __atomic_exchange_n(&shared_, consumers_, __ATOMIC_SEQ_CST) & SLOT_MASK;
+            consumers_ = shared_.exchange(consumers_) & SLOT_MASK;
 
             return slots_[consumers_];
         }
 
     private:
-        minstd::array<T, 3>     slots_ = {};
-        uint32_t                producers_ = 0;
-        uint32_t                shared_ = 1;
-        uint32_t                consumers_ = 2;
+        minstd::array<T, 3>         slots_ = {};
+        uint32_t                    producers_ = 0;
+        minstd::atomic<uint32_t>    shared_{1};
+        uint32_t                    consumers_ = 2;
     };
 } // namespace minimaltcpip

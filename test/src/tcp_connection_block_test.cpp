@@ -11,6 +11,8 @@
 #include "tcp.h"
 #include "tcp_connection_block.h"
 
+#include "sized_buffers.h"
+
 #include <array>
 #include <initializer_list>
 #include <optional>
@@ -24,6 +26,9 @@ namespace
     using Ending = tcp_ending;
     using sent_segment = recording_sender::sent_segment;
     using Code = tcp_connection_result_code;
+
+    constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
+    constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
 
     //  A at HOST connects to B at PEER, with RFC 9293's sequence numbers.
 
@@ -49,7 +54,7 @@ namespace
 
     //  Bytes whose value is their position modulo 251, so a byte out of place shows.
 
-    template <size_t CAPACITY = tcp_connection_block::SEND_BUFFER>
+    template <size_t CAPACITY = SEND_BUFFER>
     byte_buffer<CAPACITY> Stream(size_t position, size_t length)
     {
         byte_buffer<CAPACITY> bytes;
@@ -97,7 +102,13 @@ namespace
     {
     public:
         explicit End(const tcp_connection_setup &setup)
-            : block_(setup),
+            : block_(setup, buffers_.regions()),
+              setup_(setup)
+        {
+        }
+
+        End(const tcp_connection_setup &setup, tcp_buffer_regions buffers)
+            : block_(setup, buffers),
               setup_(setup)
         {
         }
@@ -177,7 +188,7 @@ namespace
 
         tcp_connection_block::send_result Send(size_t position, size_t length, stack_time now = START)
         {
-            const byte_buffer<tcp_connection_block::SEND_BUFFER> bytes = Stream(position, length);
+            const byte_buffer<SEND_BUFFER> bytes = Stream(position, length);
 
             return Send(bytes.view(), now);
         }
@@ -208,6 +219,7 @@ namespace
         }
 
     private:
+        ConnectionBuffers<> buffers_;
         tcp_connection_block block_;
         tcp_connection_setup setup_;
         recording_sender sender_;
@@ -349,7 +361,7 @@ namespace
 
         CheckSegment(syn, 100, {.syn_ = true});
         CHECK_TRUE(syn.fields_.mss_ == MSS);
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, static_cast<size_t>(syn.fields_.window_));
+        CHECK_EQUAL(RECEIVE_BUFFER, static_cast<size_t>(syn.fields_.window_));
         CHECK_TRUE(syn.addresses_.source_ == HOST);
         CHECK_TRUE(syn.addresses_.destination_ == PEER);
         CHECK_EQUAL(A_PORT, syn.fields_.ports_.source_);
@@ -641,7 +653,7 @@ namespace
         const sent_segment &ack = DelayedAck(b);
 
         CheckSegment(ack, 301, {.ack_ = true}, 106);
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 5, static_cast<size_t>(ack.fields_.window_));
+        CHECK_EQUAL(RECEIVE_BUFFER - 5, static_cast<size_t>(ack.fields_.window_));
 
         //  An ACK that carries nothing isn't answered.
 
@@ -767,10 +779,10 @@ namespace
         OpenToAPeer(a, 0);
 
         CHECK_EQUAL(10000U, a.Send(0, 10000).value());
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER - 10000, a.Send(0, 10000).value());
+        CHECK_EQUAL(SEND_BUFFER - 10000, a.Send(0, 10000).value());
         CheckCode(Code::FULL, a.Send(0, 1).result_code());
         CHECK_EQUAL(0U, a.Send(byte_view()).value());
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.status().queued_);
+        CHECK_EQUAL(SEND_BUFFER, a.status().queued_);
         CHECK_TRUE(a.Quiet());
     }
 
@@ -851,7 +863,7 @@ namespace
     {
         Open(a, b);
 
-        const uint32_t window_end = 101 + tcp_connection_block::RECEIVE_BUFFER;
+        const uint32_t window_end = 101 + RECEIVE_BUFFER;
 
         //  An empty segment must start in the window or at its right edge, and isn't answered when it does.
 
@@ -891,14 +903,14 @@ namespace
     TEST(TcpDataTests, AFullBufferClosesTheWindowUntilARead)
     {
         Open(a, b);
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.Send(0, tcp_connection_block::SEND_BUFFER).value());
+        CHECK_EQUAL(SEND_BUFFER, a.Send(0, SEND_BUFFER).value());
         Transfer(a, b);
         CHECK_EQUAL(0U, a.status().queued_);
         CHECK_EQUAL(0U, b.sender().segments_[b.sender().segments_sent_ - 1].fields_.window_);
 
         //  With the window closed, only an empty segment at RCV.NXT is acceptable.
 
-        const tcp_sequence next = tcp_sequence(101 + tcp_connection_block::RECEIVE_BUFFER);
+        const tcp_sequence next = tcp_sequence(101 + RECEIVE_BUFFER);
 
         b.Receive({.sequence_ = next, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}});
         CHECK_TRUE(b.Quiet());
@@ -908,7 +920,7 @@ namespace
 
         b.ReceiveStream({.sequence_ = next, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 1);
         CheckSegment(b.Take(), 301, {.ack_ = true}, next.value());
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER, b.status().readable_);
 
         //  The read that opens it, by letting go of what the one before gave, tells A, as does one that doubles the window
         //      A knows of; the next doesn't need to.
@@ -995,7 +1007,7 @@ namespace
 
         //  Outside the window, it is dropped unanswered.
 
-        for (const uint32_t sequence : {100U, static_cast<uint32_t>(101 + tcp_connection_block::RECEIVE_BUFFER)})
+        for (const uint32_t sequence : {100U, static_cast<uint32_t>(101 + RECEIVE_BUFFER)})
         {
             check_step(b.Receive({.sequence_ = tcp_sequence(sequence), .control_ = {.rst_ = true}}), delivery::ACCEPTED, minstd::nullopt);
         }
@@ -1060,7 +1072,7 @@ namespace
         b.Receive({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}, .window_ = 1000});
         CHECK_TRUE(b.Quiet());
 
-        const uint32_t oldest = 301U - static_cast<uint32_t>(tcp_connection_block::RECEIVE_BUFFER);     //  before 0: sequence numbers wrap
+        const uint32_t oldest = 301U - static_cast<uint32_t>(RECEIVE_BUFFER);     //  before 0: sequence numbers wrap
         const stack_time next = START + network_stack_limits::TCP_CHALLENGE_ACK_INTERVAL;
 
         check_step(b.ReceiveStream({.sequence_ = tcp_sequence(101), .acknowledgment_ = tcp_sequence(302), .control_ = {.ack_ = true}}, 0, 10),
@@ -1321,7 +1333,7 @@ namespace
 
         //  After text the window cut off.
 
-        const size_t room = tcp_connection_block::RECEIVE_BUFFER - 10;
+        const size_t room = RECEIVE_BUFFER - 10;
 
         CHECK_EQUAL(room, a.Send(0, room).value());
         Transfer(a, b);
@@ -1488,7 +1500,7 @@ namespace
         CHECK_TRUE(entry.endpoints_ == a.status().endpoints_);
         CHECK_EQUAL(112U, entry.snd_nxt_.value());
         CHECK_EQUAL(302U, entry.rcv_nxt_.value());
-        CHECK_TRUE(entry.ends_ == later + network_stack_limits::TCP_TIME_WAIT);
+        CHECK_TRUE(entry.expires_ == later + network_stack_limits::TCP_TIME_WAIT);
     }
 
     TEST(TcpClosingTests, AbortSendsARstOnlyWhereThePeerExpectsOne)
@@ -1837,7 +1849,7 @@ namespace
         End b(jumbo_b);
 
         Open(a, b);
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.Send(0, tcp_connection_block::SEND_BUFFER).value());
+        CHECK_EQUAL(SEND_BUFFER, a.Send(0, SEND_BUFFER).value());
         Transfer(a, b);
 
         for (int read = 0; read < 4; read++)
@@ -1848,20 +1860,20 @@ namespace
 
         //  A segment the peer sends now still sees a closed window, and its text isn't taken though there is room.
 
-        const tcp_sequence next = tcp_sequence(101 + tcp_connection_block::RECEIVE_BUFFER);
+        const tcp_sequence next = tcp_sequence(101 + RECEIVE_BUFFER);
 
         b.Receive({.sequence_ = next + 1, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}});
         CHECK_EQUAL(0U, b.Take().fields_.window_);
         b.ReceiveStream({.sequence_ = next, .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}}, 0, 100);
         CheckSegment(b.Take(), 301, {.ack_ = true}, next.value());
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 4 * network_stack_limits::MAX_TCP_READ, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER - 4 * network_stack_limits::MAX_TCP_READ, b.status().readable_);
 
         CHECK_EQUAL(network_stack_limits::MAX_TCP_READ, b.Read().value().length());
 
         const sent_segment &update = b.Take();
 
         CheckSegment(update, 301, {.ack_ = true}, next.value());
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER / 2, static_cast<size_t>(update.fields_.window_));
+        CHECK_EQUAL(RECEIVE_BUFFER / 2, static_cast<size_t>(update.fields_.window_));
     }
 
     TEST(TcpReceiveWindowTests, TheRightEdgeOfTheWindowStaysPutAsTextArrives)
@@ -1871,7 +1883,7 @@ namespace
 
         Open(a, b);
 
-        const uint32_t right_edge = 101 + tcp_connection_block::RECEIVE_BUFFER;
+        const uint32_t right_edge = 101 + RECEIVE_BUFFER;
 
         for (size_t position = 0; position < 4 * MSS; position += MSS)
         {
@@ -2140,7 +2152,7 @@ namespace
 
     TEST(TcpDelayedAckTests, AFinPastTheWindowIsNotKept)
     {
-        constexpr uint32_t WINDOW = tcp_connection_block::RECEIVE_BUFFER;
+        constexpr uint32_t WINDOW = RECEIVE_BUFFER;
 
         //  The last byte before the FIN doesn't fit, so when what does arrives, the FIN is still to come.
 
@@ -2178,7 +2190,7 @@ namespace
 
         const sent_segment &ack = b.Take();
 
-        CheckSegment(ack, 301, {.ack_ = true}, 101 + static_cast<uint32_t>(tcp_connection_block::RECEIVE_BUFFER));
+        CheckSegment(ack, 301, {.ack_ = true}, 101 + static_cast<uint32_t>(RECEIVE_BUFFER));
         CHECK_EQUAL(0U, ack.fields_.window_);
     }
 
@@ -2381,18 +2393,18 @@ namespace
     TEST(TcpZeroWindowTests, AClosedWindowStillTakesAnAckAndARst)
     {
         Open(a, b);
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.Send(0, tcp_connection_block::SEND_BUFFER).value());
+        CHECK_EQUAL(SEND_BUFFER, a.Send(0, SEND_BUFFER).value());
         Transfer(a, b);
         CHECK_EQUAL(10U, b.Send(0, 10).value());
         b.Take();
 
         //  At RCV.NXT, its ACK counts and it is answered, though its text can't be taken.
 
-        const tcp_sequence next = tcp_sequence(101 + tcp_connection_block::RECEIVE_BUFFER);
+        const tcp_sequence next = tcp_sequence(101 + RECEIVE_BUFFER);
 
         b.ReceiveStream({.sequence_ = next, .acknowledgment_ = tcp_sequence(311), .control_ = {.ack_ = true}, .window_ = 10000}, 0, 10);
         CHECK_EQUAL(0U, b.status().queued_);
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER, b.status().readable_);
         CheckSegment(b.Take(), 311, {.ack_ = true}, next.value());
         CHECK_TRUE(b.Quiet());
 
@@ -2482,14 +2494,14 @@ namespace
 
     TEST(TcpUrgentTests, AClosedWindowStillTakesTheUrgentPointer)
     {
-        CHECK_EQUAL(tcp_connection_block::SEND_BUFFER, a.Send(0, tcp_connection_block::SEND_BUFFER).value());
+        CHECK_EQUAL(SEND_BUFFER, a.Send(0, SEND_BUFFER).value());
         Transfer(a, b);
 
-        const uint32_t next = 101 + static_cast<uint32_t>(tcp_connection_block::RECEIVE_BUFFER);
+        const uint32_t next = 101 + static_cast<uint32_t>(RECEIVE_BUFFER);
 
         Urgent(next, 10, 5);
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER + 5, b.status().urgent_);
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER + 5, b.status().urgent_);
+        CHECK_EQUAL(RECEIVE_BUFFER, b.status().readable_);
     }
 
     TEST(TcpUrgentTests, UrgentDataAfterThePeersFinIsIgnored)
@@ -2505,7 +2517,7 @@ namespace
 
     TEST_BASE(PeerTest)
     {
-        static constexpr uint16_t WINDOW = tcp_connection_block::RECEIVE_BUFFER;
+        static constexpr uint16_t WINDOW = RECEIVE_BUFFER;
 
         End a;
 
@@ -2830,7 +2842,7 @@ namespace
         CheckWindow(2 * MSS, 2 * MSS);
     }
 
-    TEST(TcpCongestionWindowTests, AFinPresumedLostGoesAgainAfterTheData)
+    TEST(TcpCongestionWindowTests, AFinPresumedLostGoesAgainWithTheLastData)
     {
         CHECK_EQUAL(2 * MSS, a.Send(0, 2 * MSS).value());
         CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
@@ -2844,10 +2856,24 @@ namespace
         CHECK_TRUE(a.Quiet());
 
         Answer(1561, expired);
-        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true}, 301);
-        CheckSegment(a.Take(), 3021, {.ack_ = true, .fin_ = true}, 301);
+        CheckSegment(a.Take(), 1561, {.ack_ = true, .psh_ = true, .fin_ = true}, 301);
         CHECK_TRUE(a.Quiet());
         Answer(3022, expired);
+        CheckState(a, State::FIN_WAIT_2);
+    }
+
+    TEST(TcpCongestionWindowTests, ATimeoutSendsTheLastDataAndTheFinTogether)
+    {
+        CHECK_EQUAL(100U, a.Send(0, 100).value());
+        CHECK_TRUE(a.block().shutdown(START, a.sender()).has_value());
+        CheckSegment(a.Take(), 101, {.ack_ = true, .psh_ = true}, 301);
+        CheckSegment(a.Take(), 201, {.ack_ = true, .fin_ = true}, 301);
+
+        const stack_time expired = TimeOut();
+
+        CheckSegment(a.Take(), 101, {.ack_ = true, .psh_ = true, .fin_ = true}, 301);
+        CHECK_TRUE(a.Quiet());
+        Answer(202, expired);
         CheckState(a, State::FIN_WAIT_2);
     }
 
@@ -3117,7 +3143,7 @@ namespace
 
             for (const minstd::array<uint32_t, 2> &range : ranges)
             {
-                fields.sack_.append({.begin_ = tcp_sequence(Segment(range[0])), .end_ = tcp_sequence(Segment(range[1]))});
+                fields.sack_.push_back({.begin_ = tcp_sequence(Segment(range[0])), .end_ = tcp_sequence(Segment(range[1]))});
             }
 
             return a.Receive(fields, byte_view(), now);
@@ -3127,7 +3153,7 @@ namespace
         {
             tcp_sack_blocks blocks;
 
-            blocks.append(range);
+            blocks.push_back(range);
 
             return blocks;
         }
@@ -3200,7 +3226,7 @@ namespace
 
         const sent_segment &syn = a.Take();
 
-        CHECK_EQUAL(tcp_window_shift_for(tcp_connection_block::RECEIVE_BUFFER), *syn.fields_.window_shift_);
+        CHECK_EQUAL(tcp_window_shift_for(RECEIVE_BUFFER), *syn.fields_.window_shift_);
         CHECK_TRUE(syn.fields_.sack_permitted_);
 
         for (const bool scaling : {false, true})
@@ -3216,6 +3242,35 @@ namespace
                 CHECK_EQUAL(sack, answer.fields_.sack_permitted_);
             }
         }
+    }
+
+    //  The sizes are the buffers': the window it offers, the shift that offers all of it, and what it takes to send.
+
+    TEST(TcpOptionTests, AConnectionOffersAndQueuesWhatItsOwnBuffersHold)
+    {
+        constexpr size_t SEND = 5000;
+        constexpr size_t RECEIVE = 200000;
+        static ConnectionBuffers<SEND, RECEIVE> buffers;
+        End sized(A_SETUP, buffers.regions());
+        End peer(B_SETUP);
+
+        sized.block().connect(START, sized.sender());
+
+        const sent_segment &syn = sized.Take();
+
+        CHECK_EQUAL(2, *syn.fields_.window_shift_);
+        CHECK_EQUAL(UINT16_MAX, syn.fields_.window_);
+
+        check_step(peer.Accept(syn), delivery::ACCEPTED, minstd::nullopt);
+        Deliver(peer, sized);
+        CheckState(sized, State::ESTABLISHED);
+
+        const sent_segment &ack = sized.Take();
+
+        CHECK_EQUAL(RECEIVE >> 2, ack.fields_.window_);
+        (void)peer.Receive(ack);
+        CHECK_EQUAL(SEND, sized.Send(0, SEND + 1000).value());
+        CHECK_EQUAL(SEND, sized.status().queued_);
     }
 
     //  The window in a SYN is never scaled, and a shift over 14 is 14 (RFC 7323 2.2, 2.3).
@@ -3554,7 +3609,7 @@ namespace
 
     TEST(TcpOutOfOrderTests, TextPastAGapIsCutOffAtTheWindow)
     {
-        const uint32_t window_end = 101 + tcp_connection_block::RECEIVE_BUFFER;
+        const uint32_t window_end = 101 + RECEIVE_BUFFER;
 
         Text(window_end - 10, 20);
         CheckSegment(b.Take(), 301, {.ack_ = true}, 101);
@@ -3568,9 +3623,9 @@ namespace
             CheckSegment(b.Take(), 301, {.ack_ = true}, (next == window_end - 10) ? window_end : next);
         }
 
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER, b.status().readable_);
         CHECK_TRUE(b.Quiet());
-        CheckRead(b, 0, tcp_connection_block::RECEIVE_BUFFER);
+        CheckRead(b, 0, RECEIVE_BUFFER);
     }
 
     TEST(TcpOutOfOrderTests, TextPastAGapIsCutOffAtTheWindowOfferedNotTheBuffer)
@@ -3580,7 +3635,7 @@ namespace
         Text(101, 500);
         CheckRead(b, 0, 500);
 
-        const uint32_t window_end = 601 + tcp_connection_block::RECEIVE_BUFFER - 500;
+        const uint32_t window_end = 601 + RECEIVE_BUFFER - 500;
 
         Text(window_end - 500, 1000);
         CheckSegment(b.Take(), 301, {.ack_ = true}, 601);
@@ -3594,7 +3649,7 @@ namespace
             CheckSegment(b.Take(), 301, {.ack_ = true}, (next == window_end - 500) ? window_end : next);
         }
 
-        CHECK_EQUAL(tcp_connection_block::RECEIVE_BUFFER - 500, b.status().readable_);
+        CHECK_EQUAL(RECEIVE_BUFFER - 500, b.status().readable_);
     }
 
 #pragma GCC diagnostic push
@@ -3804,6 +3859,103 @@ namespace
         CHECK_TRUE(a.block().next_deadline() == acknowledged + milliseconds(1000));
     }
 
+    TEST(TcpPathMtuTests, ARecoveryThatEndsWhileDataGoesAgainLeavesTwoSegmentsWindow)
+    {
+        constexpr uint16_t SMALL_MSS = MSS / 2;
+        constexpr uint32_t IN_FLIGHT = 10 * MSS;
+        const auto acknowledge = [](uint32_t number) -> tcp_segment_fields
+        { return {.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(number), .control_ = {.ack_ = true}, .window_ = UINT16_MAX}; };
+
+        //  More duplicates let more of it go again before the ACK of everything, which then is past where that got to.
+
+        for (uint32_t duplicates = 3; duplicates < 10; duplicates++)
+        {
+            End sender{A_SETUP};
+
+            OpenToAPeer(sender, UINT16_MAX);
+            CHECK_EQUAL(IN_FLIGHT, sender.Send(0, IN_FLIGHT).value());
+
+            for (uint32_t i = 0; i < duplicates; i++)
+            {
+                sender.Receive(acknowledge(101));
+
+                if (i == 2)
+                {
+                    sender.block().path_mss_fell(SMALL_MSS, START, sender.sender());
+                }
+            }
+
+            sender.Receive(acknowledge(101 + IN_FLIGHT));
+            CHECK_EQUAL(2U * SMALL_MSS, sender.status().congestion_window_);
+
+            while (!sender.Quiet())
+            {
+                (void)sender.Take();
+            }
+
+            CHECK_EQUAL(2U * SMALL_MSS, sender.Send(IN_FLIGHT, 2 * SMALL_MSS).value());
+            CHECK_EQUAL(SMALL_MSS, sender.Take().payload_.length());
+            CHECK_EQUAL(SMALL_MSS, sender.Take().payload_.length());
+        }
+    }
+
+    TEST(TcpPathMtuTests, AClosedConnectionSendsNothingAgain)
+    {
+        CHECK_EQUAL(2U * MSS, a.Send(0, 2 * MSS).value());
+
+        while (!a.Quiet())
+        {
+            (void)a.Take();
+        }
+
+        a.Receive({.sequence_ = tcp_sequence(301), .control_ = {.rst_ = true}});
+        CheckState(a, State::CLOSED, Ending::RESET);
+
+        a.block().path_mss_fell(1000, START, a.sender());
+        CHECK_TRUE(a.Quiet());
+    }
+
+    TEST(TcpBusyInterfaceTests, AWriteFoundAfterTheEndSendsNothing)
+    {
+        End sender{A_SETUP};
+
+        OpenToAPeer(sender, UINT16_MAX);
+        CHECK_EQUAL(8U * MSS, sender.Send(0, 8 * MSS).value());
+        (void)sender.block().on_deadline(sender.block().next_deadline(), sender.sender());
+
+        //  The interface is full, so some of what the RTO presumed lost still waits to go again.
+
+        sender.sender().result_ = control_block_sender::send_result_code::BUSY;
+        sender.Receive({.sequence_ = tcp_sequence(301), .acknowledgment_ = tcp_sequence(101 + MSS), .control_ = {.ack_ = true}, .window_ = UINT16_MAX});
+        sender.sender().result_ = control_block_sender::send_result_code::SUCCESS;
+
+        while (!sender.Quiet())
+        {
+            (void)sender.Take();
+        }
+
+        const byte_buffer<MSS> more = Stream<MSS>(8 * MSS, MSS);
+
+        CHECK_EQUAL(MSS, sender.block().write(more.view()).value());
+        sender.Receive({.sequence_ = tcp_sequence(301), .control_ = {.rst_ = true}});
+        CheckState(sender, State::CLOSED, Ending::RESET);
+
+        sender.block().send_written(START, sender.sender());
+        CHECK_TRUE(sender.Quiet());
+    }
+
+    TEST(TcpFastRecoveryTests, PartialAcksNeverLeaveTheWindowUnderASegment)
+    {
+        FastRetransmitted();
+
+        //  The first takes the window down to a segment, and the second would take it lower.
+
+        Answer(11781);
+        CheckWindow(MSS, HALF_OF_FIVE);
+        Answer(11881);
+        CheckWindow(MSS, HALF_OF_FIVE);
+    }
+
     TEST(TcpRfc5961Tests, AnswersToEmptySegmentsOutOfTheWindowAreRateLimited)
     {
         const tcp_segment_fields old = {.sequence_ = tcp_sequence(50), .acknowledgment_ = tcp_sequence(301), .control_ = {.ack_ = true}};
@@ -3848,7 +4000,7 @@ namespace
 
         //  The congestion window must not be what limits them.
 
-        while ((a.status().congestion_window_ < tcp_connection_block::RECEIVE_BUFFER) || (b.status().congestion_window_ < tcp_connection_block::RECEIVE_BUFFER))
+        while ((a.status().congestion_window_ < RECEIVE_BUFFER) || (b.status().congestion_window_ < RECEIVE_BUFFER))
         {
             a.Send(0, WINDOW);
             Transfer(a, b);
@@ -3955,7 +4107,8 @@ namespace
     {
         constexpr uint16_t WINDOW = 700;
 
-        static tcp_connection_block block(NoDelay(A_SETUP));
+        static ConnectionBuffers<> buffers;
+        static tcp_connection_block block(NoDelay(A_SETUP), buffers.regions());
         WindowChecker sender;
         uint32_t done = 0;
 

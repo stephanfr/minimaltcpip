@@ -122,7 +122,7 @@ namespace
         struct report
         {
             control_block_id owner_;
-            send_failure failure_ = send_failure::NO_ROUTE;
+            send_failure failure_ = send_failure::NOT_SENT;
         };
 
         void on_send_failed(control_block_id owner, send_failure failure) override

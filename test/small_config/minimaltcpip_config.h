@@ -27,7 +27,7 @@ namespace minimaltcpip
         static constexpr size_t   TCP_SEND_BUFFER = 4096;
         static constexpr size_t   TCP_RECEIVE_BUFFER = 4096;
         static constexpr uint32_t TCP_TIME_WAIT_ENTRIES = 4;
-        static constexpr milliseconds TCP_TIME_WAIT{30000};
+        static constexpr milliseconds TCP_TIME_WAIT{110000};
         static constexpr uint32_t DNS_CACHE_ENTRIES = 4;
     };
 } // namespace minimaltcpip

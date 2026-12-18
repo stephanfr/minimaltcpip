@@ -4,6 +4,8 @@
 
 #include "dhcp.h"
 
+#include <algorithm>
+
 #include "net_bytes.h"
 
 namespace minimaltcpip
@@ -70,6 +72,104 @@ namespace minimaltcpip
         {
             return (list.length() % 4 == 0) ? number_in(list.first(4)) : minstd::nullopt;
         }
+
+        minstd::optional<uint32_t> first_of( const minstd::optional<uint32_t>      &earlier,
+                                             const minstd::optional<uint32_t>      &later )
+        {
+            return earlier ? earlier : later;
+        }
+
+        //  The first instance of each option that is the right length counts.
+
+        struct received_options
+        {
+            void take( dhcp_option      option,
+                       byte_view        value ) noexcept
+            {
+                switch (option)
+                {
+                    case dhcp_option::OPTION_MESSAGE_TYPE:
+                        if ((value.length() == 1) && (type_ == dhcp_message::message_type::NONE) && (value[0] >= 1) && (value[0] <= 8))
+                        {
+                            type_ = static_cast<dhcp_message::message_type>(value[0]);
+                        }
+                        break;
+
+                    case dhcp_option::OPTION_SUBNET_MASK:
+                        mask_ = first_of(mask_, number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_ROUTER:
+                        router_ = first_of(router_, first_number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_DNS_SERVER:
+                        dns_server_ = first_of(dns_server_, first_number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_SERVER_IDENTIFIER:
+                        server_ = first_of(server_, number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_REQUESTED_ADDRESS:
+                        requested_ = first_of(requested_, number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_LEASE_TIME:
+                        lease_ = first_of(lease_, number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_RENEWAL_TIME:
+                        renewal_ = first_of(renewal_, number_in(value));
+                        break;
+
+                    case dhcp_option::OPTION_REBINDING_TIME:
+                        rebinding_ = first_of(rebinding_, number_in(value));
+                        break;
+
+                    default:
+                        break;
+                }
+            }
+
+            dhcp_message::message_type type_ = dhcp_message::message_type::NONE;
+            minstd::optional<uint32_t> mask_;
+            minstd::optional<uint32_t> router_;
+            minstd::optional<uint32_t> dns_server_;
+            minstd::optional<uint32_t> server_;
+            minstd::optional<uint32_t> requested_;
+            minstd::optional<uint32_t> lease_;
+            minstd::optional<uint32_t> renewal_;
+            minstd::optional<uint32_t> rebinding_;
+        };
+
+        struct lease_times
+        {
+            stack_time renew_ = NO_DEADLINE;
+            stack_time rebind_ = NO_DEADLINE;
+            stack_time expires_ = NO_DEADLINE;
+        };
+
+        lease_times times_of( const dhcp_message        &message,
+                              stack_time                acquired )
+        {
+            if (message.lease_seconds_ == dhcp_message::INFINITE_LEASE)
+            {
+                return lease_times();
+            }
+
+            const milliseconds length = seconds(message.lease_seconds_);
+            const milliseconds renew = seconds(message.renewal_seconds_);
+            const milliseconds rebind = seconds(message.rebinding_seconds_);
+
+            //  The defaults are RFC 2131's: half the lease, and seven eighths.
+
+            const bool usable = (renew != milliseconds(0)) && (rebind != milliseconds(0)) && (renew < rebind) && (rebind <= length);
+
+            return {.renew_ = acquired + (usable ? renew : length / 2),
+                    .rebind_ = acquired + (usable ? rebind : length * 7 / 8),
+                    .expires_ = acquired + length};
+        }
     } // namespace
 
     dhcp_message::parse_result dhcp_message::parse(byte_view data) noexcept
@@ -101,16 +201,7 @@ namespace minimaltcpip
         message.your_address_ = ipv4_address(data.be32(16));
         message.client_hardware_ = mac_address(data.subview(CHADDR_OFFSET));
 
-        //  The first instance of each option that is the right length counts.
-
-        minstd::optional<uint32_t> mask;
-        minstd::optional<uint32_t> router;
-        minstd::optional<uint32_t> dns_server;
-        minstd::optional<uint32_t> server;
-        minstd::optional<uint32_t> requested;
-        minstd::optional<uint32_t> lease;
-        minstd::optional<uint32_t> renewal;
-        minstd::optional<uint32_t> rebinding;
+        received_options options;
 
         for (size_t offset = MIN_SIZE; offset < length;)
         {
@@ -133,69 +224,25 @@ namespace minimaltcpip
             }
 
             const uint8_t option_length = data[offset + 1];
-            const byte_view value = data.subview(offset + 2, option_length);
 
-            switch (option)
-            {
-                case dhcp_option::OPTION_MESSAGE_TYPE:
-                    if ((option_length == 1) && (message.type_ == dhcp_message::message_type::NONE) && (value[0] >= 1) && (value[0] <= 8))
-                    {
-                        message.type_ = static_cast<dhcp_message::message_type>(value[0]);
-                    }
-                    break;
-
-                case dhcp_option::OPTION_SUBNET_MASK:
-                    mask = mask ? mask : number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_ROUTER:
-                    router = router ? router : first_number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_DNS_SERVER:
-                    dns_server = dns_server ? dns_server : first_number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_SERVER_IDENTIFIER:
-                    server = server ? server : number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_REQUESTED_ADDRESS:
-                    requested = requested ? requested : number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_LEASE_TIME:
-                    lease = lease ? lease : number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_RENEWAL_TIME:
-                    renewal = renewal ? renewal : number_in(value);
-                    break;
-
-                case dhcp_option::OPTION_REBINDING_TIME:
-                    rebinding = rebinding ? rebinding : number_in(value);
-                    break;
-
-                default:
-                    break;
-            }
-
+            options.take(option, data.subview(offset + 2, option_length));
             offset += 2 + option_length;
         }
 
-        if (message.type_ == message_type::NONE)
+        if (options.type_ == message_type::NONE)
         {
             return minstd::unexpected(parse_result_code::NO_MESSAGE_TYPE);
         }
 
-        message.subnet_mask_ = ipv4_address(mask.value_or(0U));
-        message.router_ip_address_ = ipv4_address(router.value_or(0U));
-        message.dns_server_ip_address_ = ipv4_address(dns_server.value_or(0U));
-        message.server_identifier_ = ipv4_address(server.value_or(0U));
-        message.requested_ip_address_ = ipv4_address(requested.value_or(0U));
-        message.lease_seconds_ = lease.value_or(0U);
-        message.renewal_seconds_ = renewal.value_or(0U);
-        message.rebinding_seconds_ = rebinding.value_or(0U);
+        message.type_ = options.type_;
+        message.subnet_mask_ = ipv4_address(options.mask_.value_or(0U));
+        message.router_ip_address_ = ipv4_address(options.router_.value_or(0U));
+        message.dns_server_ip_address_ = ipv4_address(options.dns_server_.value_or(0U));
+        message.server_identifier_ = ipv4_address(options.server_.value_or(0U));
+        message.requested_ip_address_ = ipv4_address(options.requested_.value_or(0U));
+        message.lease_seconds_ = options.lease_.value_or(0U);
+        message.renewal_seconds_ = options.renewal_.value_or(0U);
+        message.rebinding_seconds_ = options.rebinding_.value_or(0U);
 
         return message;
     }
@@ -347,7 +394,7 @@ namespace minimaltcpip
     {
         const int64_t elapsed = (now > began_) ? minstd::chrono::duration_cast<seconds>(now - began_).count() : 0;
 
-        return (elapsed < 0xFFFF) ? static_cast<uint16_t>(elapsed) : 0xFFFF;
+        return static_cast<uint16_t>(minstd::min<int64_t>(elapsed, UINT16_MAX));
     }
 
     //  RFC 2131's exponential backoff, randomised by up to a second either way.
@@ -357,7 +404,7 @@ namespace minimaltcpip
         const milliseconds jitter(static_cast<int64_t>(random() % static_cast<uint64_t>(2 * RETRY_JITTER.count() + 1)));
 
         deadline_ = now + retry_interval_ + jitter - RETRY_JITTER;
-        retry_interval_ = (retry_interval_ * 2 < MAX_RETRY) ? retry_interval_ * 2 : MAX_RETRY;
+        retry_interval_ = minstd::min(retry_interval_ * 2, MAX_RETRY);
     }
 
     void dhcp_client::send(const outgoing_message &outgoing, const ipv4_endpoints &endpoints, dhcp_sender &sender)
@@ -381,13 +428,9 @@ namespace minimaltcpip
     {
         mac_address_ = hardware;
         random_ = random;
-        lease_ = lease();
-        candidate_ = lease();
-        claim_.stop();
-        checking_.stop();
+        drop_leases();
         statistics_ = statistics();
         recent_conflicts_ = 0;
-        suspended_ = lease();
 
         begin_selecting(now, sender);
     }
@@ -408,13 +451,18 @@ namespace minimaltcpip
     void dhcp_client::stop()
     {
         state_ = client_state::STOPPED;
-        lease_ = lease();
-        candidate_ = lease();
-        claim_.stop();
-        checking_.stop();
+        drop_leases();
         deadline_ = NO_DEADLINE;
         recent_conflicts_ = 0;
+    }
+
+    void dhcp_client::drop_leases()
+    {
+        lease_ = lease();
+        candidate_ = lease();
         suspended_ = lease();
+        claim_.stop();
+        checking_.stop();
     }
 
     stack_time dhcp_client::next_deadline() const noexcept
@@ -424,12 +472,7 @@ namespace minimaltcpip
             return NO_DEADLINE;
         }
 
-        stack_time next = deadline_;
-
-        next = (claim_.next_deadline() < next) ? claim_.next_deadline() : next;
-        next = (checking_.next_deadline() < next) ? checking_.next_deadline() : next;
-
-        return next;
+        return minstd::min(deadline_, minstd::min(claim_.next_deadline(), checking_.next_deadline()));
     }
 
     //  SELECTING with a fresh transaction, before its first DISCOVER is sent.
@@ -492,7 +535,7 @@ namespace minimaltcpip
     {
         const ipv4_address address = message.your_address_;
 
-        if (!address.is_assignable_host() || (message.lease_seconds_ == 0))
+        if ((message.type_ != dhcp_message::message_type::ACK) || !address.is_assignable_host() || (message.lease_seconds_ == 0))
         {
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
@@ -502,7 +545,7 @@ namespace minimaltcpip
         const lease &held = (state_ == client_state::REBOOTING) ? suspended_ : lease_;
         const lease previous = (held.ip_address_ == address) ? held : lease();
 
-        uint32_t prefix = message.subnet_mask_.is_unspecified() ? 0 : prefix_length_of(message.subnet_mask_);
+        uint32_t prefix = prefix_length_of(message.subnet_mask_);
 
         if (prefix == 0)
         {
@@ -525,36 +568,16 @@ namespace minimaltcpip
                                        : previous.dns_server_ip_address_.is_another_host_from(address, prefix) ? previous.dns_server_ip_address_
                                                                                                                : ipv4_address();
         lease.server_ = !message.server_identifier_.is_unspecified() ? message.server_identifier_
-                       : (state_ == client_state::REQUESTING)          ? offer_server_ip_address_
-                       : (state_ == client_state::REBOOTING)           ? suspended_.server_
-                                                                : lease_.server_;
+                        : (state_ == client_state::REQUESTING)       ? offer_server_ip_address_
+                                                                     : held.server_;
         lease.lease_seconds_ = message.lease_seconds_;
+
+        const lease_times times = times_of(message, request_sent_);
+
         lease.acquired_ = request_sent_;
-
-        if (message.lease_seconds_ == dhcp_message::INFINITE_LEASE)
-        {
-            lease.renew_ = NO_DEADLINE;
-            lease.rebind_ = NO_DEADLINE;
-            lease.expires_ = NO_DEADLINE;
-        }
-        else
-        {
-            const milliseconds length = seconds(message.lease_seconds_);
-            milliseconds renew = seconds(message.renewal_seconds_);
-            milliseconds rebind = seconds(message.rebinding_seconds_);
-
-            //  The defaults are RFC 2131's: half the lease, and seven eighths.
-
-            if ((renew == milliseconds(0)) || (rebind == milliseconds(0)) || (renew >= rebind) || (rebind > length))
-            {
-                renew = length / 2;
-                rebind = length * 7 / 8;
-            }
-
-            lease.renew_ = request_sent_ + renew;
-            lease.rebind_ = request_sent_ + rebind;
-            lease.expires_ = request_sent_ + length;
-        }
+        lease.renew_ = times.renew_;
+        lease.rebind_ = times.rebind_;
+        lease.expires_ = times.expires_;
 
         return lease;
     }
@@ -625,11 +648,7 @@ namespace minimaltcpip
         statistics_.declines_++;
         recent_conflicts_++;
 
-        lease_ = lease();
-        candidate_ = lease();
-        claim_.stop();
-        checking_.stop();
-        suspended_ = lease();
+        drop_leases();
 
         const stack_time restart = now + ((recent_conflicts_ >= MAX_CONFLICTS) ? RATE_LIMIT_INTERVAL : DECLINE_WAIT);
 
@@ -666,106 +685,138 @@ namespace minimaltcpip
             return event::NONE;
         }
 
-        if ((message.op_ != dhcp_message::BOOTREPLY) || (message.xid_ != xid_) || (message.client_hardware_ != mac_address_) ||
-            (state_ == client_state::CHECKING) || (state_ == client_state::BOUND))
+        if ((message.op_ != dhcp_message::BOOTREPLY) || (message.xid_ != xid_) || (message.client_hardware_ != mac_address_))
         {
-            statistics_.ignored_++;
-            return event::NONE;
+            return ignore();
         }
-
-        const bool from_offer_server = message.server_identifier_.is_unspecified() || (message.server_identifier_ == offer_server_ip_address_);
 
         switch (state_)
         {
         case client_state::SELECTING:
-            if ((message.type_ == dhcp_message::message_type::OFFER) && message.your_address_.is_assignable_host() && !message.server_identifier_.is_unspecified() &&
-                ((message.lease_seconds_ == 0) || !is_too_short_to_check(message.lease_seconds_)))
-            {
-                statistics_.offers_++;
-                offered_ip_address_ = message.your_address_;
-                offer_server_ip_address_ = message.server_identifier_;
-                state_ = client_state::REQUESTING;
-                requests_sent_ = 0;
-                retry_interval_ = FIRST_RETRY;
-                request_sent_ = now;
-                send_request(now, sender);
-                return event::NONE;
-            }
-            break;
+            return input_selecting(message, now, sender);
 
         case client_state::REQUESTING:
-            if ((message.type_ == dhcp_message::message_type::ACK) && (message.your_address_ == offered_ip_address_) && from_offer_server &&
-                !is_too_short_to_check(message.lease_seconds_))
-            {
-                if (const lease_result granted = lease_from(message))
-                {
-                    statistics_.acks_++;
-                    begin_checking(*granted, now);
-                    return event::NONE;
-                }
-            }
-
-            if ((message.type_ == dhcp_message::message_type::NAK) && from_offer_server)
-            {
-                statistics_.naks_++;
-                begin_selecting(now, sender);
-                return event::NONE;
-            }
-            break;
+            return input_requesting(message, now, sender);
 
         case client_state::RENEWING:
         case client_state::REBINDING:
-            if (message.type_ == dhcp_message::message_type::ACK)
-            {
-                if (const lease_result granted = lease_from(message))
-                {
-                    statistics_.acks_++;
-
-                    if (granted->ip_address_ != lease_.ip_address_)
-                    {
-                        begin_checking(*granted, now);
-                        return event::NONE;
-                    }
-
-                    lease_ = *granted;
-                    state_ = client_state::BOUND;
-                    deadline_ = lease_.renew_;
-                    statistics_.renewals_++;
-                    return event::RENEWED;
-                }
-            }
-
-            if (message.type_ == dhcp_message::message_type::NAK)
-            {
-                statistics_.naks_++;
-                return lose(now, sender);
-            }
-            break;
+            return input_renewing(message, now, sender);
 
         case client_state::REBOOTING:
-            if (message.type_ == dhcp_message::message_type::ACK)
-            {
-                if (const lease_result granted = lease_from(message))
-                {
-                    statistics_.acks_++;
-                    begin_checking(*granted, now);
-                    return event::NONE;
-                }
-            }
-
-            if (message.type_ == dhcp_message::message_type::NAK)
-            {
-                statistics_.naks_++;
-                suspended_ = lease();
-                return lose(now, sender);
-            }
-            break;
+            return input_rebooting(message, now, sender);
 
         default:
-            break;
+            return ignore();
+        }
+    }
+
+    dhcp_client::event dhcp_client::ignore() noexcept
+    {
+        statistics_.ignored_++;
+
+        return event::NONE;
+    }
+
+    dhcp_client::event dhcp_client::input_selecting(const dhcp_message &message, stack_time now, dhcp_sender &sender)
+    {
+        const bool names_a_lease = message.your_address_.is_assignable_host() && !message.server_identifier_.is_unspecified();
+        const bool too_short = (message.lease_seconds_ != 0) && is_too_short_to_check(message.lease_seconds_);
+
+        if ((message.type_ != dhcp_message::message_type::OFFER) || !names_a_lease || too_short)
+        {
+            return ignore();
         }
 
-        statistics_.ignored_++;
+        statistics_.offers_++;
+        offered_ip_address_ = message.your_address_;
+        offer_server_ip_address_ = message.server_identifier_;
+        state_ = client_state::REQUESTING;
+        requests_sent_ = 0;
+        retry_interval_ = FIRST_RETRY;
+        request_sent_ = now;
+        send_request(now, sender);
+
+        return event::NONE;
+    }
+
+    dhcp_client::event dhcp_client::input_requesting(const dhcp_message &message, stack_time now, dhcp_sender &sender)
+    {
+        if (!message.server_identifier_.is_unspecified() && (message.server_identifier_ != offer_server_ip_address_))
+        {
+            return ignore();
+        }
+
+        if (message.type_ == dhcp_message::message_type::NAK)
+        {
+            statistics_.naks_++;
+            begin_selecting(now, sender);
+
+            return event::NONE;
+        }
+
+        if ((message.your_address_ != offered_ip_address_) || is_too_short_to_check(message.lease_seconds_))
+        {
+            return ignore();
+        }
+
+        return check_acknowledged(message, now);
+    }
+
+    dhcp_client::event dhcp_client::input_renewing(const dhcp_message &message, stack_time now, dhcp_sender &sender)
+    {
+        if (message.type_ == dhcp_message::message_type::NAK)
+        {
+            statistics_.naks_++;
+
+            return lose(now, sender);
+        }
+
+        if (message.your_address_ != lease_.ip_address_)
+        {
+            return check_acknowledged(message, now);
+        }
+
+        const lease_result granted = lease_from(message);
+
+        if (!granted)
+        {
+            return ignore();
+        }
+
+        statistics_.acks_++;
+        statistics_.renewals_++;
+        lease_ = *granted;
+        state_ = client_state::BOUND;
+        deadline_ = lease_.renew_;
+
+        return event::RENEWED;
+    }
+
+    dhcp_client::event dhcp_client::input_rebooting(const dhcp_message &message, stack_time now, dhcp_sender &sender)
+    {
+        if (message.type_ == dhcp_message::message_type::NAK)
+        {
+            statistics_.naks_++;
+            suspended_ = lease();
+
+            return lose(now, sender);
+        }
+
+        return check_acknowledged(message, now);
+    }
+
+    dhcp_client::event dhcp_client::check_acknowledged(const dhcp_message &message, stack_time now)
+    {
+        const lease_result granted = lease_from(message);
+
+        if (!granted)
+        {
+            return ignore();
+        }
+
+        statistics_.acks_++;
+        begin_checking(*granted, now);
+
         return event::NONE;
     }
 

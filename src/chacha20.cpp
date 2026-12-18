@@ -4,6 +4,10 @@
 
 #include "chacha20.h"
 
+#include <bit>
+
+#include "net_bytes.h"
+
 namespace minimaltcpip
 {
     namespace
@@ -28,11 +32,6 @@ namespace minimaltcpip
         constexpr minstd::array<quarter, 8> QUARTERS = {{{0, 4, 8, 12}, {1, 5, 9, 13}, {2, 6, 10, 14}, {3, 7, 11, 15},
                                                          {0, 5, 10, 15}, {1, 6, 11, 12}, {2, 7, 8, 13}, {3, 4, 9, 14}}};
 
-        constexpr uint32_t rotate_left(uint32_t value, uint32_t bits)
-        {
-            return (value << bits) | (value >> (32 - bits));
-        }
-
         void quarter_round(state_type &state, const quarter &words)
         {
             uint32_t &a = state[words.a_];
@@ -41,22 +40,13 @@ namespace minimaltcpip
             uint32_t &d = state[words.d_];
 
             a += b;
-            d = rotate_left(d ^ a, 16);
+            d = minstd::rotl(d ^ a, 16);
             c += d;
-            b = rotate_left(b ^ c, 12);
+            b = minstd::rotl(b ^ c, 12);
             a += b;
-            d = rotate_left(d ^ a, 8);
+            d = minstd::rotl(d ^ a, 8);
             c += d;
-            b = rotate_left(b ^ c, 7);
-        }
-
-        template <size_t SIZE>
-        uint32_t little_endian_word(const minstd::array<uint8_t, SIZE> &bytes, size_t word)
-        {
-            const size_t at = word * 4;
-
-            return static_cast<uint32_t>(bytes[at]) | (static_cast<uint32_t>(bytes[at + 1]) << 8) |
-                   (static_cast<uint32_t>(bytes[at + 2]) << 16) | (static_cast<uint32_t>(bytes[at + 3]) << 24);
+            b = minstd::rotl(b ^ c, 7);
         }
     } // namespace
 
@@ -66,14 +56,14 @@ namespace minimaltcpip
 
         for (size_t i = 0; i < KEY_WORDS; i++)
         {
-            initial[4 + i] = little_endian_word(input.key_, i);
+            initial[4 + i] = byte_view(input.key_).le32(4 * i);
         }
 
         initial[12] = input.counter_;
 
         for (size_t i = 0; i < NONCE_WORDS; i++)
         {
-            initial[13 + i] = little_endian_word(input.nonce_, i);
+            initial[13 + i] = byte_view(input.nonce_).le32(4 * i);
         }
 
         state_type state = initial;

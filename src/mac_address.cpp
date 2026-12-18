@@ -72,8 +72,8 @@ namespace minimaltcpip
                 text += ':';
             }
 
-            text += HEX_DIGITS[ip_address_[i] >> 4];
-            text += HEX_DIGITS[ip_address_[i] & 0x0F];
+            text += HEX_DIGITS[bytes_[i] >> 4];
+            text += HEX_DIGITS[bytes_[i] & 0x0F];
         }
 
         return string_type(text);

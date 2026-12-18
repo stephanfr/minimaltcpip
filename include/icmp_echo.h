@@ -20,7 +20,6 @@ namespace minimaltcpip
         WAITING,
         REPLIED,
         UNREACHABLE,                //  an ICMP error answered it
-        NO_ROUTE,
         UNRESOLVED,                 //  the next hop never answered ARP
         NOT_SENT,                   //  while ARP looked for the next hop, a newer datagram needed the room, the MTU shrank, or
                                     //      the address or link went away

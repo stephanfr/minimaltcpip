@@ -3206,7 +3206,11 @@ namespace
 
         CHECK_TRUE(nic_binding->begin_release(forgotten).has_value());
         nic.taken = nic.count;
+
+        const control_block_id closed = nic_binding->id();
+
         nic_binding->close();
+        check_only_completion(stack, closed, completion_event::RELEASED);
 
         Feed(ServerAnswersArp(), forgotten + 20ms);
         stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
@@ -3360,6 +3364,32 @@ namespace
         CHECK_TRUE(Configured().ip_address_ == OTHER);
         CHECK_TRUE(Configured().dns_server_ip_address_ == SERVER);
         CHECK_FALSE(IsCached(now));
+    }
+
+    TEST(NetworkStackAddressingTests, ASendDuringPollThatMakesANeighboursRefreshDueIsRefreshedInThatPoll)
+    {
+        Lease(At(0));
+
+        //  Heard from, and then not used, until the renewal: its refresh is past, though the entry still holds.
+
+        const stack_time renewal = Dhcp().lease_.renew_;
+        const stack_time heard = renewal - arp_cache_test_access::LIFETIME + arp_cache_test_access::RETRY_INTERVAL;
+
+        Feed(ArpRequestFrame(SERVER), heard);
+        nic.taken = nic.count;
+
+        stack.poll(renewal);
+        CHECK_TRUE(NextDatagram());
+        CHECK_TRUE(sent.destination_ == SERVER);
+        CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
+
+        const FakeInterface::take_result refresh = nic.Take();
+        const arp_packet::parse_result asked = refresh ? arp_packet::parse(*refresh) : arp_packet::parse_result(minstd::unexpected(arp_packet::parse_result_code::TOO_SHORT));
+
+        CHECK_TRUE(asked.has_value());
+        CHECK_EQUAL(arp_packet_test_access::REQUEST, asked->operation());
+        CHECK_TRUE(asked->target_address() == SERVER);
+        CHECK_TRUE(stack.next_deadline() > renewal);
     }
 
     TEST(NetworkStackAddressingTests, LookupRetriesThenTimesOut)

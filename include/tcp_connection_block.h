@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+#include <optional>
 #include <result>
 
 #include "control_block.h"
@@ -72,6 +74,15 @@ namespace minimaltcpip
         uint16_t                path_mss_ = 0;              //  the largest the path to the peer carries now
         milliseconds            give_up_after_ = network_stack_limits::TCP_R2;  //  R2: for a SYN, never under TCP_SYN_R2
         bool                    no_delay_ = false;          //  Nagle off (RFC 9293 MUST-17)
+    };
+
+    //  Where a connection keeps what it has to send and what it has received: someone else's, outliving it.  Their
+    //      lengths are the buffers' sizes.
+
+    struct tcp_buffer_regions
+    {
+        byte_region             send_;
+        byte_region             receive_;
     };
 
     struct tcp_input
@@ -141,15 +152,6 @@ namespace minimaltcpip
         static constexpr uint8_t MAX_WINDOW_SHIFT = 14;                 //  RFC 7323 2.3
         static constexpr milliseconds BUSY_RETRY{1};                    //  how soon to try a full interface again
 
-        //  More could never be in flight, whatever the peer offers.
-
-        static constexpr uint32_t LARGEST_WINDOW =
-            (network_stack_limits::TCP_SEND_BUFFER > UINT16_MAX) ? static_cast<uint32_t>(network_stack_limits::TCP_SEND_BUFFER) : UINT16_MAX;
-
-        static constexpr uint8_t RECEIVE_SHIFT = tcp_window_shift_for(network_stack_limits::TCP_RECEIVE_BUFFER);
-
-        static_assert(RECEIVE_SHIFT <= MAX_WINDOW_SHIFT, "a window can't be larger than 1 GB");
-
         enum class owed_ack : uint32_t
         {
             NONE = 0,
@@ -166,19 +168,19 @@ namespace minimaltcpip
         };
 
     public:
-        using input_type = tcp_input;
+        //  The largest receive buffer a window can offer all of (RFC 7323 2.3).
 
-        static constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
-        static constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
+        static constexpr size_t MAX_RECEIVE_BUFFER = size_t{UINT16_MAX} << MAX_WINDOW_SHIFT;
 
         using send_result = minstd::value_result<tcp_connection_result_code, size_t>;
         using receive_result = minstd::value_result<tcp_connection_result_code, byte_view>;
         using shutdown_result = minstd::status_result<tcp_connection_result_code>;
         using error_result = minstd::value_result<tcp_connection_result_code, tcp_error>;
 
-        //  CLOSED, with nothing sent until connect() or accept().
+        //  CLOSED, with nothing sent until connect() or accept().  A receive buffer past MAX_RECEIVE_BUFFER is used only
+        //      up to it.
 
-        explicit tcp_connection_block(const tcp_connection_setup &setup) noexcept;
+        tcp_connection_block(const tcp_connection_setup &setup, tcp_buffer_regions buffers) noexcept;
 
         //  Sends a SYN: SYN-SENT.
 
@@ -217,10 +219,6 @@ namespace minimaltcpip
 
         step on_deadline(stack_time now, control_block_sender &sender);
 
-        //  Nothing: a lost segment is sent again.
-
-        step on_send_failed(send_failure failure);
-
         stack_time next_deadline() const noexcept;
 
         tcp_status status() const noexcept;
@@ -241,8 +239,8 @@ namespace minimaltcpip
         void send_written(stack_time now, control_block_sender &sender);
 
         //  Whether the application should hear SENDABLE or RECEIVED: a write found too little room and now there is
-        //      some, or a read found nothing and now there is something to read.  Each is true once per such read or
-        //      write, and clears it.
+        //      some, or it is shut down, or a read found nothing and now there is something to read.  Each is true once
+        //      per such read or write, and clears it.
 
         bool take_wants_room() noexcept;
         bool take_reader_waiting() noexcept;
@@ -275,6 +273,8 @@ namespace minimaltcpip
         tcp_time_wait_entry time_wait_entry() const noexcept;
 
     private:
+        tcp_send_buffer                         send_buffer_;               //  first: what follows is sized from them
+        tcp_receive_buffer<>                    receive_buffer_;
         tcp_connection_setup                    setup_;
         tcp_state                               state_ = tcp_state::CLOSED;
         tcp_ending                              ending_ = tcp_ending::OPEN;
@@ -304,7 +304,7 @@ namespace minimaltcpip
         minstd::optional<tcp_error>             error_;
 
         uint32_t                                cwnd_ = 0;
-        uint32_t                                ssthresh_ = LARGEST_WINDOW;  //  RFC 5681 3.1: as high as a window can be
+        uint32_t                                ssthresh_;                  //  RFC 5681 3.1: at first, as high as a window can be
         uint32_t                                acked_bytes_ = 0;           //  in congestion avoidance, toward the next segment
         stack_time                              last_sent_;                 //  data, for the restart after idle
         minstd::optional<tcp_sequence>          resend_from_;               //  after an RTO or a smaller path MTU, the next
@@ -340,11 +340,15 @@ namespace minimaltcpip
         stack_time                              next_challenge_;
         stack_time                              next_correction_;
 
-        tcp_send_buffer<SEND_BUFFER>            send_buffer_;
-        tcp_receive_buffer<RECEIVE_BUFFER>      receive_buffer_;
-
         step on_syn_sent(const tcp_input &input, control_block_sender &sender);
         step on_synchronized(const tcp_input &input, control_block_sender &sender);
+        void refuse(const tcp_segment &segment, stack_time now, control_block_sender &sender);
+        bool finish_handshake(const tcp_segment &segment, stack_time now, control_block_sender &sender);
+        bool acknowledges_in_range(const tcp_segment &segment) const noexcept;
+        step close_our_side(stack_time now) noexcept;
+        step close_peers_side(stack_time now) noexcept;
+        step take_data(const tcp_segment &segment, stack_time now, step taken) noexcept;
+        bool has_news() const noexcept;
         bool take_acknowledgment(const tcp_segment &segment, stack_time now, control_block_sender &sender);
         bool duplicate(const tcp_segment &segment) const noexcept;
         bool take_duplicate(stack_time now, control_block_sender &sender);
@@ -385,10 +389,12 @@ namespace minimaltcpip
         step time_wait(stack_time now) noexcept;
 
         tcp_endpoints endpoints() const noexcept;
+        bool in_handshake() const noexcept;
         bool sending() const noexcept;
         bool receiving() const noexcept;
-        bool failed() const noexcept;
         uint32_t largest_window() const noexcept;
+        uint32_t largest_in_flight() const noexcept;
+        uint8_t offered_shift() const noexcept;
         uint16_t window_field(bool syn) const noexcept;
         tcp_sack_blocks blocks_to_report() const noexcept;
         uint32_t segment_room() const noexcept;
@@ -401,6 +407,11 @@ namespace minimaltcpip
         size_t usable() const noexcept;
         size_t sendable() const noexcept;
         bool transmit(owed_ack ack, stack_time now, control_block_sender &sender);
+        void restart_after_idle(stack_time now) noexcept;
+        bool send_unsent(stack_time now, control_block_sender &sender);
+        bool send_fin(stack_time now, control_block_sender &sender);
+        void acknowledge(owed_ack ack, stack_time now, control_block_sender &sender);
+        void set_window_timers(stack_time now) noexcept;
         void send_held(stack_time now, control_block_sender &sender);
         bool resend_lost(stack_time now, control_block_sender &sender);
         uint32_t send_again(tcp_sequence from, uint32_t most, stack_time now, control_block_sender &sender);
@@ -410,6 +421,4 @@ namespace minimaltcpip
         void send_ack(control_block_sender &sender);
         void send_reset(tcp_sequence sequence, control_block_sender &sender);
     };
-
-    static_assert(control_block<tcp_connection_block>);
 } // namespace minimaltcpip

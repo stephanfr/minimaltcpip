@@ -72,12 +72,12 @@ namespace minimaltcpip
         static constexpr uint32_t MAX_TCP_CONNECTIONS = 8;              //  accepted, connected and half-open together
         static constexpr uint32_t MAX_TCP_LISTENERS = 4;
         static constexpr size_t   MAX_TCP_READ = 2048;                  //  the most one receive() returns
-        static constexpr size_t   TCP_SEND_BUFFER = 16384;              //  each connection's
-        static constexpr size_t   TCP_RECEIVE_BUFFER = 16384;           //  each connection's: the most window it offers, if the peer
-                                                                        //      scales windows, else 64 KB
+        static constexpr size_t   TCP_SEND_BUFFER = 16384;              //  each connection's, unless create() is given other sizes
+        static constexpr size_t   TCP_RECEIVE_BUFFER = 16384;           //  the same: the most window it offers, if the peer scales
+                                                                        //      windows, else 64 KB
         static constexpr milliseconds TCP_CHALLENGE_ACK_INTERVAL{100};  //  the least time between a connection's challenge ACKs, and
                                                                         //      between its answers to empty segments it refuses
-        static constexpr milliseconds TCP_TIME_WAIT{60000};             //  2 MSL, with an MSL of 30 s
+        static constexpr milliseconds TCP_TIME_WAIT{120000};            //  2 MSL, with an MSL of 60 s
         static constexpr uint32_t TCP_TIME_WAIT_ENTRIES = 32;           //  connections in TIME-WAIT, which hold no buffers
         static constexpr milliseconds TCP_FIN_WAIT_2_TIMEOUT{60000};    //  a closed connection's wait for the peer's FIN
         static constexpr milliseconds TCP_MIN_RTO{1000};                //  RFC 6298 2.4
@@ -226,5 +226,17 @@ namespace minimaltcpip::network_stack_limits
     static_assert((TCP_SEND_BUFFER >= 1) && (TCP_RECEIVE_BUFFER >= 1));
     static_assert((TCP_OUT_OF_ORDER_RANGES >= 1) && (TCP_SACK_RANGES >= 1));
     static_assert(TCP_MIN_RTO <= TCP_MAX_RTO);
+    static_assert((TCP_TIME_WAIT > TCP_MAX_RTO) && (TCP_TIME_WAIT > TCP_R2), "a FIN sent again before R2 finds its peer still in TIME-WAIT");
     static_assert(TCP_SYN_R2 >= milliseconds(180000), "RFC 9293 MUST-23");
 } // namespace minimaltcpip::network_stack_limits
+
+namespace minimaltcpip
+{
+    //  The size of each TCP connection's send and receive buffers, which network_stack::create() takes.
+
+    struct tcp_buffer_sizes
+    {
+        size_t              send_ = network_stack_limits::TCP_SEND_BUFFER;
+        size_t              receive_ = network_stack_limits::TCP_RECEIVE_BUFFER;
+    };
+} // namespace minimaltcpip

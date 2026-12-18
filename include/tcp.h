@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <array>
+#include <inplace_vector>
 #include <optional>
 #include <result>
 #include <string_view>
@@ -89,33 +89,7 @@ namespace minimaltcpip
 
     //  What an ACK reports was received past a gap (RFC 2018), the most recent first.  One more than fit is dropped.
 
-    class tcp_sack_blocks
-    {
-    public:
-        static constexpr size_t MAX_BLOCKS = 4;             //  that the option space of a header holds
-
-        size_t size() const noexcept
-        {
-            return count_;
-        }
-
-        const tcp_sequence_range &operator[](size_t index) const noexcept
-        {
-            return blocks_[index];
-        }
-
-        void append(const tcp_sequence_range &block) noexcept
-        {
-            if (count_ < MAX_BLOCKS)
-            {
-                blocks_[count_++] = block;
-            }
-        }
-
-    private:
-        minstd::array<tcp_sequence_range, MAX_BLOCKS> blocks_;
-        size_t count_ = 0;
-    };
+    using tcp_sack_blocks = minstd::inplace_vector<tcp_sequence_range, 4>;         //  as many as a header's options hold
 
     //  The least that fits a window in the header's 16 bits (RFC 7323 2.2).
 

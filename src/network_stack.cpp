@@ -4,6 +4,7 @@
 
 #include "network_stack.h"
 
+#include <algorithm>
 #include <array>
 #include <new>
 
@@ -117,6 +118,14 @@ namespace minimaltcpip
             return {};
         }
 
+        interface_configuration configuration_from(const dhcp_client::lease &lease)
+        {
+            return {.ip_address_ = lease.ip_address_,
+                    .prefix_length_ = lease.prefix_length_,
+                    .gateway_ip_address_ = lease.gateway_ip_address_,
+                    .dns_server_ip_address_ = lease.dns_server_ip_address_};
+        }
+
         //  The largest segment a datagram of 'mtu' bytes carries.
 
         uint16_t mss_for(uint32_t mtu)
@@ -125,7 +134,7 @@ namespace minimaltcpip
 
             const uint32_t mss = (mtu > HEADERS) ? (mtu - HEADERS) : 0;
 
-            return (mss < UINT16_MAX) ? static_cast<uint16_t>(mss) : UINT16_MAX;
+            return static_cast<uint16_t>(minstd::min<uint32_t>(mss, UINT16_MAX));
         }
 
         //  What receive() would return something for: bytes, or the peer's end.
@@ -147,11 +156,25 @@ namespace minimaltcpip
     static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
     static_assert(dns_query::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
 
-    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, uint32_t limits)
+    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, tcp_buffer_sizes tcp_buffers,
+                                                       uint32_t limits)
     {
         if (limits != network_stack_limits::SIGNATURE)
         {
             return minstd::unexpected(create_result_code::LIMITS_DIFFER);
+        }
+
+        if ((tcp_buffers.send_ == 0) || (tcp_buffers.send_ > ring_indices::MAX_CAPACITY) || (tcp_buffers.receive_ < 2 * network_stack_limits::MAX_TCP_READ) ||
+            (tcp_buffers.receive_ > tcp_connection_block::MAX_RECEIVE_BUFFER))
+        {
+            return minstd::unexpected(create_result_code::BAD_BUFFER_SIZES);
+        }
+
+        tcp_buffer_storage::allocate_result buffers = tcp_buffer_storage::allocate(resource, tcp_buffers, MAX_TCP_CONNECTIONS);
+
+        if (!buffers)
+        {
+            return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
         }
 
         void *const memory = resource.allocate(sizeof(network_stack), alignof(network_stack));
@@ -161,11 +184,12 @@ namespace minimaltcpip
             return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
         }
 
-        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key), resource);
+        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key, minstd::move(*buffers)), resource);
     }
 
-    network_stack::network_stack(const stack_key &key)
+    network_stack::network_stack(const stack_key &key, tcp_buffer_storage &&tcp_buffers)
         : output_(links_, statistics_, *this),
+          tcp_buffers_(minstd::move(tcp_buffers)),
           dns_random_(key, secure_random::purpose::DNS),
           local_network_random_(key, secure_random::purpose::LOCAL_NETWORK),
           isn_(key)
@@ -181,6 +205,11 @@ namespace minimaltcpip
         {
             minstd::contract_violation("network_stack destroyed with an owner still open", __FILE__, __LINE__);
         }
+    }
+
+    tcp_buffer_sizes network_stack::buffer_sizes() const noexcept
+    {
+        return tcp_buffers_.sizes();
     }
 
     void network_stack::check_serialized() const
@@ -583,14 +612,10 @@ namespace minimaltcpip
         switch (reply.kind())
         {
         case immediate_reply::reply_kind::ECHO_REPLY:
-            if (const route_result way = output_.route_from(index, reply.addresses().destination_))
+            if (const route_result way = counted(output_.route_from(index, reply.addresses().destination_)))
             {
                 (void)output_.send(*way, [&]() { return icmp_echo_datagram_for(reply.addresses(), output_.next_identification(), reply.echo(), reply.data()); }, now,
                                    ipv4_output::NO_OWNER);      //  the pinger tries again
-            }
-            else
-            {
-                increment(counter::IP_NO_ROUTE);
             }
             break;
 
@@ -610,11 +635,10 @@ namespace minimaltcpip
 
     void network_stack::send_tcp_reset(uint32_t index, const immediate_reply &reset, stack_time now)
     {
-        const route_result way = output_.route_from(index, reset.addresses().destination_);
+        const route_result way = counted(output_.route_from(index, reset.addresses().destination_));
 
         if (!way)
         {
-            increment(counter::IP_NO_ROUTE);
             return;
         }
 
@@ -935,13 +959,10 @@ namespace minimaltcpip
                 output_.forget_routes(index);
             }
 
-            in_use.ip_address_ = lease.ip_address_;
-            in_use.prefix_length_ = lease.prefix_length_;
-            in_use.gateway_ip_address_ = lease.gateway_ip_address_;
-            in_use.dns_server_ip_address_ = lease.dns_server_ip_address_;
+            in_use = configuration_from(lease);
 
             increment((event == dhcp_client::event::LEASED) ? counter::DHCP_LEASES : counter::DHCP_RENEWALS);
-            complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+            complete_address_change(index);
             break;
         }
 
@@ -949,7 +970,7 @@ namespace minimaltcpip
             forget_link_state(index);
             in_use = configuration();
             increment(counter::DHCP_LEASES_LOST);
-            complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+            complete_address_change(index);
             break;
 
         case dhcp_client::event::SUSPENDED:
@@ -957,8 +978,8 @@ namespace minimaltcpip
             break;
 
         case dhcp_client::event::RESUMED:
-            in_use = {.ip_address_ = lease.ip_address_, .prefix_length_ = lease.prefix_length_, .gateway_ip_address_ = lease.gateway_ip_address_, .dns_server_ip_address_ = lease.dns_server_ip_address_};
-            complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+            in_use = configuration_from(lease);
+            complete_address_change(index);
             break;
 
         case dhcp_client::event::NONE:
@@ -974,7 +995,7 @@ namespace minimaltcpip
         {
         case address_claim::event::CLAIMED:
             links_[index].config_ = bindings_[index].requested_;
-            complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+            complete_address_change(index);
             break;
 
         case address_claim::event::LOST:
@@ -984,7 +1005,7 @@ namespace minimaltcpip
 
         case address_claim::event::CONFLICT:
             increment(counter::ADDRESS_CONFLICTS);
-            complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+            complete_address_change(index);
             break;
 
         case address_claim::event::DEFENDED:
@@ -1001,7 +1022,7 @@ namespace minimaltcpip
         forget_link_state(index);
         links_[index].config_ = configuration();
         increment(counter::ADDRESS_RECHECKS);
-        complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
+        complete_address_change(index);
     }
 
     //  The link came up again.  A static address is checked afresh, whether it was in use or still being checked; one
@@ -1050,12 +1071,11 @@ namespace minimaltcpip
     {
         //  A broadcast needs no route: it goes out of this binding.
 
-        const route_result way = endpoints.destination_.is_broadcast() ? stack_.output_.broadcast_from(binding_)
-                                                                       : stack_.output_.route_from(binding_, endpoints.destination_);
+        const route_result way = stack_.counted(endpoints.destination_.is_broadcast() ? stack_.output_.broadcast_from(binding_)
+                                                                                      : stack_.output_.route_from(binding_, endpoints.destination_));
 
         if (!way)
         {
-            stack_.increment(counter::IP_NO_ROUTE);
             return;
         }
 
@@ -1082,13 +1102,12 @@ namespace minimaltcpip
     {
         //  Only a socket may broadcast: a lookup's server is one host.
 
-        const route_result way = stack_.output_.route(destination.ip_address_, (owner_.kind_ == control_block_kind::UDP_SOCKET)
-                                                                                   ? ipv4_output::destinations::HOSTS_AND_BROADCASTS
-                                                                                   : ipv4_output::destinations::HOSTS);
+        const route_result way = stack_.counted(stack_.output_.route(destination.ip_address_, (owner_.kind_ == control_block_kind::UDP_SOCKET)
+                                                                                                  ? ipv4_output::destinations::HOSTS_AND_BROADCASTS
+                                                                                                  : ipv4_output::destinations::HOSTS));
 
         if (!way)
         {
-            stack_.increment(counter::IP_NO_ROUTE);
             return minstd::unexpected(way.result_code());
         }
 
@@ -1100,11 +1119,10 @@ namespace minimaltcpip
     {
         //  A reply comes from the host the echo was sent to, so a broadcast's could never match.
 
-        const route_result way = stack_.output_.route(destination, ipv4_output::destinations::HOSTS);
+        const route_result way = stack_.counted(stack_.output_.route(destination, ipv4_output::destinations::HOSTS));
 
         if (!way)
         {
-            stack_.increment(counter::IP_NO_ROUTE);
             return minstd::unexpected(way.result_code());
         }
 
@@ -1123,11 +1141,10 @@ namespace minimaltcpip
                                                                             const byte_pieces &payload)
     {
         const index_result index = stack_.binding_with(addresses.source_);
-        const route_result way = index ? stack_.output_.route_from(*index, addresses.destination_) : route_result(minstd::unexpected(send_result_code::NO_ROUTE));
+        const route_result way = stack_.counted(index ? stack_.output_.route_from(*index, addresses.destination_) : route_result(minstd::unexpected(send_result_code::NO_ROUTE)));
 
         if (!way)
         {
-            stack_.increment(counter::IP_NO_ROUTE);
             return minstd::unexpected(way.result_code());
         }
 
@@ -1268,6 +1285,13 @@ namespace minimaltcpip
                                   } });
 
         time_wait_.poll(now);
+
+        //  What was sent since may have used a neighbour whose refresh was already due, which would leave it due.
+
+        for (uint32_t index = 0; index < MAX_BINDINGS; index++)
+        {
+            output_.poll_neighbours(index, now);
+        }
     }
 
     stack_time network_stack::next_deadline() const
@@ -1277,7 +1301,7 @@ namespace minimaltcpip
         stack_time next = output_.next_deadline();
 
         const auto consider = [&next](stack_time deadline)
-        { next = (deadline < next) ? deadline : next; };
+        { next = minstd::min(deadline, next); };
 
         const auto consider_block = [&consider](control_block_id, const auto &block)
         { consider(block.next_deadline()); };
@@ -1527,9 +1551,8 @@ namespace minimaltcpip
             if (const binding_index_result index = find(owner))
             {
                 forget_binding(*index);
+                complete({.which_ = owner, .event_ = completion_event::RELEASED});         //  for whoever watches it by id
             }
-
-            publish_state(owner);
             break;
 
         case control_block_kind::NONE:
@@ -1622,11 +1645,10 @@ namespace minimaltcpip
             return minstd::unexpected(send_udp_result_code::NO_ROUTE);
         }
 
-        const route_result way = output_.route_from(*index, request.source_.ip_address_);
+        const route_result way = counted(output_.route_from(*index, request.source_.ip_address_));
 
         if (!way)
         {
-            increment(counter::IP_NO_ROUTE);
             return udp_send_result(way.result_code());
         }
 
@@ -1769,13 +1791,14 @@ namespace minimaltcpip
             time_wait_.remove(endpoints);
         }
 
-        const control_block_id which = *connections_.allocate(tcp_connection_setup{.addresses_ = addresses,
-                                                                                   .ports_ = ports,
-                                                                                   .initial_sequence_ = initial_sequence,
-                                                                                   .receive_mss_ = mss_for(link_mtu),
-                                                                                   .path_mss_ = mss_for(path_mtu),
-                                                                                   .give_up_after_ = give_up_after,
-                                                                                   .no_delay_ = no_delay});
+        const tcp_connection_setup setup{.addresses_ = addresses,
+                                         .ports_ = ports,
+                                         .initial_sequence_ = initial_sequence,
+                                         .receive_mss_ = mss_for(link_mtu),
+                                         .path_mss_ = mss_for(path_mtu),
+                                         .give_up_after_ = give_up_after,
+                                         .no_delay_ = no_delay};
+        const control_block_id which = *connections_.allocate(setup, tcp_buffers_.for_slot(connections_.peek_free()->slot_));
 
         connections_.find(which)->order_ = ++tcp_order_;
         (void)dispatcher_.bind(dispatch_key::for_tcp(endpoints), which);     //  can't fail: nothing has the four-tuple
@@ -1887,11 +1910,10 @@ namespace minimaltcpip
         }
 
         const tcp_endpoints &endpoints = *decided.key().connection_;
-        const route_result way = output_.route_from(index, endpoints.remote_.ip_address_);
+        const route_result way = counted(output_.route_from(index, endpoints.remote_.ip_address_));
 
         if (!way)
         {
-            increment(counter::IP_NO_ROUTE);
             return;
         }
 
@@ -1921,52 +1943,22 @@ namespace minimaltcpip
         publish_state(connection);
 
         tcp_connection_record &record = *found;
-        const tcp_status after = record.block_.status();
+        const tcp_status status = record.block_.status();
 
-        if (const index_result index = binding_with(after.endpoints_.local_.ip_address_); taken.negative_advice_ && index)
+        if (const index_result index = binding_with(status.endpoints_.local_.ip_address_); taken.negative_advice_ && index)
         {
-            output_.doubt_route(*index, after.endpoints_.remote_.ip_address_);
+            output_.doubt_route(*index, status.endpoints_.remote_.ip_address_);
         }
 
-        if (taken.event_ == completion_event::CONNECTED)
-        {
-            record.established_ = true;
-            record.order_ = ++tcp_order_;
-            increment(after.passive_ ? counter::TCP_ACCEPTS : counter::TCP_CONNECTS);
-        }
-
-        if ((taken.event_ == completion_event::SETTLED) && !record.established_)
-        {
-            increment(counter::TCP_CONNECT_FAILURES);
-        }
+        count_opening(record, taken);
 
         switch (record.keeper_)
         {
         case tcp_keeper::OWNER:
-            if (taken.event_ && (*taken.event_ != completion_event::RECEIVED))
-            {
-                complete({.which_ = connection, .event_ = *taken.event_});
-            }
+            tell_owner(connection, record, before, taken);
+            offer_window(connection, record, now);
 
-            //  A reader on another task may have taken what 'before' counted, so a reader that found nothing decides.
-
-            if ((readable(after) && record.block_.take_reader_waiting()) || (after.urgent_ > before.urgent_))       //  urgent data: MUST-32
-            {
-                complete({.which_ = connection, .event_ = completion_event::RECEIVED});
-            }
-
-            if ((after.state_ != tcp_state::CLOSED) && record.block_.take_wants_room())
-            {
-                complete({.which_ = connection, .event_ = completion_event::SENDABLE});
-            }
-
-            {
-                owner_sender sender(*this, connection, now);
-
-                record.block_.offer_window(sender);
-            }
-
-            if (after.state_ == tcp_state::CLOSED)
+            if (status.state_ == tcp_state::CLOSED)
             {
                 dispatcher_.unbind(connection);
             }
@@ -1983,13 +1975,9 @@ namespace minimaltcpip
 
             //  Nothing is read yet, but whoever accepts it must know when a read has freed enough to tell the peer.
 
-            {
-                owner_sender sender(*this, connection, now);
+            offer_window(connection, record, now);
 
-                record.block_.offer_window(sender);
-            }
-
-            if (after.state_ == tcp_state::CLOSED)
+            if (status.state_ == tcp_state::CLOSED)
             {
                 free_connection(connection);
             }
@@ -2001,6 +1989,50 @@ namespace minimaltcpip
             finish_alone(connection, record, now);
             break;
         }
+    }
+
+    void network_stack::count_opening(tcp_connection_record &record, const step &taken)
+    {
+        if (taken.event_ == completion_event::CONNECTED)
+        {
+            record.established_ = true;
+            record.order_ = ++tcp_order_;
+            increment(record.block_.status().passive_ ? counter::TCP_ACCEPTS : counter::TCP_CONNECTS);
+        }
+
+        if ((taken.event_ == completion_event::SETTLED) && !record.established_)
+        {
+            increment(counter::TCP_CONNECT_FAILURES);
+        }
+    }
+
+    void network_stack::tell_owner(control_block_id connection, tcp_connection_record &record, const tcp_status &before, const step &taken)
+    {
+        const tcp_status after = record.block_.status();
+
+        if (taken.event_ && (*taken.event_ != completion_event::RECEIVED))
+        {
+            complete({.which_ = connection, .event_ = *taken.event_});
+        }
+
+        //  A reader on another task may have taken what 'before' counted, so a reader that found nothing decides.
+
+        if ((readable(after) && record.block_.take_reader_waiting()) || (after.urgent_ > before.urgent_))       //  urgent data: MUST-32
+        {
+            complete({.which_ = connection, .event_ = completion_event::RECEIVED});
+        }
+
+        if ((after.state_ != tcp_state::CLOSED) && record.block_.take_wants_room())
+        {
+            complete({.which_ = connection, .event_ = completion_event::SENDABLE});
+        }
+    }
+
+    void network_stack::offer_window(control_block_id connection, tcp_connection_record &record, stack_time now)
+    {
+        owner_sender sender(*this, connection, now);
+
+        record.block_.offer_window(sender);
     }
 
     void network_stack::finish_alone(control_block_id connection, tcp_connection_record &record, stack_time now)
@@ -2042,7 +2074,7 @@ namespace minimaltcpip
 
         const stack_time block = record.block_.next_deadline();
 
-        return (record.give_up_at_ < block) ? record.give_up_at_ : block;
+        return minstd::min(record.give_up_at_, block);
     }
 
     void network_stack::poll_connection(control_block_id connection, tcp_connection_record &record, stack_time now)
@@ -2222,7 +2254,7 @@ namespace minimaltcpip
 
     void network_stack::catch_up_later(control_block_id connection) noexcept
     {
-        __atomic_fetch_or(&tcp_catching_up_, 1U << connection.slot_, __ATOMIC_SEQ_CST);
+        tcp_catching_up_.fetch_or(1U << connection.slot_);
 
         if (activity_listener_)
         {
@@ -2232,7 +2264,7 @@ namespace minimaltcpip
 
     void network_stack::catch_up_tcp(stack_time now)
     {
-        const uint32_t slots = __atomic_exchange_n(&tcp_catching_up_, 0U, __ATOMIC_SEQ_CST);
+        const uint32_t slots = tcp_catching_up_.exchange(0);
 
         if (slots == 0)
         {
@@ -2272,9 +2304,17 @@ namespace minimaltcpip
 
         publish_state(connection);
 
-        if (found->block_.status().state_ == tcp_state::CLOSED)
+        //  Another task may be waiting on the connection, and nothing else will tell it.
+
+        if (shut && (found->block_.status().state_ == tcp_state::CLOSED))
         {
+            count_opening(*found, {.event_ = completion_event::SETTLED});
+            complete({.which_ = connection, .event_ = completion_event::SETTLED});
             dispatcher_.unbind(connection);
+        }
+        else if (found->block_.take_wants_room())
+        {
+            complete({.which_ = connection, .event_ = completion_event::SENDABLE});
         }
 
         return shut;
@@ -2288,11 +2328,18 @@ namespace minimaltcpip
 
         if (const auto found = connections_.find(connection))
         {
+            const tcp_state before = found->block_.status().state_;
             owner_sender sender(*this, connection, now);
 
             found->block_.abort(sender);
             dispatcher_.unbind(connection);
             publish_state(connection);
+
+            if ((before != tcp_state::CLOSED) && (before != tcp_state::TIME_WAIT))          //  which had settled already
+            {
+                count_opening(*found, {.event_ = completion_event::SETTLED});
+                complete({.which_ = connection, .event_ = completion_event::SETTLED});
+            }
         }
     }
 
@@ -2414,359 +2461,5 @@ namespace minimaltcpip
                                   {
                                       record.keeper_ = tcp_keeper::RESETTING;
                                   } });
-    }
-
-    minstd::string_view network_stack::to_string(create_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case create_result_code::SUCCESS:
-            return "created";
-        case create_result_code::OUT_OF_MEMORY:
-            return "out of memory";
-        case create_result_code::LIMITS_DIFFER:
-            return "limits differ";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(start_echo_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case start_echo_result_code::SUCCESS:
-            return "started";
-        case start_echo_result_code::TOO_LONG:
-            return "too long";
-        case start_echo_result_code::NO_FREE_SLOT:
-            return "no free echo slot";
-        case start_echo_result_code::BAD_TIMEOUT:
-            return "bad timeout";
-        case start_echo_result_code::BAD_DESTINATION:
-            return "bad destination";
-        case start_echo_result_code::NO_ROUTE:
-            return "no route";
-        case start_echo_result_code::NOT_SENT:
-            return "not sent";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(start_lookup_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case start_lookup_result_code::SUCCESS:
-            return "started";
-        case start_lookup_result_code::NO_FREE_SLOT:
-            return "no free lookup slot";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(open_udp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case open_udp_result_code::SUCCESS:
-            return "opened";
-        case open_udp_result_code::PORT_IN_USE:
-            return "port in use";
-        case open_udp_result_code::NO_FREE_SOCKET:
-            return "no free socket";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(send_udp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case send_udp_result_code::SUCCESS:
-            return "sent or held";
-        case send_udp_result_code::CLOSED:
-            return "closed";
-        case send_udp_result_code::BAD_PORT:
-            return "bad port";
-        case send_udp_result_code::TOO_LONG:
-            return "too long";
-        case send_udp_result_code::BAD_DESTINATION:
-            return "bad destination";
-        case send_udp_result_code::NO_ROUTE:
-            return "no route";
-        case send_udp_result_code::NOT_SENT:
-            return "not sent";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(receive_udp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case receive_udp_result_code::SUCCESS:
-            return "success";
-        case receive_udp_result_code::CLOSED:
-            return "closed";
-        case receive_udp_result_code::EMPTY:
-            return "empty";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(connect_tcp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case connect_tcp_result_code::SUCCESS:
-            return "connecting";
-        case connect_tcp_result_code::BAD_PORT:
-            return "bad port";
-        case connect_tcp_result_code::BAD_TIMEOUT:
-            return "bad timeout";
-        case connect_tcp_result_code::BAD_LOCAL_ADDRESS:
-            return "not an address in use";
-        case connect_tcp_result_code::BAD_DESTINATION:
-            return "bad destination";
-        case connect_tcp_result_code::NO_ROUTE:
-            return "no route";
-        case connect_tcp_result_code::NO_FREE_CONNECTION:
-            return "no free connection";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(listen_tcp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case listen_tcp_result_code::SUCCESS:
-            return "listening";
-        case listen_tcp_result_code::BAD_PORT:
-            return "bad port";
-        case listen_tcp_result_code::PORT_IN_USE:
-            return "port in use";
-        case listen_tcp_result_code::NO_FREE_LISTENER:
-            return "no free listener";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(accept_tcp_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case accept_tcp_result_code::SUCCESS:
-            return "accepted";
-        case accept_tcp_result_code::EMPTY:
-            return "none to accept";
-        case accept_tcp_result_code::CLOSED:
-            return "closed";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(tcp_connection_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case tcp_connection_result_code::SUCCESS:
-            return "success";
-        case tcp_connection_result_code::FULL:
-            return "send buffer full";
-        case tcp_connection_result_code::EMPTY:
-            return "empty";
-        case tcp_connection_result_code::END:
-            return "end";
-        case tcp_connection_result_code::CLOSING:
-            return "closing";
-        case tcp_connection_result_code::CLOSED:
-            return "closed";
-        }
-
-        return "unknown";
-    }
-
-    //  RFC 9293's names.
-
-    minstd::string_view network_stack::to_string(tcp_state state) noexcept
-    {
-        switch (state)
-        {
-        case tcp_state::CLOSED:
-            return "CLOSED";
-        case tcp_state::SYN_SENT:
-            return "SYN-SENT";
-        case tcp_state::SYN_RECEIVED:
-            return "SYN-RECEIVED";
-        case tcp_state::ESTABLISHED:
-            return "ESTABLISHED";
-        case tcp_state::FIN_WAIT_1:
-            return "FIN-WAIT-1";
-        case tcp_state::FIN_WAIT_2:
-            return "FIN-WAIT-2";
-        case tcp_state::CLOSE_WAIT:
-            return "CLOSE-WAIT";
-        case tcp_state::CLOSING:
-            return "CLOSING";
-        case tcp_state::LAST_ACK:
-            return "LAST-ACK";
-        case tcp_state::TIME_WAIT:
-            return "TIME-WAIT";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(tcp_ending ending) noexcept
-    {
-        switch (ending)
-        {
-        case tcp_ending::OPEN:
-            return "open";
-        case tcp_ending::CLOSED:
-            return "closed";
-        case tcp_ending::REFUSED:
-            return "refused";
-        case tcp_ending::RESET:
-            return "reset";
-        case tcp_ending::TIMED_OUT:
-            return "timed out";
-        case tcp_ending::ABORTED:
-            return "aborted";
-        case tcp_ending::ADDRESS_LOST:
-            return "address lost";
-        case tcp_ending::UNREACHABLE:
-            return "unreachable";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(address_state state) noexcept
-    {
-        switch (state)
-        {
-        case address_state::NONE:
-            return "none";
-        case address_state::CHECKING:
-            return "checking";
-        case address_state::IN_USE:
-            return "in use";
-        case address_state::CONFLICT:
-            return "conflict";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(bind_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case bind_result_code::SUCCESS:
-            return "bound";
-        case bind_result_code::BAD_PREFIX:
-            return "bad prefix";
-        case bind_result_code::BAD_ADDRESS:
-            return "bad address";
-        case bind_result_code::BAD_GATEWAY:
-            return "bad gateway";
-        case bind_result_code::BAD_DNS_SERVER:
-            return "bad DNS server";
-        case bind_result_code::ALREADY_BOUND:
-            return "already bound";
-        case bind_result_code::TABLE_FULL:
-            return "no free binding";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(binding_result_code code) noexcept
-    {
-        switch (code)
-        {
-        case binding_result_code::SUCCESS:
-            return "success";
-        case binding_result_code::UNBOUND:
-            return "unbound";
-        case binding_result_code::NO_ADDRESS:
-            return "no address in use";
-        case binding_result_code::NOT_DHCP:
-            return "not DHCP";
-        case binding_result_code::RELEASING:
-            return "release under way";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(echo_state state) noexcept
-    {
-        switch (state)
-        {
-        case network_stack::echo_state::CLOSED:
-            return "closed";
-        case network_stack::echo_state::WAITING:
-            return "waiting";
-        case network_stack::echo_state::REPLIED:
-            return "replied";
-        case network_stack::echo_state::UNREACHABLE:
-            return "unreachable";
-        case network_stack::echo_state::NO_ROUTE:
-            return "no route";
-        case network_stack::echo_state::UNRESOLVED:
-            return "no ARP reply";
-        case network_stack::echo_state::NOT_SENT:
-            return "not sent";
-        case network_stack::echo_state::TIMED_OUT:
-            return "timed out";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(lookup_state state) noexcept
-    {
-        switch (state)
-        {
-        case network_stack::lookup_state::CLOSED:
-            return "closed";
-        case network_stack::lookup_state::WAITING:
-            return "waiting";
-        case network_stack::lookup_state::RESOLVED:
-            return "resolved";
-        case network_stack::lookup_state::NOT_FOUND:
-            return "not found";
-        case network_stack::lookup_state::SERVER_FAILED:
-            return "server failed";
-        case network_stack::lookup_state::TRUNCATED:
-            return "answer too long for UDP";
-        case network_stack::lookup_state::SERVER_UNREACHABLE:
-            return "server unreachable";
-        case network_stack::lookup_state::TIMED_OUT:
-            return "timed out";
-        case network_stack::lookup_state::NO_SERVER:
-            return "no DNS server";
-        case network_stack::lookup_state::BAD_NAME:
-            return "bad name";
-        }
-
-        return "unknown";
-    }
-
-    minstd::string_view network_stack::to_string(counter which) noexcept
-    {
-        return (which < counter::COUNT) ? stack_statistics::describe(which).name_ : minstd::string_view("unknown");
     }
 } // namespace minimaltcpip

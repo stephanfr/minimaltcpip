@@ -9,8 +9,8 @@
 
 #include <array>
 #include <concepts>
+#include <inplace_vector>
 #include <new>
-#include <optional>
 #include <result>
 #include <type_traits>
 
@@ -30,6 +30,10 @@
 
 namespace minimaltcpip
 {
+#ifdef INCLUDE_TEST_HELPERS
+    class network_stack_test_access;
+#endif
+
     //  Told that a datagram held for ARP was dropped, once the datagrams still held are settled: it may send, even from
     //      within a send, and what it sends is held or dropped like any other.  Never for the owner that is sending.
 
@@ -267,6 +271,10 @@ namespace minimaltcpip
         stack_time               next_deadline() const noexcept;
 
     private:
+#ifdef INCLUDE_TEST_HELPERS
+        friend class network_stack_test_access;
+#endif
+
         //  Data members
 
         const ipv4_links                                 &links_;
@@ -311,6 +319,10 @@ namespace minimaltcpip
 
         send_result              send_frame( uint32_t link, const ethernet_frame &frame );
 
+        //  Counted if it fails.
+
+        send_result              send_arp( uint32_t link, const arp_packet &packet );
+
         //  To the host itself if 'target_hardware' isn't zero, else to everyone.
 
         void                     send_arp_request( uint32_t link, ipv4_address target, const mac_address &target_hardware );
@@ -326,17 +338,14 @@ namespace minimaltcpip
         public:
             void add( control_block_id owner, send_failure failure ) noexcept
             {
-                if (count_ < failed_.size())
-                {
-                    failed_[count_++] = {.owner_ = owner, .failure_ = failure};
-                }
+                failed_.push_back({.owner_ = owner, .failure_ = failure});
             }
 
             void report( send_failure_listener &listener ) const
             {
-                for (size_t i = 0; i < count_; i++)
+                for (const failed_send &failed : failed_)
                 {
-                    listener.on_send_failed(failed_[i].owner_, failed_[i].failure_);
+                    listener.on_send_failed(failed.owner_, failed.failure_);
                 }
             }
 
@@ -347,8 +356,7 @@ namespace minimaltcpip
                 send_failure            failure_ = send_failure::NOT_SENT;
             };
 
-            minstd::array<failed_send, HELD_PLACES>        failed_{};       //  each place drops at most once
-            size_t                                         count_ = 0;
+            minstd::inplace_vector<failed_send, HELD_PLACES>        failed_;         //  each place drops at most once
         };
 
         static bool              waits_for( const held_datagram &held, const route_entry &way ) noexcept;

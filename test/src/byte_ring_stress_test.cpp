@@ -6,6 +6,7 @@
 
 #include "byte_ring.h"
 #include "net_bytes.h"
+#include "sized_buffers.h"
 #include "thread_test_support.h"
 
 //  A producer and a consumer racing on one ring.  Run under `make tsan` to have the races checked as well as the bytes.
@@ -18,7 +19,7 @@ namespace
     constexpr uint32_t STREAM = 200000;
     constexpr size_t MOST = 8;
 
-    using ring_type = byte_ring<ODD>;
+    using ring_type = SizedByteRing<ODD>;
 
     uint8_t StreamByte(uint32_t position)
     {

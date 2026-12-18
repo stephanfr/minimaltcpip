@@ -9,26 +9,39 @@
 
 namespace minimaltcpip
 {
-    //  The indices of a ring of CAPACITY places.  They run from 0 to twice the capacity, so a full ring and an empty one
-    //      differ; the place an index names is its remainder by CAPACITY.
+    //  The indices of a ring of 'capacity' places.  They run from 0 to twice the capacity, so a full ring and an empty
+    //      one differ; the place an index names is its remainder by the capacity.
 
-    template <size_t CAPACITY>
-    struct ring_indices
+    class ring_indices
     {
-        static_assert((CAPACITY > 0) && (CAPACITY <= (1U << 30)), "indices run over twice the capacity in 31 bits");
+    public:
+        static constexpr size_t MAX_CAPACITY = size_t{1} << 30;    //  indices run over twice the capacity in 31 bits
 
-        static constexpr uint32_t SPAN = 2 * static_cast<uint32_t>(CAPACITY);
+        //  A capacity past MAX_CAPACITY counts as MAX_CAPACITY, and 0 as 1.
 
-        static constexpr uint32_t advanced( uint32_t index, size_t count ) noexcept
+        explicit constexpr ring_indices( size_t capacity ) noexcept
+            : span_(2 * static_cast<uint32_t>((capacity == 0) ? 1 : (capacity < MAX_CAPACITY) ? capacity : MAX_CAPACITY))
         {
-            return static_cast<uint32_t>((index + count) % SPAN);
+        }
+
+        constexpr size_t capacity() const noexcept
+        {
+            return span_ / 2;
+        }
+
+        constexpr uint32_t advanced( uint32_t index, size_t count ) const noexcept
+        {
+            return static_cast<uint32_t>((index + count) % span_);
         }
 
         //  How far 'to', the later, is ahead.
 
-        static constexpr uint32_t between( uint32_t from, uint32_t to ) noexcept
+        constexpr uint32_t between( uint32_t from, uint32_t to ) const noexcept
         {
-            return (to + SPAN - from) % SPAN;
+            return (to + span_ - from) % span_;
         }
+
+    private:
+        uint32_t            span_;
     };
 } // namespace minimaltcpip

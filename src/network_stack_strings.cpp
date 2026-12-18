@@ -16,6 +16,8 @@ namespace minimaltcpip
             return "out of memory";
         case create_result_code::LIMITS_DIFFER:
             return "limits differ";
+        case create_result_code::BAD_BUFFER_SIZES:
+            return "bad TCP buffer sizes";
         }
 
         return "unknown";

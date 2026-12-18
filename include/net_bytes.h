@@ -177,6 +177,70 @@ namespace minimaltcpip
         byte_view second_;
     };
 
+    //  Bytes someone else owns, to write into, which must outlive the region.  A write is cut to fit, and a subregion
+    //      past the end is empty, so nothing is written outside it.
+
+    class byte_region
+    {
+    public:
+        constexpr byte_region() noexcept = default;
+
+        //  Memory from outside the library: an allocation from a memory resource.
+
+        constexpr byte_region(uint8_t *data, size_t length) noexcept
+            : data_((length == 0) ? nullptr : data),
+              length_((data == nullptr) ? 0 : length)
+        {
+        }
+
+        template <size_t LENGTH>
+        constexpr explicit byte_region(minstd::array<uint8_t, LENGTH> &bytes) noexcept
+            : data_(bytes.data()),
+              length_(LENGTH)
+        {
+        }
+
+        constexpr size_t length() const noexcept
+        {
+            return length_;
+        }
+
+        constexpr byte_view view() const noexcept
+        {
+            return byte_view(data_, length_);
+        }
+
+        //  At most 'length' bytes from 'offset'.
+
+        constexpr byte_region subregion(size_t offset, size_t length = SIZE_MAX) const noexcept
+        {
+            if (offset >= length_)
+            {
+                return byte_region();
+            }
+
+            return byte_region(data_ + offset, minstd::min(length, length_ - offset));
+        }
+
+        //  Writes as much of 'bytes' as fits from 'offset', and returns how much that was.
+
+        size_t put(size_t offset, byte_view bytes) noexcept
+        {
+            const byte_region room = subregion(offset, bytes.length());
+
+            if (room.length_ > 0)
+            {
+                memcpy(room.data_, bytes.data(), room.length_);
+            }
+
+            return room.length_;
+        }
+
+    private:
+        uint8_t *data_ = nullptr;
+        size_t length_ = 0;
+    };
+
     //  Up to CAPACITY bytes of its own, written in order.  What doesn't fit is cut off, so nothing is written past the
     //      storage, and only what was written can be read.
     //

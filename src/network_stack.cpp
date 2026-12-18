@@ -156,11 +156,25 @@ namespace minimaltcpip
     static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
     static_assert(dns_query::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
 
-    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, uint32_t limits)
+    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, tcp_buffer_sizes tcp_buffers,
+                                                       uint32_t limits)
     {
         if (limits != network_stack_limits::SIGNATURE)
         {
             return minstd::unexpected(create_result_code::LIMITS_DIFFER);
+        }
+
+        if ((tcp_buffers.send_ == 0) || (tcp_buffers.send_ > ring_indices::MAX_CAPACITY) || (tcp_buffers.receive_ < 2 * network_stack_limits::MAX_TCP_READ) ||
+            (tcp_buffers.receive_ > tcp_connection_block::MAX_RECEIVE_BUFFER))
+        {
+            return minstd::unexpected(create_result_code::BAD_BUFFER_SIZES);
+        }
+
+        tcp_buffer_storage::allocate_result buffers = tcp_buffer_storage::allocate(resource, tcp_buffers, MAX_TCP_CONNECTIONS);
+
+        if (!buffers)
+        {
+            return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
         }
 
         void *const memory = resource.allocate(sizeof(network_stack), alignof(network_stack));
@@ -170,11 +184,12 @@ namespace minimaltcpip
             return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
         }
 
-        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key), resource);
+        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key, minstd::move(*buffers)), resource);
     }
 
-    network_stack::network_stack(const stack_key &key)
+    network_stack::network_stack(const stack_key &key, tcp_buffer_storage &&tcp_buffers)
         : output_(links_, statistics_, *this),
+          tcp_buffers_(minstd::move(tcp_buffers)),
           dns_random_(key, secure_random::purpose::DNS),
           local_network_random_(key, secure_random::purpose::LOCAL_NETWORK),
           isn_(key)
@@ -190,6 +205,11 @@ namespace minimaltcpip
         {
             minstd::contract_violation("network_stack destroyed with an owner still open", __FILE__, __LINE__);
         }
+    }
+
+    tcp_buffer_sizes network_stack::buffer_sizes() const noexcept
+    {
+        return tcp_buffers_.sizes();
     }
 
     void network_stack::check_serialized() const
@@ -1771,13 +1791,14 @@ namespace minimaltcpip
             time_wait_.remove(endpoints);
         }
 
-        const control_block_id which = *connections_.allocate(tcp_connection_setup{.addresses_ = addresses,
-                                                                                   .ports_ = ports,
-                                                                                   .initial_sequence_ = initial_sequence,
-                                                                                   .receive_mss_ = mss_for(link_mtu),
-                                                                                   .path_mss_ = mss_for(path_mtu),
-                                                                                   .give_up_after_ = give_up_after,
-                                                                                   .no_delay_ = no_delay});
+        const tcp_connection_setup setup{.addresses_ = addresses,
+                                         .ports_ = ports,
+                                         .initial_sequence_ = initial_sequence,
+                                         .receive_mss_ = mss_for(link_mtu),
+                                         .path_mss_ = mss_for(path_mtu),
+                                         .give_up_after_ = give_up_after,
+                                         .no_delay_ = no_delay};
+        const control_block_id which = *connections_.allocate(setup, tcp_buffers_.for_slot(connections_.peek_free()->slot_));
 
         connections_.find(which)->order_ = ++tcp_order_;
         (void)dispatcher_.bind(dispatch_key::for_tcp(endpoints), which);     //  can't fail: nothing has the four-tuple

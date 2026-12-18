@@ -39,7 +39,8 @@ namespace
 
     constexpr uint32_t MAX_TCP_CONNECTIONS = network_stack_test_access::MAX_TCP_CONNECTIONS;
     constexpr uint32_t MAX_TCP_LISTENERS = network_stack_test_access::MAX_TCP_LISTENERS;
-    constexpr size_t SEND_BUFFER = tcp_connection_block::SEND_BUFFER;
+    constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
+    constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
 
     template <typename RESULT>
     auto Started(RESULT &&result)

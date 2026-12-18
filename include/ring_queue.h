@@ -62,7 +62,9 @@ namespace minimaltcpip
     class ring_queue
     {
     private:
-        using indices = ring_indices<CAPACITY>;
+        static_assert((CAPACITY > 0) && (CAPACITY <= ring_indices::MAX_CAPACITY));
+
+        static constexpr ring_indices indices{CAPACITY};
 
     public:
         using status_result = minstd::status_result<ring_queue_result_code>;
@@ -78,7 +80,7 @@ namespace minimaltcpip
 
         size_t size() const noexcept
         {
-            return indices::between(start_.load(), end_.load());
+            return indices.between(start_.load(), end_.load());
         }
 
         status_result push_back( const T &value )
@@ -102,7 +104,7 @@ namespace minimaltcpip
         {
             const uint32_t end = end_.load();
 
-            if (indices::between(start_.load(), end) == CAPACITY)
+            if (indices.between(start_.load(), end) == CAPACITY)
             {
                 return minstd::unexpected(ring_queue_result_code::FULL);
             }
@@ -114,12 +116,12 @@ namespace minimaltcpip
         {
             const uint32_t end = end_.load();
 
-            if (indices::between(start_.load(), end) == CAPACITY)
+            if (indices.between(start_.load(), end) == CAPACITY)
             {
                 return minstd::unexpected(ring_queue_result_code::FULL);
             }
 
-            end_.store(indices::advanced(end, 1));
+            end_.store(indices.advanced(end, 1));
 
             return {};
         }
@@ -147,7 +149,7 @@ namespace minimaltcpip
                 return minstd::unexpected(ring_queue_result_code::EMPTY);
             }
 
-            start_.store(indices::advanced(start, 1));
+            start_.store(indices.advanced(start, 1));
 
             return {};
         }

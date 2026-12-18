@@ -44,6 +44,7 @@
 #include "stack_key.h"
 #include "stack_owners.h"
 #include "stack_time.h"
+#include "tcp_buffer_storage.h"
 #include "tcp_connection_block.h"
 #include "tcp_isn_generator.h"
 #include "tcp_time_wait_table.h"
@@ -77,8 +78,9 @@ namespace minimaltcpip
 	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
 	//      doesn't matter.
 	//
-	//      It holds its tables and queues inline, some 325 KB with the default limits.  create() allocates them all at
-	//      once, and is the only way to make one, so none can be on a task stack or without a key.
+	//      It holds its tables and queues inline, some 70 KB with the default limits, and its TCP connections' buffers in
+	//      an allocation of their own.  create() allocates both at once, and is the only way to make one, so none can be
+	//      on a task stack or without a key.
 
 #ifdef INCLUDE_TEST_HELPERS
 	class network_stack_test_access;
@@ -131,8 +133,9 @@ namespace minimaltcpip
 
 		struct tcp_connection_record
 		{
-			explicit tcp_connection_record( const tcp_connection_setup&        setup ) noexcept
-				: block_(setup)
+			tcp_connection_record( const tcp_connection_setup&        setup,
+                                   tcp_buffer_regions                 buffers ) noexcept
+				: block_(setup, buffers)
 			{
 			}
 
@@ -275,6 +278,7 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			OUT_OF_MEMORY,
 			LIMITS_DIFFER,          //  the caller was built with other network_stack_limits than the library
+			BAD_BUFFER_SIZES,       //  a send buffer of 0, or a receive buffer under 2 * MAX_TCP_READ, or either past 1 GB
 		};
 
 		//  bind() checks the configuration before the interface: ALREADY_BOUND and TABLE_FULL mean it was valid.
@@ -354,13 +358,15 @@ namespace minimaltcpip
 		using listen_tcp_result = minstd::value_result<listen_tcp_result_code, tcp_listener>;
 
 
-		//  A stack in memory from 'resource', its only allocation.  'resource' must outlive the stack, and the stack every
-		//      reference to it.  A success always holds one.  Destroying the stack sends nothing: begin_release() a binding
-		//      first to give its DHCP lease back.  Each stack needs a key of its own.  Leave 'limits' out: it carries
-		//      the limits the caller was built with, to compare with the library's.
+		//  A stack in memory from 'resource', in two allocations: the stack, and every TCP connection's buffers, of
+		//      'tcp_buffers' sizes.  'resource' must outlive the stack, and the stack every reference to it.  A success
+		//      always holds one.  Destroying the stack sends nothing: begin_release() a binding first to give its DHCP lease
+		//      back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the caller was built
+		//      with, to compare with the library's.
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
                                              const stack_key&                     key,
+                                             tcp_buffer_sizes                     tcp_buffers = {},
                                              uint32_t                             limits = network_stack_limits::SIGNATURE );
 
 		//  Every binding, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
@@ -521,6 +527,8 @@ namespace minimaltcpip
 		}
 
 		//  Every counter with its name and description.
+		minimaltcpip::tcp_buffer_sizes        buffer_sizes() const noexcept;
+
 		const stack_statistics&      statistics() const noexcept
 		{
 			return statistics_;
@@ -550,6 +558,7 @@ namespace minimaltcpip
 		control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>                    echoes_;
 		control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>                lookups_;
 		control_block_table<udp_socket_block, control_block_kind::UDP_SOCKET, MAX_UDP_SOCKETS>        sockets_;
+		tcp_buffer_storage                                                                                          tcp_buffers_;   //  outlives connections_
 		control_block_table<tcp_connection_record, control_block_kind::TCP_CONNECTION, MAX_TCP_CONNECTIONS>        connections_;
 		control_block_table<tcp_listener_record, control_block_kind::TCP_LISTENER, MAX_TCP_LISTENERS>        listeners_;
 
@@ -663,7 +672,8 @@ namespace minimaltcpip
 			return MAX_OWNERS;
 		}
 
-		explicit                     network_stack( const stack_key&        key );
+		                             network_stack( const stack_key&             key,
+                                                    tcp_buffer_storage&&        tcp_buffers );
 
 		control_block_id             binding_id( uint32_t        binding ) const noexcept
 		{

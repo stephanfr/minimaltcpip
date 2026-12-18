@@ -76,6 +76,15 @@ namespace minimaltcpip
         bool                    no_delay_ = false;          //  Nagle off (RFC 9293 MUST-17)
     };
 
+    //  Where a connection keeps what it has to send and what it has received: someone else's, outliving it.  Their
+    //      lengths are the buffers' sizes.
+
+    struct tcp_buffer_regions
+    {
+        byte_region             send_;
+        byte_region             receive_;
+    };
+
     struct tcp_input
     {
         tcp_segment             segment_;                   //  its payload is borrowed: valid only during the call
@@ -143,15 +152,6 @@ namespace minimaltcpip
         static constexpr uint8_t MAX_WINDOW_SHIFT = 14;                 //  RFC 7323 2.3
         static constexpr milliseconds BUSY_RETRY{1};                    //  how soon to try a full interface again
 
-        //  More could never be in flight, whatever the peer offers.
-
-        static constexpr uint32_t LARGEST_WINDOW =
-            static_cast<uint32_t>(minstd::max<size_t>(network_stack_limits::TCP_SEND_BUFFER, UINT16_MAX));
-
-        static constexpr uint8_t RECEIVE_SHIFT = tcp_window_shift_for(network_stack_limits::TCP_RECEIVE_BUFFER);
-
-        static_assert(RECEIVE_SHIFT <= MAX_WINDOW_SHIFT, "a window can't be larger than 1 GB");
-
         enum class owed_ack : uint32_t
         {
             NONE = 0,
@@ -168,17 +168,19 @@ namespace minimaltcpip
         };
 
     public:
-        static constexpr size_t SEND_BUFFER = network_stack_limits::TCP_SEND_BUFFER;
-        static constexpr size_t RECEIVE_BUFFER = network_stack_limits::TCP_RECEIVE_BUFFER;
+        //  The largest receive buffer a window can offer all of (RFC 7323 2.3).
+
+        static constexpr size_t MAX_RECEIVE_BUFFER = size_t{UINT16_MAX} << MAX_WINDOW_SHIFT;
 
         using send_result = minstd::value_result<tcp_connection_result_code, size_t>;
         using receive_result = minstd::value_result<tcp_connection_result_code, byte_view>;
         using shutdown_result = minstd::status_result<tcp_connection_result_code>;
         using error_result = minstd::value_result<tcp_connection_result_code, tcp_error>;
 
-        //  CLOSED, with nothing sent until connect() or accept().
+        //  CLOSED, with nothing sent until connect() or accept().  A receive buffer past MAX_RECEIVE_BUFFER is used only
+        //      up to it.
 
-        explicit tcp_connection_block(const tcp_connection_setup &setup) noexcept;
+        tcp_connection_block(const tcp_connection_setup &setup, tcp_buffer_regions buffers) noexcept;
 
         //  Sends a SYN: SYN-SENT.
 
@@ -271,6 +273,8 @@ namespace minimaltcpip
         tcp_time_wait_entry time_wait_entry() const noexcept;
 
     private:
+        tcp_send_buffer                         send_buffer_;               //  first: what follows is sized from them
+        tcp_receive_buffer<>                    receive_buffer_;
         tcp_connection_setup                    setup_;
         tcp_state                               state_ = tcp_state::CLOSED;
         tcp_ending                              ending_ = tcp_ending::OPEN;
@@ -300,7 +304,7 @@ namespace minimaltcpip
         minstd::optional<tcp_error>             error_;
 
         uint32_t                                cwnd_ = 0;
-        uint32_t                                ssthresh_ = LARGEST_WINDOW;  //  RFC 5681 3.1: as high as a window can be
+        uint32_t                                ssthresh_;                  //  RFC 5681 3.1: at first, as high as a window can be
         uint32_t                                acked_bytes_ = 0;           //  in congestion avoidance, toward the next segment
         stack_time                              last_sent_;                 //  data, for the restart after idle
         minstd::optional<tcp_sequence>          resend_from_;               //  after an RTO or a smaller path MTU, the next
@@ -335,9 +339,6 @@ namespace minimaltcpip
         minstd::optional<tcp_sequence>          fin_at_;                    //  the peer's FIN, which may be past a gap
         stack_time                              next_challenge_;
         stack_time                              next_correction_;
-
-        tcp_send_buffer<SEND_BUFFER>            send_buffer_;
-        tcp_receive_buffer<RECEIVE_BUFFER>      receive_buffer_;
 
         step on_syn_sent(const tcp_input &input, control_block_sender &sender);
         step on_synchronized(const tcp_input &input, control_block_sender &sender);
@@ -392,6 +393,8 @@ namespace minimaltcpip
         bool sending() const noexcept;
         bool receiving() const noexcept;
         uint32_t largest_window() const noexcept;
+        uint32_t largest_in_flight() const noexcept;
+        uint8_t offered_shift() const noexcept;
         uint16_t window_field(bool syn) const noexcept;
         tcp_sack_blocks blocks_to_report() const noexcept;
         uint32_t segment_room() const noexcept;

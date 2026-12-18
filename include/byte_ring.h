@@ -17,7 +17,7 @@
 
 namespace minimaltcpip
 {
-    //  Up to CAPACITY bytes held inline, first in, first out, and any of them can be read without taking them out.
+    //  Bytes held in a region it is given, first in, first out, and any of them can be read without taking them out.
     //      What doesn't fit is refused.  Bytes can also be written into the free space past the end, and added later,
     //      until the ring is sealed.
     //
@@ -26,7 +26,8 @@ namespace minimaltcpip
     //      indices are 32-bit atomics, sequentially consistent, so a flag stored by one side after its index is seen by
     //      the other with the index.
     //
-    //      byte_ring<16> ring;
+    //      minstd::array<uint8_t, 16> storage;
+    //      byte_ring ring{byte_region(storage)};
     //
     //      const size_t taken = ring.append(data);                     //  the producer: as much of 'data' as fits
     //      const byte_pieces first = ring.pieces(0, 4);                //  the consumer: still in the ring
@@ -34,29 +35,37 @@ namespace minimaltcpip
     //
     //      A consumer that only reads in order can use next() and unread() instead of pieces(), consume() and length().
 
-    template <size_t CAPACITY>
     class byte_ring
     {
     private:
-        using indices = ring_indices<CAPACITY>;
-
         static constexpr uint32_t SEALED = 1U << 31;            //  in end_, above every index
 
     public:
-        //  The storage isn't cleared, as it can be large: only what was written is ever read.
+        //  Holds up to the region's length, or ring_indices::MAX_CAPACITY.  The region must outlive the ring, and isn't
+        //      cleared, as it can be large: only what was written is ever read.
 
-        byte_ring() noexcept
+        explicit byte_ring(byte_region storage) noexcept
+            : storage_(storage.subregion(0, ring_indices::MAX_CAPACITY)),
+              indices_(storage_.length())
         {
+        }
+
+        byte_ring(const byte_ring &) = delete;
+        byte_ring &operator=(const byte_ring &) = delete;
+
+        size_t capacity() const noexcept
+        {
+            return storage_.length();
         }
 
         size_t length() const noexcept
         {
-            return indices::between(start_.load(), end_.load() & ~SEALED);
+            return indices_.between(start_.load(), end_.load() & ~SEALED);
         }
 
         size_t remaining() const noexcept
         {
-            return CAPACITY - length();
+            return capacity() - length();
         }
 
         bool sealed() const noexcept
@@ -91,11 +100,11 @@ namespace minimaltcpip
                 return 0;
             }
 
-            const size_t free = CAPACITY - indices::between(start_.load(), end);
+            const size_t free = capacity() - indices_.between(start_.load(), end);
             const size_t room = (offset < free) ? free - offset : 0;
             const size_t count = minstd::min(bytes.length(), room);
-            const size_t position = indices::advanced(end, offset) % CAPACITY;
-            const size_t before_wrap = minstd::min(count, CAPACITY - position);
+            const size_t position = indices_.advanced(end, offset) % indices_.capacity();
+            const size_t before_wrap = minstd::min(count, capacity() - position);
 
             store(position, bytes.first(before_wrap));
             store(0, bytes.subview(before_wrap, count - before_wrap));
@@ -118,10 +127,10 @@ namespace minimaltcpip
                     return 0;
                 }
 
-                const size_t free = CAPACITY - indices::between(start_.load(), end);
+                const size_t free = capacity() - indices_.between(start_.load(), end);
 
                 count = minstd::min(length, free);
-            } while (!end_.compare_exchange_strong(end, indices::advanced(end, count), minstd::memory_order_seq_cst, minstd::memory_order_seq_cst));
+            } while (!end_.compare_exchange_strong(end, indices_.advanced(end, count), minstd::memory_order_seq_cst, minstd::memory_order_seq_cst));
 
             return count;
         }
@@ -131,7 +140,7 @@ namespace minimaltcpip
         byte_pieces pieces(size_t offset, size_t length) const noexcept
         {
             const uint32_t start = start_.load();
-            const size_t held = indices::between(start, end_.load() & ~SEALED);
+            const size_t held = indices_.between(start, end_.load() & ~SEALED);
 
             if (offset >= held)
             {
@@ -140,10 +149,10 @@ namespace minimaltcpip
 
             const size_t available = held - offset;
             const size_t count = minstd::min(length, available);
-            const size_t position = indices::advanced(start, offset) % CAPACITY;
-            const byte_view before_wrap = byte_view(ring_).subview(position, count);
+            const size_t position = indices_.advanced(start, offset) % indices_.capacity();
+            const byte_view before_wrap = storage_.view().subview(position, count);
 
-            return byte_pieces(before_wrap, byte_view(ring_).first(count - before_wrap.length()));
+            return byte_pieces(before_wrap, storage_.view().first(count - before_wrap.length()));
         }
 
         //  Takes out the first 'length' bytes, or all of them if there are fewer.
@@ -152,14 +161,14 @@ namespace minimaltcpip
         {
             const size_t held = this->length();
 
-            start_.store(indices::advanced(start_.load(), minstd::min(length, held)));
+            start_.store(indices_.advanced(start_.load(), minstd::min(length, held)));
         }
 
         //  What next() hasn't given.
 
         size_t unread() const noexcept
         {
-            return indices::between(read_.load(), end_.load() & ~SEALED);
+            return indices_.between(read_.load(), end_.load() & ~SEALED);
         }
 
         //  Takes out what the last next() gave, then gives the oldest bytes left, where they lie: up to 'most', and no
@@ -171,28 +180,26 @@ namespace minimaltcpip
 
             start_.store(read);
 
-            const size_t held = indices::between(read, end_.load() & ~SEALED);
-            const byte_view bytes = byte_view(ring_).subview(read % CAPACITY, minstd::min(most, held));
+            const size_t held = indices_.between(read, end_.load() & ~SEALED);
+            const byte_view bytes = storage_.view().subview(read % indices_.capacity(), minstd::min(most, held));
 
-            read_.store(indices::advanced(read, bytes.length()));
+            read_.store(indices_.advanced(read, bytes.length()));
 
             return bytes;
         }
 
     private:
+        byte_region                         storage_;
+        ring_indices                        indices_;
         minstd::atomic<uint32_t>            start_{0};          //  the consumer's
         minstd::atomic<uint32_t>            read_{0};           //  the consumer's: where next() goes on
         minstd::atomic<uint32_t>            end_{0};            //  the producer's, and SEALED
-        minstd::array<uint8_t, CAPACITY>    ring_;
 
         //  Within the ring: put_past_end() has cut 'bytes' to fit.
 
         void store( size_t position, byte_view bytes ) noexcept
         {
-            if (!bytes.empty())
-            {
-                memcpy(ring_.data() + position, bytes.data(), bytes.length());
-            }
+            (void)storage_.put(position, bytes);
         }
     };
 } // namespace minimaltcpip

@@ -296,7 +296,7 @@ namespace
             }
 
             const bool waits_to_shut_down = (sent_ == plan_.length_) && Connecting(status.state_);
-            const bool has_room = (status.queued_ < tcp_connection_block::SEND_BUFFER) && !waits_to_shut_down;
+            const bool has_room = (status.queued_ < network_stack_limits::TCP_SEND_BUFFER) && !waits_to_shut_down;
 
             if (writer_.Asleep(connection_) && (closed || shut_down_ || has_room))
             {

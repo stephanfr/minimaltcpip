@@ -9,6 +9,8 @@
 #include "tcp.h"
 #include "tcp_buffers.h"
 
+#include "sized_buffers.h"
+
 namespace
 {
     using namespace minimaltcpip;
@@ -33,16 +35,15 @@ namespace
     //  Writes the stream's bytes [begin, end) to a buffer whose in-order bytes end at 'in_order', and returns how far
     //      what is in order grew.
 
-    template <size_t CAPACITY, size_t RANGES>
-    size_t WriteAt(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t in_order, size_t begin, size_t end)
+    template <size_t RANGES>
+    size_t WriteAt(tcp_receive_buffer<RANGES> &buffer, size_t in_order, size_t begin, size_t end)
     {
         const byte_buffer<4096> data = Stream<4096>(begin, end - begin);
 
         return buffer.write(data.view(), begin - in_order);
     }
 
-    template <size_t CAPACITY>
-    void CheckCopy(const tcp_send_buffer<CAPACITY> &buffer, size_t offset, size_t length, size_t position, size_t expected_length)
+    void CheckCopy(const tcp_send_buffer &buffer, size_t offset, size_t length, size_t position, size_t expected_length)
     {
         byte_buffer<tcp_segment::MAX_PAYLOAD> copied;
 
@@ -56,8 +57,8 @@ namespace
 
     //  One read, or two where the ring wraps.  Returns how much is still being read: what the last one gave.
 
-    template <size_t CAPACITY, size_t RANGES>
-    size_t CheckRead(tcp_receive_buffer<CAPACITY, RANGES> &buffer, size_t position, size_t expected_length)
+    template <size_t RANGES>
+    size_t CheckRead(tcp_receive_buffer<RANGES> &buffer, size_t position, size_t expected_length)
     {
         byte_buffer<network_stack_limits::MAX_TCP_READ> bytes;
 
@@ -93,7 +94,7 @@ namespace
 
     TEST(TcpSendBufferTests, StartsEmpty)
     {
-        const tcp_send_buffer<SMALL> buffer;
+        const SizedSendBuffer<SMALL> buffer;
 
         CHECK_EQUAL(0U, buffer.length());
         CHECK_EQUAL(SMALL, buffer.remaining());
@@ -102,7 +103,7 @@ namespace
 
     TEST(TcpSendBufferTests, AppendTakesWhatFitsAndSaysHowMuch)
     {
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         const byte_buffer<64> first = Stream(0, 12);
         const byte_buffer<64> second = Stream(12, 12);
 
@@ -118,7 +119,7 @@ namespace
 
     TEST(TcpSendBufferTests, ACopyLeavesItsBytesQueued)
     {
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         const byte_buffer<64> data = Stream(0, 6);
 
         buffer.append(data.view());
@@ -136,7 +137,7 @@ namespace
 
     TEST(TcpSendBufferTests, AcknowledgingFreesFromTheFront)
     {
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         const byte_buffer<64> data = Stream(0, 6);
 
         buffer.append(data.view());
@@ -160,7 +161,7 @@ namespace
         //  Each round queues, then frees, a different amount, so the start passes every position and appends are cut off
         //      when the ring is full.
 
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         size_t acknowledged = 0;
         size_t queued = 0;
 
@@ -189,7 +190,7 @@ namespace
 
     TEST(TcpSendBufferTests, ACopyHoldsAtMostOneSegment)
     {
-        tcp_send_buffer<4096> buffer;
+        SizedSendBuffer<4096> buffer;
         const byte_buffer<4096> data = Stream<4096>(0, 4096);
 
         CHECK_EQUAL(4096U, buffer.append(data.view()));
@@ -200,7 +201,7 @@ namespace
 
     TEST(TcpReceiveBufferTests, StartsEmptyWithTheWholeWindow)
     {
-        tcp_receive_buffer<SMALL> buffer;
+        SizedReceiveBuffer<SMALL> buffer;
 
         CHECK_EQUAL(0U, buffer.length());
         CHECK_EQUAL(SMALL, buffer.window());
@@ -209,7 +210,7 @@ namespace
 
     TEST(TcpReceiveBufferTests, WriteTakesWhatFitsAndTheWindowShrinks)
     {
-        tcp_receive_buffer<SMALL> buffer;
+        SizedReceiveBuffer<SMALL> buffer;
         const byte_buffer<64> first = Stream(0, 12);
         const byte_buffer<64> second = Stream(12, 12);
 
@@ -230,7 +231,7 @@ namespace
 
     TEST(TcpReceiveBufferTests, WhatAReadGaveStaysUntilTheNextRead)
     {
-        tcp_receive_buffer<SMALL> buffer;
+        SizedReceiveBuffer<SMALL> buffer;
         const byte_buffer<64> first = Stream(0, 10);
         const byte_buffer<64> second = Stream(10, SMALL);
 
@@ -251,7 +252,7 @@ namespace
 
     TEST(TcpReceiveBufferTests, AReadTakesAtMostMaxReadInOrder)
     {
-        tcp_receive_buffer<8192> buffer;
+        SizedReceiveBuffer<8192> buffer;
         const byte_buffer<8192> data = Stream<8192>(0, 5000);
 
         CHECK_EQUAL(5000U, buffer.write(data.view()));
@@ -271,7 +272,7 @@ namespace
 
         constexpr size_t CAPACITY = 3000;
 
-        tcp_receive_buffer<CAPACITY> buffer;
+        SizedReceiveBuffer<CAPACITY> buffer;
         size_t read = 0;
         size_t held = 0;
         size_t written = 0;
@@ -299,7 +300,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, TextPastAGapWaitsInTheWindowUntilTheGapFills)
     {
-        tcp_receive_buffer<SMALL> buffer;
+        SizedReceiveBuffer<SMALL> buffer;
 
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 4, 8));
         CHECK_EQUAL(0U, buffer.length());
@@ -316,7 +317,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, RangesThatOverlapOrTouchJoin)
     {
-        tcp_receive_buffer<64> buffer;
+        SizedReceiveBuffer<64> buffer;
 
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 4, 6));
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 6, 8));
@@ -343,7 +344,7 @@ namespace
 
         for (const auto &order : PIECES)
         {
-            tcp_receive_buffer<64> buffer;
+            SizedReceiveBuffer<64> buffer;
 
             for (const size_t piece : order)
             {
@@ -358,7 +359,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, TextPastTheWindowIsCutOff)
     {
-        tcp_receive_buffer<SMALL> buffer;
+        SizedReceiveBuffer<SMALL> buffer;
 
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 12, 20));
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 16, 20));
@@ -371,7 +372,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, TheFurthestRangeIsForgottenWhenThereAreTooMany)
     {
-        tcp_receive_buffer<64, 4> buffer;
+        SizedReceiveBuffer<64, 4> buffer;
 
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 18, 20));
         CHECK_EQUAL(0U, WriteAt(buffer, 0, 2, 4));
@@ -394,7 +395,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, TheRangesWrittenToLastComeFirstUpToAsManyAsAnAckReports)
     {
-        tcp_receive_buffer<200, 8> buffer;
+        SizedReceiveBuffer<200, 8> buffer;
 
         const auto CheckLatest = [&buffer](size_t count, const size_t(&ranges)[4][2])
         {
@@ -431,7 +432,7 @@ namespace
 
     TEST(TcpReceiveBufferGapTests, FillingTheFirstGapLeavesTheRangesPastTheNext)
     {
-        tcp_receive_buffer<64> buffer;
+        SizedReceiveBuffer<64> buffer;
 
         CHECK_EQUAL(4U, WriteAt(buffer, 0, 0, 4));
         CHECK_EQUAL(0U, WriteAt(buffer, 4, 8, 12));
@@ -452,7 +453,7 @@ namespace
 
         constexpr size_t CAPACITY = 3000;
 
-        tcp_receive_buffer<CAPACITY> buffer;
+        SizedReceiveBuffer<CAPACITY> buffer;
         size_t read = 0;
         size_t written = 0;
 
@@ -487,7 +488,7 @@ namespace
 
     TEST(TcpBufferFlagTests, AnAppendShortOfRoomIsToldOnceThereIsRoom)
     {
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         const byte_buffer<64> data = Stream(0, 20);
 
         CHECK_EQUAL(10U, buffer.append(data.view().first(10)));
@@ -504,7 +505,7 @@ namespace
 
     TEST(TcpBufferFlagTests, ASealedSendBufferTakesNothingAndTellsAWriterThatWaitsOnce)
     {
-        tcp_send_buffer<SMALL> buffer;
+        SizedSendBuffer<SMALL> buffer;
         const byte_buffer<64> data = Stream(0, 20);
 
         CHECK_EQUAL(SMALL, buffer.append(data.view()));
@@ -522,7 +523,7 @@ namespace
 
     TEST(TcpBufferFlagTests, AReaderThatFindsNothingWaitsUntilTaken)
     {
-        tcp_receive_buffer<SMALL, 2> buffer;
+        SizedReceiveBuffer<SMALL, 2> buffer;
 
         CHECK_TRUE(buffer.take_reader_waiting());       //  before any read
         CHECK_FALSE(buffer.take_reader_waiting());
@@ -541,7 +542,7 @@ namespace
 
     TEST(TcpBufferFlagTests, AFinishedBufferSaysSo)
     {
-        tcp_receive_buffer<SMALL, 2> buffer;
+        SizedReceiveBuffer<SMALL, 2> buffer;
 
         CHECK_FALSE(buffer.finished());
 
@@ -552,7 +553,7 @@ namespace
 
     TEST(TcpBufferFlagTests, AWindowUpdateIsDueOnceReadsFreeTheSpaceSet)
     {
-        tcp_receive_buffer<SMALL, 2> buffer;
+        SizedReceiveBuffer<SMALL, 2> buffer;
 
         CHECK_FALSE(buffer.window_update_due());        //  until the stack sets where
 

@@ -28,10 +28,21 @@ namespace minimaltcpip
     //      rest.  An append that finds too little room asks to hear when there is more: take_wants_room() tells the
     //      stack, which never misses one.
 
-    template <size_t CAPACITY>
     class tcp_send_buffer
     {
     public:
+        //  The region must outlive the buffer.
+
+        explicit tcp_send_buffer(byte_region storage) noexcept
+            : ring_(storage)
+        {
+        }
+
+        size_t capacity() const noexcept
+        {
+            return ring_.capacity();
+        }
+
         size_t length() const noexcept
         {
             return ring_.length();
@@ -101,7 +112,7 @@ namespace minimaltcpip
         }
 
     private:
-        byte_ring<CAPACITY>     ring_;
+        byte_ring               ring_;
         wake_flag               wants_room_;
     };
 
@@ -113,7 +124,7 @@ namespace minimaltcpip
     //      there is more, and window_update_due() tells the reader when it has freed enough that the stack should
     //      offer a wider window.  What a read gave stays in the buffer until the next read, so it is not yet free.
 
-    template <size_t CAPACITY, size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
+    template <size_t RANGES = network_stack_limits::TCP_OUT_OF_ORDER_RANGES>
     class tcp_receive_buffer
     {
     private:
@@ -138,6 +149,18 @@ namespace minimaltcpip
         using held_ranges = minstd::array<minstd::optional<held_range>, tcp_sack_blocks::capacity()>;
 
         static constexpr size_t MAX_READ = network_stack_limits::MAX_TCP_READ;
+
+        //  The region must outlive the buffer.
+
+        explicit tcp_receive_buffer(byte_region storage) noexcept
+            : ring_(storage)
+        {
+        }
+
+        size_t capacity() const noexcept
+        {
+            return ring_.capacity();
+        }
 
         //  What is in order and hasn't been read.
 
@@ -282,7 +305,7 @@ namespace minimaltcpip
     private:
         static constexpr uint32_t NO_WINDOW_UPDATE = UINT32_MAX;
 
-        byte_ring<CAPACITY>                 ring_;
+        byte_ring                           ring_;
         minstd::atomic<uint32_t>            finished_{0};
         wake_flag                           reader_waiting_{true};
         minstd::atomic<uint32_t>            window_update_at_{NO_WINDOW_UPDATE};

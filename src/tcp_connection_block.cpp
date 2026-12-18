@@ -8,9 +8,12 @@
 
 namespace minimaltcpip
 {
-    tcp_connection_block::tcp_connection_block(const tcp_connection_setup &setup) noexcept
-        : setup_(setup),
+    tcp_connection_block::tcp_connection_block(const tcp_connection_setup &setup, tcp_buffer_regions buffers) noexcept
+        : send_buffer_(buffers.send_),
+          receive_buffer_(buffers.receive_.subregion(0, MAX_RECEIVE_BUFFER)),
+          setup_(setup),
           peer_segment_(minstd::min(setup.receive_mss_, DEFAULT_MSS)),
+          ssthresh_(largest_in_flight()),
           snd_una_(setup.initial_sequence_),
           snd_nxt_(setup.initial_sequence_),
           rcv_wnd_(largest_window())
@@ -736,7 +739,7 @@ namespace minimaltcpip
             }
         }
 
-        cwnd_ = minstd::min(cwnd_, LARGEST_WINDOW);
+        cwnd_ = minstd::min(cwnd_, largest_in_flight());
     }
 
     //  RFC 6298 5.4 to 5.6.  A retransmission isn't timed, so its ACK can't be mistaken for the first one's (Karn).  For
@@ -1099,7 +1102,7 @@ namespace minimaltcpip
             return SIZE_MAX;
         }
 
-        const size_t least = minstd::min<size_t>(RECEIVE_BUFFER / 2, send_mss_);
+        const size_t least = minstd::min<size_t>(receive_buffer_.capacity() / 2, send_mss_);
         const size_t known = (rcv_adv_ > rcv_nxt_) ? (rcv_adv_ - rcv_nxt_) : 0;
         const size_t opened = rcv_wnd_ + least;
         const size_t larger = minstd::max(known + 1, 2 * known);
@@ -1246,7 +1249,7 @@ namespace minimaltcpip
         if (scaling_)
         {
             send_shift_ = minstd::min(*syn.window_shift(), MAX_WINDOW_SHIFT);
-            receive_shift_ = RECEIVE_SHIFT;
+            receive_shift_ = offered_shift();
         }
 
         rcv_wnd_ = largest_window();        //  nothing has arrived yet
@@ -1378,7 +1381,19 @@ namespace minimaltcpip
     {
         const uint32_t most = static_cast<uint32_t>(UINT16_MAX) << receive_shift_;
 
-        return static_cast<uint32_t>(minstd::min<size_t>(RECEIVE_BUFFER, most));
+        return static_cast<uint32_t>(minstd::min<size_t>(receive_buffer_.capacity(), most));
+    }
+
+    //  More could never be in flight, whatever the peer offers.
+
+    uint32_t tcp_connection_block::largest_in_flight() const noexcept
+    {
+        return static_cast<uint32_t>(minstd::max<size_t>(send_buffer_.capacity(), UINT16_MAX));
+    }
+
+    uint8_t tcp_connection_block::offered_shift() const noexcept
+    {
+        return tcp_window_shift_for(receive_buffer_.capacity());
     }
 
     //  Rounded down, so it never offers more than there is.  That can move the right edge the peer sees left by less than
@@ -1400,7 +1415,7 @@ namespace minimaltcpip
             return blocks;
         }
 
-        for (const minstd::optional<tcp_receive_buffer<RECEIVE_BUFFER>::held_range> &held : receive_buffer_.latest_ranges())
+        for (const minstd::optional<tcp_receive_buffer<>::held_range> &held : receive_buffer_.latest_ranges())
         {
             if (held)
             {
@@ -1428,7 +1443,7 @@ namespace minimaltcpip
     void tcp_connection_block::open_window() noexcept
     {
         const size_t free = minstd::min<size_t>(receive_buffer_.window(), largest_window());
-        const size_t least = minstd::min<size_t>(RECEIVE_BUFFER / 2, send_mss_);
+        const size_t least = minstd::min<size_t>(receive_buffer_.capacity() / 2, send_mss_);
 
         if ((free - rcv_wnd_) >= least)
         {
@@ -1806,7 +1821,7 @@ namespace minimaltcpip
                                            .control_ = control,
                                            .window_ = window_field(control.syn_),
                                            .mss_ = control.syn_ ? minstd::optional<uint16_t>(setup_.receive_mss_) : minstd::nullopt,
-                                           .window_shift_ = (control.syn_ && offers_scaling) ? minstd::optional<uint8_t>(RECEIVE_SHIFT) : minstd::nullopt,
+                                           .window_shift_ = (control.syn_ && offers_scaling) ? minstd::optional<uint8_t>(offered_shift()) : minstd::nullopt,
                                            .sack_permitted_ = control.syn_ && offers_sack,
                                            .sack_ = control.ack_ ? blocks_to_report() : tcp_sack_blocks()};
 

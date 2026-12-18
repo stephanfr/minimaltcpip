@@ -7,14 +7,14 @@
 #include "completion_signals.h"
 #include "fed_interface.h"
 #include "network_stack_test_access.h"
-#include "pthread_primitives.h"
+#include "pthread_platform.h"
 #include "stack_test_support.h"
 #include "thread_test_support.h"
 
 #include <sched.h>
 
-//  Threads racing the lock-free completion signals: the signals alone, then a stack shared through shared_stack over
-//      POSIX threads.  Run them under `make tsan` to have the races checked as well as the results.
+//  Threads racing the lock-free completion signals: the signals alone, then a stack on POSIX threads.  Run them under
+//      `make tsan` to have the races checked as well as the results.
 
 namespace
 {
@@ -311,18 +311,15 @@ namespace
         CHECK_EQUAL(0, failures.Count());
     }
 
-    //  The stack as an OS runs it, through shared_stack over POSIX threads.  A network thread calls run_once(); a feeder
-    //      gives the interface datagrams for four sockets, each read by a thread of its own that waits on its owner;
-    //      a lookup thread opens and closes lookups, so slots change generation meanwhile, and waits for each without
-    //      the lock.  A wait that times out with a
+    //  The stack as an OS runs it, on POSIX threads.  A network thread calls run_once(); a feeder gives the interface
+    //      datagrams for four sockets, each read by a thread of its own that waits on its owner; a lookup thread opens and
+    //      closes lookups, so slots change generation meanwhile, and waits for each.  A wait that times out with a
     //      datagram due is a lost wake-up.
 
     const ipv4_address HOST(10, 0, 2, 15);
     const ipv4_address PEER(10, 0, 2, 2);
     const mac_address HOST_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01);
     const mac_address PEER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
-
-    using PthreadStack = shared_stack<pthread_primitives>;
 
     constexpr uint32_t SOCKETS = network_stack_test_access::MAX_UDP_SOCKETS;
     constexpr uint32_t DATAGRAMS = 1500;           //  to each socket
@@ -354,66 +351,54 @@ namespace
 
     //  A bound interface, attached, and a socket on ports 5000 up.  The clock is skipped through the address check.
 
-    class SharedStackUnderTest
+    class StackUnderTest
     {
     public:
-        SharedStackUnderTest()
+        StackUnderTest()
         {
+            network_stack::bind_result bound = stack_.bind(nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now());
+
+            CHECK_TRUE(bound.has_value());
+            binding_.emplace(minstd::move(*bound));
+
+            for (uint32_t step = 0; (step < 16) && !binding_->configuration(); step++)
             {
-                const PthreadStack::guard locked = shared_.lock();
-                network_stack::bind_result bound = locked->bind(nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, pthread_primitives::now());
+                const stack_time now = stack_.now();
+                const stack_time next = stack_.next_deadline();
 
-                CHECK_TRUE(bound.has_value());
-                binding_.emplace(minstd::move(*bound));
-
-                for (uint32_t step = 0; (step < 16) && !binding_->configuration(); step++)
+                if (next > now)
                 {
-                    const stack_time now = pthread_primitives::now();
-                    const stack_time next = locked->next_deadline();
-
-                    if (next > now)
-                    {
-                        pthread_primitives::advance(next - now);
-                    }
-
-                    locked->poll(pthread_primitives::now());
+                    pthread_platform::advance(next - now);
                 }
 
-                CHECK_TRUE(binding_->configuration().has_value());
-
-                for (uint32_t i = 0; i < SOCKETS; i++)
-                {
-                    network_stack::open_udp_result opened = locked->open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
-
-                    CHECK_TRUE(opened.has_value());
-                    sockets_[i].emplace(minstd::move(*opened));
-                }
+                stack_.poll(stack_.now());
             }
 
-            CHECK_TRUE(shared_.attach(nic_).has_value());
+            CHECK_TRUE(binding_->configuration().has_value());
+
+            for (uint32_t i = 0; i < SOCKETS; i++)
+            {
+                network_stack::open_udp_result opened = stack_.open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
+
+                CHECK_TRUE(opened.has_value());
+                sockets_[i].emplace(minstd::move(*opened));
+            }
+
+            CHECK_TRUE(stack_.attach(nic_).has_value());
         }
 
-        ~SharedStackUnderTest()
+        ~StackUnderTest()
         {
-            shared_.detach(nic_);
+            stack_.detach(nic_);
 
+            for (minstd::optional<udp_socket> &socket : sockets_)
             {
-                const PthreadStack::guard locked = shared_.lock();
-
-                for (minstd::optional<udp_socket> &socket : sockets_)
-                {
-                    socket.reset();
-                }
-
-                binding_.reset();
+                socket.reset();
             }
+
+            binding_.reset();
 
             CHECK_EQUAL(0, network_stack_test_access::owners(stack_));
-        }
-
-        PthreadStack &Shared()
-        {
-            return shared_;
         }
 
         network_stack &Stack()
@@ -432,9 +417,9 @@ namespace
         }
 
     private:
-        network_stack::create_result owner_ = create_test_stack();
+        pthread_platform platform_;
+        network_stack::create_result owner_ = create_test_stack(test_key(), platform_);
         network_stack &stack_ = **owner_;
-        PthreadStack shared_{stack_};
         fed_interface nic_{HOST_MAC};
         minstd::optional<binding> binding_;
         minstd::array<minstd::optional<udp_socket>, SOCKETS> sockets_;
@@ -442,14 +427,14 @@ namespace
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(SharedStackConcurrencyTests)
+    TEST_GROUP(StackConcurrencyTests)
     {};
 #pragma GCC diagnostic pop
 
-    TEST(SharedStackConcurrencyTests, OwnersWokenByTheirOwnSignalsMissNoDatagram)
+    TEST(StackConcurrencyTests, OwnersWokenByTheirOwnSignalsMissNoDatagram)
     {
-        SharedStackUnderTest under_test;
-        PthreadStack &shared = under_test.Shared();
+        StackUnderTest under_test;
+        network_stack &stack = under_test.Stack();
         minstd::array<uint32_t, SOCKETS> received{};
         Failures failures;
         Failures lost_wakes;
@@ -459,7 +444,7 @@ namespace
         {
             while (!stop.IsSet())
             {
-                shared.run_once();
+                stack.run_once();
             }
         };
 
@@ -501,11 +486,11 @@ namespace
                 {
                     uint32_t read = 0;
 
-                    //  No lock: receiving races the network thread adding to the socket's queue.
+                    //  Receiving takes no lock: it races the network thread adding to the socket's queue.
 
                     const uint32_t next = __atomic_load_n(&received_[index_], __ATOMIC_RELAXED);
-                    const bool got = under_test_.Shared().wait_unlocked(socket, pthread_primitives::now() + WAIT_TIMEOUT, [&]()
-                                                                        {
+                    const bool got = socket.wait_until(pthread_platform::clock() + WAIT_TIMEOUT, [&]()
+                                                       {
                                                                             for (udp_socket::receive_result datagram = socket.receive(); datagram; datagram = socket.receive())
                                                                             {
                                                                                 const byte_view payload = datagram->payload_.view();
@@ -542,7 +527,7 @@ namespace
                 }
             }
 
-            SharedStackUnderTest &under_test_;
+            StackUnderTest &under_test_;
             minstd::array<uint32_t, SOCKETS> &received_;
             Failures &failures_;
             Failures &lost_wakes_;
@@ -556,15 +541,11 @@ namespace
             for (uint32_t i = 0; i < LOOKUPS; i++)
             {
                 minstd::optional<lookup> name;
+                network_stack::start_lookup_result started = stack.start_lookup("localhost", stack.now());
 
+                if (started)
                 {
-                    const PthreadStack::guard locked = shared.lock();
-                    network_stack::start_lookup_result started = locked->start_lookup("localhost", pthread_primitives::now());
-
-                    if (started)
-                    {
-                        name.emplace(minstd::move(*started));
-                    }
+                    name.emplace(minstd::move(*started));
                 }
 
                 if (!name)
@@ -573,15 +554,13 @@ namespace
                     continue;
                 }
 
-                const bool settled = shared.wait_unlocked(*name, pthread_primitives::now() + WAIT_TIMEOUT, [&]()
-                                                          { return name->state() == lookup_state::RESOLVED; });
+                const bool settled = name->wait_until(pthread_platform::clock() + WAIT_TIMEOUT, [&]()
+                                                      { return name->state() == lookup_state::RESOLVED; });
 
                 if (!settled || (name->completions() == 0) || !name->take_events().contains(completion_event::SETTLED))
                 {
                     failures.Add();
                 }
-
-                const PthreadStack::guard locked = shared.lock();
 
                 name->close();
             }

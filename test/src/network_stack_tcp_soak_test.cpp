@@ -276,25 +276,29 @@ namespace
 
     //  A send or a read that leaves the stack work to do rings it, so the loop polls before moving time on.
 
-    class Bell : public network_activity_listener
+    //  Whether a stack rang its network task since the last take.
+
+    class Bell
     {
     public:
-        void activity() override
+        explicit Bell(const test_platform &platform)
+            : platform_(platform),
+              seen_(platform.rings_)
         {
-            rung_ = true;
         }
 
         bool Take()
         {
-            const bool rung = rung_;
+            const bool rung = platform_.rings_ != seen_;
 
-            rung_ = false;
+            seen_ = platform_.rings_;
 
             return rung;
         }
 
     private:
-        bool rung_ = false;
+        const test_platform &platform_;
+        uint32_t seen_;
     };
 
     //  One end of the transfer: writes its stream as the send buffer takes it, then shuts down, and reads and checks the
@@ -444,15 +448,14 @@ namespace
 
         static LossyLink Soak(uint64_t seed)
         {
-            Bell client_bell;
-            Bell server_bell;
-            network_stack::create_result client_owner = create_test_stack(test_key(static_cast<uint8_t>(seed)));
-            network_stack::create_result server_owner = create_test_stack(test_key(static_cast<uint8_t>(seed + 100)));
+            test_platform client_platform;
+            test_platform server_platform;
+            network_stack::create_result client_owner = create_test_stack(test_key(static_cast<uint8_t>(seed)), client_platform);
+            network_stack::create_result server_owner = create_test_stack(test_key(static_cast<uint8_t>(seed + 100)), server_platform);
             network_stack &client = **client_owner;
             network_stack &server = **server_owner;
-
-            client.set_activity_listener(client_bell);
-            server.set_activity_listener(server_bell);
+            Bell client_bell(client_platform);
+            Bell server_bell(server_platform);
 
             Interface client_interface{CLIENT_MAC};
             Interface server_interface{SERVER_MAC};

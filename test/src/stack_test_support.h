@@ -16,6 +16,7 @@
 #include "control_block.h"
 #include "network_stack.h"
 #include "network_stack_test_access.h"
+#include "test_platform.h"
 
 namespace minimaltcpip
 {
@@ -37,17 +38,34 @@ namespace minimaltcpip
         return *key;
     }
 
+    //  The platform a test stack runs on unless given another: one for every test, its lock let go of whenever a stack is
+    //      made, so a test stopped while the lock was held doesn't fail the next.
+
+    inline test_platform &shared_test_platform()
+    {
+        static test_platform platform;
+
+        return platform;
+    }
+
     //  Its owner, which a test keeps beside a reference to the stack.
 
-    inline network_stack::create_result create_test_stack( const stack_key &key = test_key() )
+    inline network_stack::create_result create_test_stack( const stack_key &key, stack_platform &platform )
     {
         static minstd::pmr::malloc_free_wrapper_memory_resource resource;
 
-        network_stack::create_result created = network_stack::create(resource, key);
+        network_stack::create_result created = network_stack::create(resource, key, platform);
 
         CHECK_TRUE(created.has_value());
 
         return created;
+    }
+
+    inline network_stack::create_result create_test_stack( const stack_key &key = test_key() )
+    {
+        shared_test_platform().held_ = false;
+
+        return create_test_stack(key, shared_test_platform());
     }
 
     using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;
@@ -131,21 +149,22 @@ namespace minimaltcpip
         size_t                                size_ = 0;
     };
 
-    //  Every owner signalled since the last call, and what for, taking their events.  An owner that took its events
-    //      itself is left out.  Also checks each owner's published state.
+    //  Every owner with events since the last call, and what for, taking them.  An owner that took its events itself is
+    //      left out.  Also checks each owner's published state.
 
     inline completion_log take_completions( network_stack &stack )
     {
         completion_log log;
 
-        stack.take_signalled().for_each([&](uint32_t index)
-                                        {
-                                            const completion_log::entry taken = network_stack_test_access::take_slot(stack, index);
+        for (uint32_t index = 0; index < network_stack::MAX_OWNERS; index++)
+        {
+            const completion_log::entry taken = network_stack_test_access::take_slot(stack, index);
 
-                                            if (!taken.events_.empty())
-                                            {
-                                                log.add(taken);
-                                            } });
+            if (!taken.events_.empty())
+            {
+                log.add(taken);
+            }
+        }
 
         CHECK_TRUE_TEXT(network_stack_test_access::published_states_agree(stack), "an owner's published state is stale");
 

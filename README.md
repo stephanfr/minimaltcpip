@@ -2,13 +2,13 @@
 
 A minimal IPv4 stack for bare-metal C++: Ethernet, ARP, IPv4 with reassembly, ICMP echo, UDP, TCP, a DHCP client per
 interface and a DNS resolver.  It depends on no operating system.  Its caller gives it memory, a random key, network
-interfaces, frames and the time, and runs every call one at a time.  On an OS with tasks, `shared_stack` does that
-over the OS's own mutex, wait queues and clock.
+interfaces and a `stack_platform`: the OS's mutex, wait queues and clock.  Any task may call it, and it takes its own
+lock.
 
 - [Building](#building)
 - [The rules](#the-rules)
 - [Starting a stack](#starting-a-stack)
-- [Sharing it between tasks](#sharing-it-between-tasks)
+- [The platform](#the-platform)
 - [The network loop](#the-network-loop)
 - [Completions](#completions)
 - [Lookups, sockets and echoes](#lookups-sockets-and-echoes)
@@ -35,38 +35,36 @@ then fails, so test the result first.  `network_stack::to_string()` names the st
 
 ## The rules
 
-**One caller at a time.**  The stack is single-threaded.  Serialise every call into it, and into every owner it gave out
-(`binding`, `udp_socket`, `lookup`, `echo`, `tcp_connection`, `tcp_listener`), with one lock.  Some reads are safe
-without the lock, from any task or core: the stack's `completions()`, `take_signalled()`, `binding_progress_of()`,
-`count()` and `statistics()`, and an owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of an
-`echo` or `lookup`, and the `progress()` of a `tcp_connection` or `binding`.  A `tcp_connection`'s `send()` and `receive()`
-need no lock either, for one task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a
-`udp_socket`'s `receive()` and `take_error()`, for one task receiving: see [A UDP client](#a-udp-client).  `shared_stack`
-keeps this rule for you: see [Sharing it between tasks](#sharing-it-between-tasks).
+**Any task may call it.**  The stack takes its own lock, from the `stack_platform` given to `create()`, for each call
+that needs it, and lets go before it returns, so no caller ever holds it.  The same goes for every owner it gave out
+(`binding`, `udp_socket`, `lookup`, `echo`, `tcp_connection`, `tcp_listener`).  Some calls never take it, and are safe
+from any task or core: the stack's `completions()`, `binding_progress_of()`, `count()` and `statistics()`, and an
+owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of an `echo` or `lookup`, and the
+`progress()` of a `tcp_connection` or `binding`.  A `tcp_connection`'s `send()` and `receive()` don't either, for one
+task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a `udp_socket`'s `receive()` and
+`take_error()`, for one task receiving: see [A UDP client](#a-udp-client).
 
-To have the stack check the rule, give it a `serialization_check` with `set_serialization_check()`: every call that needs
-the lock, an owner's included, then asks it whether the calling task holds the lock, and a call without it is a
-contract violation.  The lock-free reads never ask.
-
-**The caller gives it the time.**  The stack never reads a clock.  Pass `now` as a `stack_time`: milliseconds on any
-monotonic clock, from any start.  Intervals are `milliseconds`, so a time and an interval can't be swapped.
+**Calls are given the time.**  Pass `now` as a `stack_time` from `stack.now()`, the platform's monotonic clock in
+milliseconds.  `run_once()` reads it itself.  Intervals are `milliseconds`, so a time and an interval can't be swapped.
 
 **Memory is allocated once.**  `create()` takes two allocations from a `memory_resource`, and nothing after that: the
 stack, 70 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
 16 KB receive buffer for each of its eight connections.  Their sizes are `create()`'s, so one build can give a board
-with little memory small ones and another large ones: `create(resource, key, {.send_ = 65536, .receive_ = 65536})`.  A
+with little memory small ones and another large ones: `create(resource, key, platform, {.send_ = 65536, .receive_ =
+65536})`.  A
 size no connection could use, a send buffer of 0 or a receive buffer under twice `MAX_TCP_READ`, is refused,
-`BAD_BUFFER_SIZES`.  The resource must outlive the stack.  Everything else is fixed: see [Limits](#limits).
+`BAD_BUFFER_SIZES`.  The resource and the platform must outlive the stack.  Everything else is fixed: see
+[Limits](#limits).
 
 **Owners close themselves.**  `bind()`, `start_dhcp()`, `open_udp()`, `start_lookup()`, `start_echo()`, `connect_tcp()`,
 `listen_tcp()` and a listener's `accept()` each return a move-only owner, which holds its slot until it is closed or
-destroyed.  Closing calls into the stack, so close or destroy an owner under the lock, and every owner before the stack.
+destroyed, from any task.  Close or destroy every owner before the stack.
 
-**Interfaces outlive their bindings.**  The stack keeps a reference to a bound `link_device`.  Its `transmit()` is
-called with the lock held, and may be called from any task.
+**Interfaces outlive their use.**  The stack keeps a reference to a bound `link_device`, and to an attached
+`network_interface` until it is detached.  A `transmit()` is called with the stack's lock held, from any task.
 
-**Some answers are borrowed.**  A `binding`'s `neighbours()` is valid only until the next call into the stack.  An
-`ethernet_frame` given to `input()` is read during the call and not kept.
+**Frames given to it are not kept.**  An `ethernet_frame` given to `input()` is read during the call.  A `binding`'s
+`neighbours()` is a copy of its ARP cache.
 
 **What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
 socket's a reference to the datagram in its queue, so neither is copied to the task's stack.  Both are valid until the
@@ -94,7 +92,7 @@ if (!key)
     return;
 }
 
-network_stack::create_result created = network_stack::create(resource, *key);
+network_stack::create_result created = network_stack::create(resource, *key, platform);   //  see below
 
 if (!created)
 {
@@ -133,107 +131,89 @@ binding instead unbinds the interface at once and sends nothing.  A task that mu
 close can watch it by id, without the owner or the lock: `binding_progress_of(id)` reads unbound once it is closed,
 released, or replaced by another `bind()`.
 
-## Sharing it between tasks
+## The platform
 
-`shared_stack<Primitives>`, in `shared_stack.h`, shares a stack between an OS's tasks.  It holds the lock, runs the
-network loop, and puts a task to sleep until what it waits for may have changed, using the OS's own primitives.
-`Primitives` names them and adapts their calls:
+`stack_platform`, in `stack_platform.h`, is what the stack needs from an OS: a mutex, wait queues, a doorbell for the
+network task and a clock.  Implement it once for the OS and give it to `create()`:
 
 ```cpp
-struct os_primitives
+class os_platform final : public stack_platform
 {
-    using mutex_type = os::mutex;                  //  a mutex a task blocks on
-    using wait_queue_type = os::wait_queue;        //  tasks sleep on it until a condition holds
-    using doorbell_type = os::event;               //  wakes the network task, from an interrupt too
+public:
+    void lock() override { mutex_.lock(); }
+    void unlock() override { mutex_.unlock(); }
 
-    static void lock(os::mutex &mutex) { mutex.lock(); }
-    static void unlock(os::mutex &mutex) { mutex.unlock(); }
-    static bool held(const os::mutex &mutex) { return mutex.owner() == os::current_task(); }      //  optional
+    void wait(uint32_t queue, const wait_condition &condition, milliseconds timeout) override
+    {
+        queues_[queue].wait([&]() { return condition.ready(); }, timeout);
+    }
+    void wake_all(uint32_t queue) override { queues_[queue].wake_all(); }
 
-    template <typename Ready>
-    static void wait(os::wait_queue &queue, Ready &&ready, milliseconds timeout) { queue.wait(ready, timeout); }
-    static void wake_all(os::wait_queue &queue) { queue.wake_all(); }
+    void ring() override { doorbell_.set(); }
+    void sleep(milliseconds timeout) override { doorbell_.wait(timeout); }
 
-    static void ring(os::event &event) { event.set(); }
-    static void sleep(os::event &event, milliseconds timeout) { event.wait(timeout); }
+    stack_time now() const override { return stack_time(milliseconds(os::monotonic_ms())); }
 
-    static stack_time now() { return stack_time(milliseconds(os::monotonic_ms())); }
+private:
+    os::mutex mutex_;                                                  //  a mutex a task blocks on
+    array<os::wait_queue, network_stack::WAIT_QUEUES> queues_;         //  tasks sleep on one until a condition holds
+    os::event doorbell_;                                               //  wakes the network task, from an interrupt too
 };
 ```
 
-Each type is default-constructible: wrap one that must be created, such as a FreeRTOS semaphore, in a class that
-creates it.  `wait()` checks `ready()` under the queue's own lock, so a `wake_all()` after it holds is never missed.
-`ring()` must be safe from an interrupt, since an interface's activity rings it, and a ring while nobody sleeps is kept
-for the next `sleep()`.  With `held()`, whether the calling task holds the mutex, `shared_stack` gives the stack a
-`serialization_check`, so a call made outside `lock()` is caught.  The concept `stack_primitives` checks the signatures.
-`test/src/pthread_primitives.h` is one over POSIX threads.  The atomics the stack's lock-free reads use are 32-bit, so
-any target with 32-bit atomics will do.
+`wait()` checks the condition under the queue's own lock, so a `wake_all()` after it holds is never missed, and waking
+for nothing is harmless.  `ring()` must be safe from an interrupt, since an interface's activity rings it, and a ring
+while nobody sleeps is kept for the next `sleep()`.  No timeout is longer than an hour.  The stack never takes the lock
+twice, and calls `wait()`, `wake_all()` and `ring()` without it.  `test/src/pthread_platform.h` is one over POSIX
+threads.  The atomics the stack's lock-free calls use are 32-bit, so any target with 32-bit atomics will do.
 
 ```cpp
-shared_stack<os_primitives> shared(*stack);        //  the stack must outlive it
+(void)stack.attach(eth0);                          //  once bound; fails only past MAX_NETWORK_INTERFACES
 
-(void)shared.attach(eth0);                         //  once bound; fails only past MAX_NETWORK_INTERFACES
+for (;;) { stack.run_once(); }                     //  the network task
 
-for (;;) { shared.run_once(); }                    //  the network task
+network_stack::start_lookup_result started = stack.start_lookup("example.com", stack.now());      //  any task
 
-optional<lookup> name;                             //  any task
-lookup_status status;
-
+if (started)
 {
-    auto locked = shared.lock();                   //  calls the stack as a pointer
+    lookup &name = *started;
 
-    name.emplace(move(*locked->start_lookup("example.com", os_primitives::now())));
-}
-
-shared.wait_unlocked(*name, os_primitives::now() + milliseconds(5000), [&]()
-                     { return name->state() != lookup_state::WAITING; });          //  no lock
-
-{
-    auto locked = shared.lock();
-
-    status = name->status();
-    name->close();
+    if (name.wait_until(stack.now() + milliseconds(5000), [&]() { return name.state() != lookup_state::WAITING; }))
+    {
+        const lookup_status status = name.status();
+    }
 }
 ```
 
-`run_once()` reads each attached interface, polls the stack's timers, then sleeps until the next is due, an interface
-has frames, or `IDLE_WAKE` passes.  It lets go of the lock after every `LOCKED_FRAMES` frames, so no task waits long
-behind it.  Letting go of `lock()` wakes the tasks waiting on the owners that the calls under it completed something
-for, and rings the network task if they left the stack something due sooner.  `wait_until()` runs its attempt under the
-lock until it returns true, sleeping on the owner between tries, and returns false once the deadline passes; an attempt
-must not lock again.  `wait_unlocked()` does the same with a check that takes no lock, so it may call only the lock-free
-calls, such as a lookup's `state()`, a connection's `send()` and `receive()`, or a socket's `receive()`: a task waiting
-for a lookup, an echo, a datagram, or a connection to open, close, take more or give more never takes the lock until it
-is done.  A connection's `send()` or
-`receive()` that leaves the network task something to do rings it.  `wait_until_any()` wakes on any owner's completion, for a task waiting on several, and
-`wait_any_unlocked()` is its lock-free twin, as for a binding watched by id.
+`run_once()` reads each attached interface, runs the timers, then sleeps until the next is due, an interface has
+frames, or `IDLE_WAKE` passes.  It lets go of the lock after every `LOCKED_FRAMES` frames, so no task waits long
+behind it.  Any call, as it lets go of the lock, wakes the tasks waiting on the owners it completed something for, and
+rings the network task if it left the stack something due sooner than the task meant to look.
 
-[The network loop](#the-network-loop) and [Completions](#completions) describe what it does, for a caller that would
-rather do it itself.
+An owner's `wait_until()` calls its check until it returns true, sleeping on the owner between tries, and returns false
+once the deadline passes.  The check runs without the lock, so it may call anything: a lookup's `state()`, a
+connection's `send()` and `receive()` or a socket's `receive()`, which take no lock, or a `status()`, which does.  A
+task waiting for a lookup, an echo, a datagram, or a connection to open, close, take more or give more need never take
+the lock until it is done.  `wait()` sleeps until something completes for the owner and takes the events, as
+`take_events()` does.  The stack's `wait_any()` wakes on any owner's completion, for a task waiting on several, or on a
+binding watched by id.
 
 ## The network loop
 
-Without `shared_stack`, one task runs the stack.  It gives it every frame, polls its timers, and sleeps until the next
-deadline:
+`run_once()` is the network loop.  A network task that reads its interfaces itself, rather than attaching them, makes
+the calls `run_once()` does:
 
 ```cpp
 for (;;)
 {
-    stack_time next = NO_DEADLINE;
-
+    while (const optional<received_frame> received = eth0_driver.receive())      //  your driver
     {
-        lock_guard guard(stack_lock);
-
-        while (const optional<received_frame> received = eth0_driver.receive())  //  your driver
-        {
-            stack.input(eth0, ethernet_frame(received->bytes()), clock_now());
-        }
-
-        stack.poll(clock_now());
-        next = stack.next_deadline();
+        stack.input(eth0, ethernet_frame(received->bytes()), stack.now());
     }
 
-    wait_until(next);                      //  or until woken: see below
+    stack.poll(stack.now());
+
+    wait_until(stack.next_deadline());     //  on the platform's doorbell or the driver
 }
 ```
 
@@ -242,15 +222,10 @@ client to it, or to a TCP connection or listener.  `poll()` runs every timer: AR
 for ARP, address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's
 retransmissions, delayed ACKs, window probes and TIME-WAIT.
 
-`next_deadline()` is `NO_DEADLINE` when nothing is pending.  Wake the loop early when:
-
-- the interface has frames, or its link changed;
-- another task called into the stack.  A send, a read, a lookup, an echo or a bind can start an ARP request, a
-  retry or a delayed ACK whose deadline is earlier than the one the loop is sleeping until.  To wake it only then,
-  keep the time the loop will wake at beside the lock, set by the loop as it lets go, and have the other task compare
-  `next_deadline()` with it before letting go itself.
-
-If a wake-up can be missed, wake at least every second or so anyway.
+Each takes the lock for itself.  `next_deadline()` is `NO_DEADLINE` when nothing is pending, and the stack notes it as
+the time the loop will look again: a call from another task that leaves something due sooner, an ARP request, a retry
+or a delayed ACK, rings the platform.  So sleep on the doorbell `ring()` sets, and wake too when the interface has
+frames or its link changed.  If a wake-up can be missed, wake at least every second or so anyway.
 
 ## Completions
 
@@ -270,61 +245,33 @@ completion for one owner, signalled to it as one of these:
 
 There are three ways to hear of them.
 
-**Wait on the count.**  `completions()` advances with every completion, and needs no lock.  A task that started a
-lookup reads it under the lock with the lookup's status, then sleeps until it moves.  It is the simplest way to wait,
-though every completion wakes every waiter:
+**Wait on the owner.**  An owner's `wait()` sleeps until something completes for it and takes the events, and its
+`wait_until()` sleeps until a check holds.  Each owner has a count of its own, `completions()`, and a platform queue,
+at its `signal_index()`, so a completion wakes only the tasks waiting on that owner:
 
 ```cpp
-uint32_t seen;
-lookup_status status;
+const completion_events events = name.wait(stack.now() + milliseconds(5000));   //  empty at the deadline
 
+if (events.contains(completion_event::SETTLED))
 {
-    lock_guard guard(stack_lock);
-
-    status = name.status();
-    seen = stack.completions();
-}
-
-if (status.state_ == lookup_state::WAITING)
-{
-    waiters.wait([&]() { return stack.completions() != seen; });                 //  then look again
+    const lookup_status status = name.status();
 }
 ```
 
-The task that changed the count, usually the network loop, wakes the waiters after it lets go of the lock.
-
-**Wait on the owner.**  This is what `shared_stack::wait_until()` does.  Each owner has a count of its own,
-`completions()`, which needs no lock either.  With a wait queue per owner, at its `signal_index()`, a completion wakes only the tasks waiting on that owner.  After letting go of
-the lock, a task calls `take_signalled()` and wakes the queue of each owner it names.  Any task can do it, so whichever
-lets go next wakes the waiters:
-
-```cpp
-seen = name.completions();                                                       //  under the lock, with the status
-
-queues[name.signal_index()].wait([&]() { return name.completions() != seen; });
-
-//  ... and every task, after letting go of the lock:
-
-stack.take_signalled().for_each([&](uint32_t index) { queues[index].wake_all(); });
-```
-
-Another owner of the same slot can move the count, so a waiter may wake for nothing and must look again.  An owner's
-`take_events()` gives the events completed for it since its last take, as a set, so they never overflow.
+Another owner of the same slot can move the count, so a waiter may wake for nothing; `wait_until()` checks again.
 
 The status to look at can need no lock either.  The stack publishes the `state()` of an `echo` or `lookup`, the
-`progress()` of a `tcp_connection`, its state and ending, and of a `binding`, before it signals the change.  A task that reads the count and
-then the state sees the change either in the state or as a count that moves:
+`progress()` of a `tcp_connection`, its state and ending, and of a `binding`, before it signals the change, so a check
+that reads it never misses one:
 
 ```cpp
-seen = name.completions();                                                       //  no lock: the count first
-if (name.state() == lookup_state::WAITING)
-{
-    queues[name.signal_index()].wait([&]() { return name.completions() != seen; });
-}
+const bool settled = name.wait_until(deadline, [&]() { return name.state() != lookup_state::WAITING; });
 ```
 
-**Poll.**  A program with one task needn't wait at all.  After each pass of the loop, `take_signalled()` names the
-owners something happened to, by `signal_index()`, and each owner's `take_events()` says what.
+**Wait on the count.**  The stack's `completions()` advances with every completion.  `wait_any()` sleeps on it, for a
+task waiting on several owners, though every completion wakes every such waiter.
+
+**Poll.**  A program that never waits reads each owner's `take_events()` after each pass of the loop.
 
 ## Lookups, sockets and echoes
 
@@ -543,11 +490,10 @@ reach the urgent pointer.
 `send()` and `receive()` don't take the stack's lock, so one task may send while another receives and the network task
 runs.  Each connection's buffers are rings, with one task adding and one taking at each end, so neither side waits for
 the other.  A connection has at most one sending task and one receiving task, and neither call may race `close()`.  A
-task sharing the stack through `shared_stack` makes the attempt in `wait_unlocked()`'s check, so a `RECEIVED` or
-`SENDABLE` between an attempt and its sleep isn't missed.
+task waiting to send or receive makes the attempt in `wait_until()`'s check, so a `RECEIVED` or `SENDABLE` between an
+attempt and its sleep isn't missed.
 
-A send or receive that leaves the network task something to do, data to send or a window to offer, wakes it through
-the `network_activity_listener` given to `set_activity_listener()`, which `shared_stack` sets to its doorbell.
+A send or receive that leaves the network task something to do, data to send or a window to offer, rings the platform.
 
 ### Closing
 
@@ -708,9 +654,10 @@ that misuse, such as an ignored result or a port past 65535, doesn't compile, an
 the code `test/src/network_stack_tcp_test.cpp` runs.  Among the tests, two stacks pass a megabyte each way over a link that
 drops, duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them,
 for 100,000 rounds.  A stream over a simulated 100 ms link, with 256 KB buffers, checks how fast it goes and how fast
-losses are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a `shared_stack` over
-POSIX threads, with a network thread, a feeder, readers receiving on their sockets without the lock, and a task opening
-lookups and waiting for them without the lock.  Two `shared_stack`s linked by their interfaces pass 400 KB each way, a
-writer and a reader at each end without the lock, and the byte and datagram rings and the triple buffer are raced on
-their own.  `make tsan` checks those races too.  Every test that takes the stack's completions also checks that each
-owner's published state matches its status.
+losses are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a stack over POSIX
+threads (`pthread_platform`), with a network thread, a feeder, readers receiving on their sockets without the lock, and
+a task opening lookups and waiting for them.  Two stacks linked by their interfaces pass 400 KB each way, a writer and a
+reader at each end without the lock, and the byte and datagram rings and the triple buffer are raced on
+their own.  `make tsan` checks those races too.  Elsewhere the stack runs on `test_platform`, which fails a test
+whose stack takes its lock twice.  Every test that takes the stack's completions also checks that each owner's
+published state matches its status.

@@ -156,8 +156,8 @@ namespace minimaltcpip
     static_assert(dhcp_message::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
     static_assert(dns_query::MAX_SIZE <= network_stack::MAX_UDP_PAYLOAD);
 
-    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, tcp_buffer_sizes tcp_buffers,
-                                                       uint32_t limits)
+    network_stack::create_result network_stack::create(minstd::pmr::memory_resource &resource, const stack_key &key, stack_platform &platform,
+                                                       tcp_buffer_sizes tcp_buffers, uint32_t limits)
     {
         if (limits != network_stack_limits::SIGNATURE)
         {
@@ -184,11 +184,13 @@ namespace minimaltcpip
             return minstd::unexpected(create_result_code::OUT_OF_MEMORY);
         }
 
-        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key, minstd::move(*buffers)), resource);
+        return minstd::unique_ptr<network_stack>(new (memory) network_stack(key, platform, minstd::move(*buffers)), resource);
     }
 
-    network_stack::network_stack(const stack_key &key, tcp_buffer_storage &&tcp_buffers)
-        : output_(links_, statistics_, *this),
+    network_stack::network_stack(const stack_key &key, stack_platform &platform, tcp_buffer_storage &&tcp_buffers)
+        : platform_(platform),
+          doorbell_(platform),
+          output_(links_, statistics_, *this),
           tcp_buffers_(minstd::move(tcp_buffers)),
           dns_random_(key, secure_random::purpose::DNS),
           local_network_random_(key, secure_random::purpose::LOCAL_NETWORK),
@@ -201,6 +203,14 @@ namespace minimaltcpip
 
     network_stack::~network_stack()
     {
+        for (attached_slot &slot : interfaces_)
+        {
+            if (slot)
+            {
+                slot->get().clear_activity_listener();
+            }
+        }
+
         if (owners_ != 0)
         {
             minstd::contract_violation("network_stack destroyed with an owner still open", __FILE__, __LINE__);
@@ -212,12 +222,187 @@ namespace minimaltcpip
         return tcp_buffers_.sizes();
     }
 
-    void network_stack::check_serialized() const
+    void network_stack::unlock(lock_holder holder)
     {
-        if (serialization_check_ && !serialization_check_->get().held())
+        bool sooner = false;
+
+        if (holder == lock_holder::OTHER_TASK)
         {
-            minstd::contract_violation("network_stack called without its caller's lock", __FILE__, __LINE__);
+            const stack_time next = earliest_deadline();
+
+            sooner = next < network_task_wake_;
+            network_task_wake_ = sooner ? next : network_task_wake_;
         }
+
+        platform_.unlock();
+
+        const signalled_owners signalled = signals_.take_signalled();
+
+        if (!signalled.empty())
+        {
+            signalled.for_each([this](uint32_t index) { platform_.wake_all(index); });
+            platform_.wake_all(ANY_QUEUE);
+        }
+
+        if (sooner)
+        {
+            platform_.ring();
+        }
+    }
+
+    minstd::simple_result network_stack::attach(network_interface &interface)
+    {
+        {
+            const lock_scope locked(*this);
+
+            if (!attached_index(interface))
+            {
+                uint32_t free = 0;
+
+                while ((free < interfaces_.size()) && interfaces_[free])
+                {
+                    free++;
+                }
+
+                if (free == interfaces_.size())
+                {
+                    return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+                }
+
+                interfaces_[free] = minstd::reference_wrapper<network_interface>(interface);
+                interface.set_activity_listener(doorbell_);
+            }
+        }
+
+        platform_.ring();
+
+        return {};
+    }
+
+    void network_stack::detach(network_interface &interface)
+    {
+        const lock_scope locked(*this);
+        const minstd::optional<uint32_t> index = attached_index(interface);
+
+        if (index)
+        {
+            interfaces_[*index].reset();
+            interface.clear_activity_listener();
+        }
+    }
+
+    void network_stack::run_once()
+    {
+        bool more = false;
+        stack_time wake = NO_DEADLINE;
+        uint32_t attached = 0;
+
+        {
+            const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+
+            network_task_wake_ = stack_time();         //  looking now: no call needs to ring it
+
+            for (uint32_t index = 0; index < interfaces_.size(); index++)
+            {
+                attached |= interfaces_[index] ? (1U << index) : 0;
+            }
+        }
+
+        for (uint32_t index = 0; index < interfaces_.size(); index++)
+        {
+            uint32_t taken = 0;
+            bool drained = (attached & (1U << index)) == 0;
+
+            while (!drained && (taken < RECEIVE_BATCH))
+            {
+                const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+                const uint32_t limit = taken + LOCKED_FRAMES;
+
+                while (!drained && (taken < limit))
+                {
+                    drained = !receive_one(index);
+                    taken += drained ? 0 : 1;
+                }
+            }
+
+            more = more || (taken == RECEIVE_BATCH);
+        }
+
+        {
+            const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+            const stack_time now = platform_.now();
+
+            run_timers(now);
+
+            const stack_time next = earliest_deadline();
+
+            wake = more ? now : minstd::min(next, now + IDLE_WAKE);
+            network_task_wake_ = wake;
+        }
+
+        if (more)
+        {
+            return;
+        }
+
+        const stack_time now = platform_.now();
+
+        platform_.sleep((wake > now) ? milliseconds(wake - now) : milliseconds(1));
+    }
+
+    bool network_stack::receive_one(uint32_t index)
+    {
+        if (!interfaces_[index])
+        {
+            return false;
+        }
+
+        network_interface &interface = interfaces_[index]->get();
+        const network_interface::receive_result received = interface.receive();
+
+        if (!received)
+        {
+            return false;
+        }
+
+        receive_frame(interface, **received, platform_.now());
+        return true;
+    }
+
+    minstd::optional<uint32_t> network_stack::attached_index(const network_interface &interface) const noexcept
+    {
+        for (uint32_t index = 0; index < interfaces_.size(); index++)
+        {
+            if (interfaces_[index] && (&interfaces_[index]->get() == &interface))
+            {
+                return index;
+            }
+        }
+
+        return {};
+    }
+
+    void network_stack::input(link_device &interface, const ethernet_frame &frame, stack_time now)
+    {
+        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+
+        receive_frame(interface, frame, now);
+    }
+
+    void network_stack::poll(stack_time now)
+    {
+        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+
+        run_timers(now);
+    }
+
+    stack_time network_stack::next_deadline()
+    {
+        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
+
+        network_task_wake_ = earliest_deadline();
+
+        return network_task_wake_;
     }
 
     network_stack::index_result network_stack::find(const link_device &interface) const
@@ -298,7 +483,7 @@ namespace minimaltcpip
 
     network_stack::bind_result network_stack::bind(link_device &interface, const configuration &configuration, stack_time now)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         const ipv4_address address = configuration.ip_address_;
         const uint32_t prefix = configuration.prefix_length_;
@@ -340,7 +525,7 @@ namespace minimaltcpip
 
     network_stack::bind_result network_stack::start_dhcp(link_device &interface, stack_time now)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         const claim_result index = claim(interface);
 
@@ -374,8 +559,6 @@ namespace minimaltcpip
 
     binding::configuration_result network_stack::configuration_for(control_block_id binding) const
     {
-        check_serialized();
-
         const binding_index_result index = find(binding);
 
         if (!index)
@@ -393,8 +576,6 @@ namespace minimaltcpip
 
     binding::address_status_result network_stack::address_status_for(control_block_id binding) const
     {
-        check_serialized();
-
         const binding_index_result index = find(binding);
 
         if (!index)
@@ -422,8 +603,6 @@ namespace minimaltcpip
 
     binding::dhcp_status_result network_stack::dhcp_status_for(control_block_id binding) const
     {
-        check_serialized();
-
         const binding_index_result index = find(binding);
 
         if (!index)
@@ -443,8 +622,6 @@ namespace minimaltcpip
 
     binding::neighbours_result network_stack::neighbours_for(control_block_id binding) const
     {
-        check_serialized();
-
         const binding_index_result index = find(binding);
 
         if (!index)
@@ -457,8 +634,6 @@ namespace minimaltcpip
 
     binding::begin_release_result network_stack::begin_release_for(control_block_id binding, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         const binding_index_result index = find(binding);
@@ -554,10 +729,8 @@ namespace minimaltcpip
         return frame_classifier::is_valid_source(configurations(), source);
     }
 
-    void network_stack::input(link_device &interface, const ethernet_frame &frame, stack_time now)
+    void network_stack::receive_frame(link_device &interface, const ethernet_frame &frame, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         const index_result found = find(interface);
@@ -1231,10 +1404,8 @@ namespace minimaltcpip
 
     //  next_deadline() covers the same things.
 
-    void network_stack::poll(stack_time now)
+    void network_stack::run_timers(stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         for (uint32_t index = 0; index < MAX_BINDINGS; index++)
@@ -1294,10 +1465,8 @@ namespace minimaltcpip
         }
     }
 
-    stack_time network_stack::next_deadline() const
+    stack_time network_stack::earliest_deadline() const
     {
-        check_serialized();
-
         stack_time next = output_.next_deadline();
 
         const auto consider = [&next](stack_time deadline)
@@ -1339,7 +1508,7 @@ namespace minimaltcpip
                                                                 milliseconds                timeout,
                                                                 stack_time                  now )
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         recheck_links(now);
 
@@ -1382,8 +1551,6 @@ namespace minimaltcpip
 
     network_stack::echo_status network_stack::echo_status_for(control_block_id which) const
     {
-        check_serialized();
-
         const auto found = echoes_.find(which);
 
         return found ? found->status() : echo_status();
@@ -1409,7 +1576,7 @@ namespace minimaltcpip
 
     network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, stack_time now)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         recheck_links(now);
 
@@ -1471,8 +1638,6 @@ namespace minimaltcpip
 
     network_stack::lookup_status network_stack::lookup_status_for(control_block_id which) const
     {
-        check_serialized();
-
         const auto found = lookups_.find(which);
 
         return found ? found->status() : lookup_status();
@@ -1494,7 +1659,7 @@ namespace minimaltcpip
 
     network_stack::open_udp_result network_stack::open_udp(udp_port port)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         if ((port != udp_port()) && dispatcher_.in_use(dispatch_key::for_udp(port)))
         {
@@ -1516,8 +1681,6 @@ namespace minimaltcpip
 
     void network_stack::close(control_block_id owner)
     {
-        check_serialized();
-
         //  A connection still talks to its peer once its owner has gone.
 
         if (owner.kind_ != control_block_kind::TCP_CONNECTION)
@@ -1608,8 +1771,6 @@ namespace minimaltcpip
 
     udp_socket::send_result network_stack::send_udp(control_block_id which, const udp_endpoint &destination, byte_view payload, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         const port_result port = sending_port(which, destination, payload);
@@ -1626,8 +1787,6 @@ namespace minimaltcpip
 
     udp_socket::send_result network_stack::reply_udp(control_block_id which, const received_datagram &request, byte_view payload, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         const port_result port = sending_port(which, request.source_, payload);
@@ -1683,7 +1842,7 @@ namespace minimaltcpip
 
     network_stack::listen_tcp_result network_stack::listen_tcp(tcp_port port, const listen_options &options)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         if (port == tcp_port())
         {
@@ -1709,7 +1868,7 @@ namespace minimaltcpip
 
     network_stack::connect_tcp_result network_stack::connect_tcp(const tcp_endpoint &remote, const connect_options &options, stack_time now)
     {
-        check_serialized();
+        const lock_scope locked(*this);
 
         recheck_links(now);
 
@@ -2256,10 +2415,7 @@ namespace minimaltcpip
     {
         tcp_catching_up_.fetch_or(1U << connection.slot_);
 
-        if (activity_listener_)
-        {
-            activity_listener_->get().activity();
-        }
+        platform_.ring();
     }
 
     void network_stack::catch_up_tcp(stack_time now)
@@ -2288,8 +2444,6 @@ namespace minimaltcpip
 
     tcp_connection::shutdown_result network_stack::shutdown_tcp(control_block_id connection, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         const auto found = connections_.find(connection);
@@ -2322,8 +2476,6 @@ namespace minimaltcpip
 
     void network_stack::abort_tcp(control_block_id connection, stack_time now)
     {
-        check_serialized();
-
         recheck_links(now);
 
         if (const auto found = connections_.find(connection))
@@ -2376,8 +2528,6 @@ namespace minimaltcpip
 
     tcp_status network_stack::tcp_status_for(control_block_id connection) const
     {
-        check_serialized();
-
         const auto found = connections_.find(connection);
 
         return found ? found->block_.status() : tcp_status();
@@ -2385,8 +2535,6 @@ namespace minimaltcpip
 
     tcp_connection::error_result network_stack::take_tcp_error(control_block_id connection)
     {
-        check_serialized();
-
         const auto found = connections_.find(connection);
 
         if (!found)
@@ -2420,8 +2568,6 @@ namespace minimaltcpip
 
     tcp_listener::accept_result network_stack::accept_tcp(control_block_id listener)
     {
-        check_serialized();
-
         if (!listeners_.find(listener))
         {
             return minstd::unexpected(accept_tcp_result_code::CLOSED);

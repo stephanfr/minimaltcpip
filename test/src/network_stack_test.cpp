@@ -790,7 +790,7 @@ namespace
         CountingResource resource;
 
         {
-            network_stack::create_result created = network_stack::create(resource, test_key());
+            network_stack::create_result created = network_stack::create(resource, test_key(), shared_test_platform());
 
             CHECK_TRUE(created.has_value());
             CHECK_TRUE(static_cast<bool>(*created));
@@ -830,7 +830,7 @@ namespace
 
             resource.allowed_ = allowed;
 
-            const network_stack::create_result created = network_stack::create(resource, test_key());
+            const network_stack::create_result created = network_stack::create(resource, test_key(), shared_test_platform());
 
             CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::OUT_OF_MEMORY), static_cast<int>(created.result_code()));
             CHECK_EQUAL(allowed, resource.given_);
@@ -844,7 +844,7 @@ namespace
     {
         constexpr uint32_t CONNECTIONS = network_stack_limits::MAX_TCP_CONNECTIONS;
         CountingResource resource;
-        network_stack::create_result created = network_stack::create(resource, test_key(), {.send_ = 5000, .receive_ = 70000});
+        network_stack::create_result created = network_stack::create(resource, test_key(), shared_test_platform(), {.send_ = 5000, .receive_ = 70000});
 
         CHECK_TRUE(created.has_value());
 
@@ -888,7 +888,7 @@ namespace
         for (const tcp_buffer_sizes &sizes : refused)
         {
             CountingResource resource;
-            const network_stack::create_result created = network_stack::create(resource, test_key(), sizes);
+            const network_stack::create_result created = network_stack::create(resource, test_key(), shared_test_platform(), sizes);
 
             CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::BAD_BUFFER_SIZES), static_cast<int>(created.result_code()));
             CHECK_EQUAL(0U, resource.given_);
@@ -896,7 +896,7 @@ namespace
 
         CountingResource resource;
 
-        CHECK_TRUE(network_stack::create(resource, test_key(), {.send_ = 1, .receive_ = LEAST_RECEIVE}).has_value());
+        CHECK_TRUE(network_stack::create(resource, test_key(), shared_test_platform(), {.send_ = 1, .receive_ = LEAST_RECEIVE}).has_value());
         CHECK_TRUE(network_stack::to_string(network_stack::create_result_code::BAD_BUFFER_SIZES) == minstd::string_view("bad TCP buffer sizes"));
     }
 
@@ -906,7 +906,7 @@ namespace
     {
         CountingResource resource;
 
-        const network_stack::create_result created = network_stack::create(resource, test_key(), {}, network_stack_limits::SIGNATURE + 1);
+        const network_stack::create_result created = network_stack::create(resource, test_key(), shared_test_platform(), {}, network_stack_limits::SIGNATURE + 1);
 
         CHECK_EQUAL(static_cast<int>(network_stack::create_result_code::LIMITS_DIFFER), static_cast<int>(created.result_code()));
         CHECK_EQUAL(0U, resource.given_);

@@ -19,6 +19,7 @@
 #include "interface_configuration.h"
 #include "net_bytes.h"
 #include "port_number.h"
+#include "stack_platform.h"
 #include "stack_time.h"
 #include "tcp_connection_block.h"
 #include "udp.h"
@@ -82,9 +83,8 @@ namespace minimaltcpip
         RELEASING,
     };
 
-    //  What every owner shares: its stack and its control block, which it frees when closed or destroyed.  That calls
-    //      the stack, so destroy or close() an owner where the stack's other calls are serialised, and before the stack.
-    //      Moving one hands both on, and leaves the one moved from closed.
+    //  What every owner shares: its stack and its control block, which it frees when closed or destroyed, from any task.
+    //      Destroy it before the stack.  Moving one hands both on, and leaves the one moved from closed.
 
     class control_block_owner
     {
@@ -103,10 +103,9 @@ namespace minimaltcpip
 
         void                                close();
 
-        //  The next three, the state() of an echo or lookup, and the progress() of a connection or binding, need no lock
-        //      and are safe from any task or core.  A task that waits for this owner reads
-        //      completions() with its status, under the lock, then sleeps until it moves.  Another owner of the same
-        //      slot can move it too, so a waiter may wake for nothing and checks again.  0 once closed.
+        //  The next three, the state() of an echo or lookup, and the progress() of a connection or binding, take no
+        //      lock and are safe from any task or core.  Another owner of the same slot can move completions() too, so
+        //      a waiter may wake for nothing.  0 once closed.
 
         uint32_t                            completions() const noexcept;
 
@@ -115,8 +114,25 @@ namespace minimaltcpip
 
         completion_events                   take_events() noexcept;
 
-        //  Below network_stack::MAX_OWNERS, and no other open owner has it, for a caller that keeps one wait queue per
-        //      owner and wakes those that network_stack::take_signalled() names.
+        //  Sleeps until something is completed for it, and takes it: empty once 'deadline' passes first, or at once
+        //      when it is closed.
+
+        completion_events                   wait( stack_time        deadline );
+
+        //  Calls ready() until it returns true, sleeping until this owner completes something between tries.  False once
+        //      'deadline' passes with ready() never true, or at once when it is closed.  ready() runs without the lock, so
+        //      it may call anything.
+
+        template <typename Ready>
+        bool                                wait_until( stack_time        deadline,
+                                                        Ready&&           ready )
+        {
+            const callable_condition<Ready> condition(ready);
+
+            return wait_until_condition(deadline, condition);
+        }
+
+        //  Below network_stack::MAX_OWNERS, and no other open owner has it: the stack_platform queue its waits sleep on.
 
         uint32_t                            signal_index() const noexcept
         {
@@ -136,6 +152,9 @@ namespace minimaltcpip
         //  The state the stack published for this owner: 0, which is each kind's CLOSED, once closed.
 
         uint32_t                                                          published_state() const noexcept;
+
+        bool                                                              wait_until_condition( stack_time                deadline,
+                                                                                                const wait_condition&     ready );
 
         minstd::optional<minstd::reference_wrapper<network_stack>>        stack_;        //  empty once closed
         control_block_id                                                  id_;
@@ -378,7 +397,7 @@ namespace minimaltcpip
         using configuration_result = minstd::value_result<binding_result_code, interface_configuration>;
         using address_status_result = minstd::value_result<binding_result_code, address_state>;
         using dhcp_status_result = minstd::value_result<binding_result_code, dhcp_status>;
-        using neighbours_result = minstd::reference_result<binding_result_code, const arp_cache>;
+        using neighbours_result = minstd::value_result<binding_result_code, arp_cache>;
         using begin_release_result = minstd::status_result<binding_result_code>;
 
         binding( binding && ) noexcept = default;
@@ -396,7 +415,7 @@ namespace minimaltcpip
 
         dhcp_status_result                  dhcp() const;
 
-        //  Valid until the next call into the stack.
+        //  A copy of the interface's ARP cache.
 
         neighbours_result                   neighbours() const;
 

@@ -216,23 +216,6 @@ namespace
         CHECK_EQUAL(static_cast<int>(next), static_cast<int>(connection.receive().result_code()));
     }
 
-    class CountingListener : public network_activity_listener
-    {
-    public:
-        void activity() override
-        {
-            count_++;
-        }
-
-        uint32_t Count() const
-        {
-            return count_;
-        }
-
-    private:
-        uint32_t count_ = 0;
-    };
-
     void CheckCompletion(const completion_log::entry &done, control_block_id which, Event event)
     {
         CHECK_TRUE(done.which_ == which);
@@ -375,8 +358,10 @@ namespace
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(TcpStackTests)
     {
-        network_stack::create_result client_owner = create_test_stack(test_key(1));
-        network_stack::create_result server_owner = create_test_stack(test_key(101));
+        test_platform client_platform;
+        test_platform server_platform;
+        network_stack::create_result client_owner = create_test_stack(test_key(1), client_platform);
+        network_stack::create_result server_owner = create_test_stack(test_key(101), server_platform);
         network_stack &client = **client_owner;
         network_stack &server = **server_owner;
         LinkEnd client_nic{CLIENT_MAC};
@@ -1071,13 +1056,11 @@ namespace
     TEST(TcpStackTests, ASendGoesOutAtTheNextPoll)
     {
         Connection connection = Connected();
-        CountingListener listener;
-
-        client.set_activity_listener(listener);
+        const uint32_t rings = client_platform.rings_;
 
         CHECK_EQUAL(3000, *Queue(connection.client_, 0, 3000));
         CHECK_EQUAL(0U, client_nic.Pending());
-        CHECK_EQUAL(1U, listener.Count());
+        CHECK_EQUAL(rings + 1, client_platform.rings_);
 
         client.poll(now);
         CHECK_TRUE(client_nic.Pending() > 0);
@@ -1085,16 +1068,15 @@ namespace
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
         CheckRead(connection.server_, 0, 3000);
 
-        CHECK_EQUAL(0, *Queue(connection.client_, 0, 0));
-        CHECK_EQUAL(1U, listener.Count());              //  nothing queued, nothing to do
+        const uint32_t before_empty = client_platform.rings_;
 
-        client.clear_activity_listener();
+        CHECK_EQUAL(0, *Queue(connection.client_, 0, 0));
+        CHECK_EQUAL(before_empty, client_platform.rings_);          //  nothing queued, nothing to do
     }
 
     TEST(TcpStackTests, AReceiveOffersTheWindowAtTheNextPoll)
     {
         Connection connection = Connected();
-        CountingListener listener;
 
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
@@ -1104,10 +1086,10 @@ namespace
         take_completions(client);
         take_completions(server);
 
-        server.set_activity_listener(listener);
+        const uint32_t rings = server_platform.rings_;
 
         CheckRead(connection.server_, 0, SEND_BUFFER);
-        CHECK_TRUE(listener.Count() > 0);               //  from each read past the point, until the network task catches up
+        CHECK_TRUE(server_platform.rings_ > rings);     //  from each read past the point, until the network task catches up
         CHECK_EQUAL(0U, server_nic.Pending());
 
         server.poll(now);
@@ -1115,8 +1097,6 @@ namespace
         Exchange();
         check_only_completion(server, connection.server_.id(), Event::RECEIVED);
         CheckRead(connection.server_, SEND_BUFFER, 100);
-
-        server.clear_activity_listener();
     }
 
     TEST(TcpStackTests, AReceiverHearsOfDataOnceAReceiveLeftNothing)

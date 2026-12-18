@@ -43,6 +43,7 @@
 #include "stack_counters.h"
 #include "stack_key.h"
 #include "stack_owners.h"
+#include "stack_platform.h"
 #include "stack_time.h"
 #include "tcp_buffer_storage.h"
 #include "tcp_connection_block.h"
@@ -53,21 +54,10 @@
 
 namespace minimaltcpip
 {
-	//  Whether the calling task holds the lock that serialises calls into a stack.  Only the task asking can change the
-	//      answer, so a plain read of who holds it is enough.
-
-	class serialization_check
-	{
-	public:
-		virtual bool held() const = 0;
-
-	protected:
-		~serialization_check() = default;
-	};
-
 	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client per
-	//      interface and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time as a
-	//      stack_time.
+	//      interface and a DNS resolver.  Any task may call it, or an owner it gave out: each call that needs the stack's
+	//      lock takes it from the stack_platform, and none is ever made holding it.  One task, the network task, calls
+	//      run_once() in a loop.  Calls are given the time as a stack_time, from now().
 	//
 	//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
 	//      echo, a lookup, a socket, a TCP connection or listener, or an interface's DHCP client) reaches it through
@@ -220,11 +210,85 @@ namespace minimaltcpip
 			stack_time              now_;
 		};
 
+		enum class lock_holder : uint32_t
+		{
+			NETWORK_TASK,
+			OTHER_TASK,				//  letting go rings the network task if the call left it an earlier deadline
+		};
+
+		//  Holds the stack's lock until destroyed.  Letting go wakes the tasks waiting on what the calls under it
+		//      completed.
+
+		class lock_scope
+		{
+		public:
+			explicit lock_scope( network_stack&        stack,
+                                 lock_holder           holder = lock_holder::OTHER_TASK )
+				: stack_(stack),
+				  holder_(holder)
+			{
+				stack_.platform_.lock();
+			}
+
+			~lock_scope()
+			{
+				stack_.unlock(holder_);
+			}
+
+			lock_scope( const lock_scope& ) = delete;
+
+			lock_scope&           operator=( const lock_scope& ) = delete;
+
+		private:
+			network_stack&        stack_;
+			lock_holder           holder_;
+		};
+
+		//  Interface activity, and a connection written or read without the lock, rings the network task.
+
+		class activity_doorbell : public network_activity_listener
+		{
+		public:
+			explicit activity_doorbell( stack_platform&        platform ) noexcept
+				: platform_(platform)
+			{
+			}
+
+			void                  activity() override
+			{
+				platform_.ring();
+			}
+
+		private:
+			stack_platform&       platform_;
+		};
+
+		using attached_slot = minstd::optional<minstd::reference_wrapper<network_interface>>;
+
 	public:
 		//	Public static constants
 
 		static constexpr uint32_t            MAX_BINDINGS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
 		static constexpr uint32_t            MAX_OWNERS = network_stack_limits::MAX_CONTROL_BLOCKS;
+
+		//  A stack_platform's queues: one per owner's signal_index(), and ANY_QUEUE for wait_any().
+
+		static constexpr uint32_t            ANY_QUEUE = MAX_OWNERS;
+		static constexpr uint32_t            WAIT_QUEUES = MAX_OWNERS + 1;
+
+		//  Frames run_once() takes from one interface before the next gets a turn, letting go of the lock after each
+		//      LOCKED_FRAMES so other tasks wait behind no more than those.
+
+		static constexpr uint32_t            RECEIVE_BATCH = 32;
+		static constexpr uint32_t            LOCKED_FRAMES = 8;
+
+		//  The longest run_once() sleeps, so a wake-up missed costs at most this.
+
+		static constexpr milliseconds        IDLE_WAKE{1000};
+
+		static_assert(RECEIVE_BATCH % LOCKED_FRAMES == 0);
+		static_assert(network_stack_limits::MAX_NETWORK_INTERFACES <= 32, "run_once() notes them in a 32-bit set");
+
 		static constexpr milliseconds        HOLD_TIME = ipv4_output::HOLD_TIME;
 		static constexpr milliseconds        MAX_RELEASE_WAIT = arp_cache::RETRY_INTERVAL * arp_cache::MAX_REQUESTS;
 		static constexpr size_t              MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;
@@ -359,13 +423,14 @@ namespace minimaltcpip
 
 
 		//  A stack in memory from 'resource', in two allocations: the stack, and every TCP connection's buffers, of
-		//      'tcp_buffers' sizes.  'resource' must outlive the stack, and the stack every reference to it.  A success
-		//      always holds one.  Destroying the stack sends nothing: begin_release() a binding first to give its DHCP lease
-		//      back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the caller was built
-		//      with, to compare with the library's.
+		//      'tcp_buffers' sizes.  'resource' and 'platform' must outlive the stack, and the stack every reference to
+		//      it.  A success always holds one.  Destroying the stack sends nothing: begin_release() a binding first to give
+		//      its DHCP lease back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the
+		//      caller was built with, to compare with the library's.
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
                                              const stack_key&                     key,
+                                             stack_platform&                      platform,
                                              tcp_buffer_sizes                     tcp_buffers = {},
                                              uint32_t                             limits = network_stack_limits::SIGNATURE );
 
@@ -390,6 +455,22 @@ namespace minimaltcpip
 		bind_result                  start_dhcp( link_device&              interface,
                                                  stack_time                now );
 
+		//  Has run_once() read the interface, and its activity ring the network task, until detached.  Attach an
+		//      interface once it is bound: frames an unbound interface carries wait for it.  A failure when
+		//      network_stack_limits::MAX_NETWORK_INTERFACES are attached already.
+
+		minstd::simple_result        attach( network_interface&        interface );
+
+		void                         detach( network_interface&        interface );
+
+		//  The network task's loop body: up to RECEIVE_BATCH frames from each attached interface, the timers, then a
+		//      sleep until the next is due, an interface has frames, or another task's call needs the stack sooner.
+		//      Returns without sleeping while an interface has more frames.
+
+		void                         run_once();
+
+		//  What run_once() does, for a network task that reads its interfaces itself.
+
 		void                         input( link_device&                 interface,
                                             const ethernet_frame&        frame,
                                             stack_time                   now );
@@ -399,7 +480,14 @@ namespace minimaltcpip
 
 		void                         poll( stack_time        now );
 
-		stack_time                   next_deadline() const;
+		//  A loop of its own sleeps until then; a call from another task that leaves an earlier deadline rings it.
+
+		stack_time                   next_deadline();
+
+		stack_time                   now() const
+		{
+			return platform_.now();
+		}
 
 		//  Sends an echo request.  It is WAITING until a reply or an error comes back, or TIMED_OUT once 'timeout' has
 		//      passed.  It holds its slot until it is closed: there are only MAX_ECHOES.
@@ -444,11 +532,14 @@ namespace minimaltcpip
 			return completions_.load(minstd::memory_order_acquire);
 		}
 
-		//  The signal_index() of each owner something was completed for since the last take, so a caller with a wait
-		//      queue per owner wakes only those.  Needs no lock: take it after letting the lock go.
-		signalled_owners             take_signalled() noexcept
+		//  Calls ready() until it returns true, sleeping until any owner completes something between tries.  False once
+		//      'deadline' passes with ready() never true.  ready() runs without the lock, so it may call anything.
+
+		template <typename Ready>
+		bool                         wait_any( stack_time        deadline,
+                                               Ready&&           ready )
 		{
-			return signals_.take_signalled();
+			return wait_on(ANY_QUEUE, [this]() { return completions(); }, deadline, ready);
 		}
 
 		//  A binding's progress by its id, needing no lock: one closed, released, or replaced by another bind() reads as
@@ -457,32 +548,6 @@ namespace minimaltcpip
 		binding_progress             binding_progress_of( control_block_id        binding ) const noexcept
 		{
 			return unpacked_binding(signals_.published(signal_index(binding), binding.generation_));
-		}
-
-		//  'listener' hears of each TCP send or receive that left the network task something to do: poll() does it.
-		//      Set before, and cleared after, any task calls them.  'listener' must outlive the stack, or be cleared.
-
-		void                         set_activity_listener( network_activity_listener&        listener ) noexcept
-		{
-			activity_listener_ = minstd::reference_wrapper<network_activity_listener>(listener);
-		}
-
-		void                         clear_activity_listener() noexcept
-		{
-			activity_listener_.reset();
-		}
-
-		//  From then on each call that needs the caller's lock, an owner's included, asks 'check' first: a call without it
-		//      is a contract violation.  The lock-free reads never ask.  'check' must outlive the stack, or be cleared.
-
-		void                         set_serialization_check( const serialization_check&        check ) noexcept
-		{
-			serialization_check_ = minstd::reference_wrapper<const serialization_check>(check);
-		}
-
-		void                         clear_serialization_check() noexcept
-		{
-			serialization_check_.reset();
 		}
 
 		static minstd::string_view   to_string( create_result_code        code ) noexcept;
@@ -549,6 +614,11 @@ namespace minimaltcpip
 
 		//  Private data members
 
+		stack_platform&         platform_;
+		activity_doorbell       doorbell_;
+		minstd::array<attached_slot, network_stack_limits::MAX_NETWORK_INTERFACES>        interfaces_;
+		stack_time              network_task_wake_ = NO_DEADLINE;		//  when the network task next looks; under the lock
+
 		stack_statistics        statistics_;
 
 		ipv4_links                                         links_;
@@ -571,8 +641,6 @@ namespace minimaltcpip
 		minstd::atomic<uint32_t>  completions_{0};
 		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups, echoes, connections and listeners
 
-		minstd::optional<minstd::reference_wrapper<const serialization_check>>        serialization_check_;
-		minstd::optional<minstd::reference_wrapper<network_activity_listener>>        activity_listener_;
 		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for poll(); set without the lock
 		stack_time        next_icmp_error_;
 
@@ -645,7 +713,58 @@ namespace minimaltcpip
 			        .ending_ = static_cast<tcp_ending>(state >> TCP_ENDING_SHIFT)};
 		}
 
-		void                         check_serialized() const;
+		//  Any task may take another's signals, but only once they were made, so whoever waits on one is woken.
+
+		void                         unlock( lock_holder        holder );
+
+		//  The count is read before ready(), so a completion after ready() looked always moves it.
+
+		template <typename Count, typename Ready>
+		bool                         wait_on( uint32_t          queue,
+                                              Count&&           count,
+                                              stack_time        deadline,
+                                              Ready&&           ready )
+		{
+			constexpr milliseconds LONGEST_WAIT{3600000};
+
+			for (;;)
+			{
+				const uint32_t seen = count();
+
+				if (ready())
+				{
+					return true;
+				}
+
+				const stack_time now = platform_.now();
+
+				if (now >= deadline)
+				{
+					return false;
+				}
+
+				const milliseconds left = (deadline - now < LONGEST_WAIT) ? milliseconds(deadline - now) : LONGEST_WAIT;
+				const auto moved = [&count, seen]() { return count() != seen; };
+
+				platform_.wait(queue, callable_condition<const decltype(moved)>(moved), left);
+			}
+		}
+
+		//  Under the lock.  False once the interface has nothing more, or isn't attached.
+
+		bool                         receive_one( uint32_t        index );
+
+		minstd::optional<uint32_t>   attached_index( const network_interface&        interface ) const noexcept;
+
+		//  input(), poll() and next_deadline() under the lock.
+
+		void                         receive_frame( link_device&                 interface,
+                                                    const ethernet_frame&        frame,
+                                                    stack_time                   now );
+
+		void                         run_timers( stack_time        now );
+
+		stack_time                   earliest_deadline() const;
 
 		//  Each kind's slots in a range of their own; MAX_OWNERS, which signals nothing, for NONE.
 
@@ -673,6 +792,7 @@ namespace minimaltcpip
 		}
 
 		                             network_stack( const stack_key&             key,
+                                                    stack_platform&             platform,
                                                     tcp_buffer_storage&&        tcp_buffers );
 
 		control_block_id             binding_id( uint32_t        binding ) const noexcept

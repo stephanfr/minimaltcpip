@@ -28,21 +28,6 @@ namespace
 
     uint32_t failures_reported = 0;
 
-    //  Answers as told, counting the times it is asked.
-
-    class switchable_check : public serialization_check
-    {
-    public:
-        bool held() const override
-        {
-            asked_++;
-            return held_;
-        }
-
-        bool held_ = true;
-        mutable uint32_t asked_ = 0;
-    };
-
     void CountFailure(const char *, const char *, const char *, int)
     {
         failures_reported++;
@@ -206,14 +191,16 @@ namespace
 
     TEST(StackOwnerTests, AnOwnerIsSignalledWhatItsControlBlockCompleted)
     {
+        test_platform &platform = shared_test_platform();
+        const test_platform before = platform;
+
         lookup resolved = Started(stack.start_lookup("localhost", At(0)));
-        const signalled_owners signalled = stack.take_signalled();
 
         CHECK_EQUAL(1, resolved.completions());
-        CHECK_TRUE(signalled.contains(resolved.signal_index()));
+        CHECK_EQUAL(before.wakes_[resolved.signal_index()] + 1, platform.wakes_[resolved.signal_index()]);
+        CHECK_EQUAL(before.wakes_[network_stack::ANY_QUEUE] + 1, platform.wakes_[network_stack::ANY_QUEUE]);
         CHECK_TRUE(resolved.take_events() == completion_events().add(completion_event::SETTLED));
         CHECK_TRUE(resolved.take_events().empty());
-        CHECK_TRUE(stack.take_signalled().empty());
         CHECK_EQUAL(1, resolved.completions());
     }
 
@@ -316,49 +303,41 @@ namespace
         (void)minstd::set_failure_hook(previous);
     }
 
-    TEST(StackOwnerTests, ACallWithoutTheLockIsAContractViolation)
-    {
-        const minstd::failure_hook_type previous = minstd::set_failure_hook(CountFailure);
-        switchable_check check;
+    //  Each call that reaches the stack's shared state takes the lock once and lets it go; the lock-free ones never take it.
 
-        failures_reported = 0;
-        stack.set_serialization_check(check);
+    TEST(StackOwnerTests, OnlyCallsOnSharedStateTakeTheLock)
+    {
+        test_platform &platform = shared_test_platform();
+        uint32_t locks = platform.locks_;
+
+        const auto took_lock = [&](uint32_t times)
+        {
+            CHECK_EQUAL(locks + times, platform.locks_);
+            CHECK_FALSE(platform.held_);
+            locks = platform.locks_;
+        };
 
         {
             udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+            took_lock(1);
 
             (void)socket.send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view(), At(0));
+            took_lock(1);
+
             stack.poll(At(0));
-            CHECK_EQUAL(0, failures_reported);
-            CHECK_TRUE(check.asked_ >= 3);
-
-            check.held_ = false;
-
             (void)stack.next_deadline();
-            (void)socket.send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view(), At(0));
-            CHECK_EQUAL(2, failures_reported);
-
-            //  The lock-free reads never ask.
-
-            const uint32_t asked = check.asked_;
+            took_lock(2);
 
             (void)stack.completions();
-            (void)stack.take_signalled();
             (void)stack.count(stack_counters::UDP_RECEIVED);
             (void)socket.completions();
             (void)socket.take_events();
             (void)socket.receive();
             (void)socket.take_error();
-            CHECK_EQUAL(asked, check.asked_);
-
-            check.held_ = true;
+            took_lock(0);
         }
 
-        stack.clear_serialization_check();
-        check.held_ = false;
-        stack.poll(At(0));
-        CHECK_EQUAL(2, failures_reported);
-
-        (void)minstd::set_failure_hook(previous);
+        took_lock(1);
     }
+
 } // namespace

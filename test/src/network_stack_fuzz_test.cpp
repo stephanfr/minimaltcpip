@@ -1081,13 +1081,10 @@ namespace
             }
         }
 
-        //  Takes the signals, then reads the socket as a program would: each datagram, a quarter of them answered, and
-        //      each error.
+        //  Reads the socket as a program would: each datagram, a quarter of them answered, and each error.
 
         void Collect()
         {
-            (void)stack_.take_signalled();
-
             for (;;)
             {
                 const udp_socket::receive_result received = socket_->receive();

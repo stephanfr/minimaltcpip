@@ -16,7 +16,7 @@
 #include "network_interface.h"
 #include "network_stack.h"
 #include "network_stack_limits.h"
-#include "shared_stack.h"
+#include "stack_platform.h"
 #include "stack_counters.h"
 #include "stack_key.h"
 #include "stack_time.h"

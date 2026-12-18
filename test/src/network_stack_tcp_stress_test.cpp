@@ -6,19 +6,17 @@
 
 #include "fed_interface.h"
 #include "network_stack_test_access.h"
-#include "pthread_primitives.h"
+#include "pthread_platform.h"
 #include "stack_test_support.h"
 #include "thread_test_support.h"
 
-//  Two stacks, each shared through shared_stack over POSIX threads, linked by their interfaces, with a connection
-//      between them.  At each end one thread writes and another reads, both without the lock, while each stack's network
-//      thread runs.  Run under `make tsan` to have the races checked as well as the bytes.
+//  Two stacks on POSIX threads, linked by their interfaces, with a connection between them.  At each end one thread
+//      writes and another reads, while each stack's network thread runs.  Run under `make tsan` to have the races checked
+//      as well as the bytes.
 
 namespace
 {
     using namespace minimaltcpip;
-
-    using PthreadStack = shared_stack<pthread_primitives>;
 
     const ipv4_address CLIENT(10, 0, 3, 15);
     const ipv4_address SERVER(10, 0, 3, 2);
@@ -37,7 +35,7 @@ namespace
 
     stack_time Deadline()
     {
-        return pthread_primitives::now() + WAIT_TIMEOUT;
+        return pthread_platform::clock() + WAIT_TIMEOUT;
     }
 
     //  A stack, bound and attached.
@@ -46,7 +44,7 @@ namespace
     {
     public:
         End(const stack_key &key, mac_address address, ipv4_address ip_address)
-            : owner_(create_test_stack(key)),
+            : owner_(create_test_stack(key, platform_)),
               nic_(address),
               ip_address_(ip_address)
         {
@@ -54,17 +52,13 @@ namespace
 
         ~End()
         {
-            shared_.detach(nic_);
-
-            const PthreadStack::guard locked = shared_.lock();
-
+            Stack().detach(nic_);
             binding_.reset();
         }
 
         void Bind()
         {
-            const PthreadStack::guard locked = shared_.lock();
-            network_stack::bind_result bound = locked->bind(nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}, pthread_primitives::now());
+            network_stack::bind_result bound = Stack().bind(nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}, Stack().now());
 
             CHECK_TRUE(bound.has_value());
             binding_.emplace(minstd::move(*bound));
@@ -72,29 +66,27 @@ namespace
 
         bool Configured()
         {
-            const PthreadStack::guard locked = shared_.lock();
-
             return binding_->configuration().has_value();
         }
 
         stack_time NextDeadline()
         {
-            return shared_.lock()->next_deadline();
+            return Stack().next_deadline();
         }
 
         void Poll()
         {
-            shared_.lock()->poll(pthread_primitives::now());
+            Stack().poll(Stack().now());
         }
 
         void Attach()
         {
-            CHECK_TRUE(shared_.attach(nic_).has_value());
+            CHECK_TRUE(Stack().attach(nic_).has_value());
         }
 
-        PthreadStack &Shared()
+        network_stack &Stack()
         {
-            return shared_;
+            return **owner_;
         }
 
         fed_interface &Nic()
@@ -103,8 +95,8 @@ namespace
         }
 
     private:
+        pthread_platform platform_;
         network_stack::create_result owner_;
-        PthreadStack shared_{**owner_};
         fed_interface nic_;
         ipv4_address ip_address_;
         minstd::optional<binding> binding_;
@@ -115,9 +107,8 @@ namespace
     class Writer
     {
     public:
-        Writer(PthreadStack &shared, tcp_connection &connection, uint32_t seed, Failures &failures, Failures &lost_wakes)
-            : shared_(shared),
-              connection_(connection),
+        Writer(tcp_connection &connection, uint32_t seed, Failures &failures, Failures &lost_wakes)
+            : connection_(connection),
               seed_(seed),
               failures_(failures),
               lost_wakes_(lost_wakes)
@@ -142,8 +133,8 @@ namespace
 
                 bool failed = false;
 
-                const bool wrote = shared_.wait_unlocked(connection_, Deadline(), [&]()
-                                                         {
+                const bool wrote = connection_.wait_until(Deadline(), [&]()
+                                                          {
                                                              const tcp_connection::send_result queued = connection_.send(piece.view());
 
                                                              if (queued)
@@ -169,16 +160,13 @@ namespace
                 }
             }
 
-            const PthreadStack::guard locked = shared_.lock();
-
-            if (!connection_.shutdown(pthread_primitives::now()))
+            if (!connection_.shutdown(pthread_platform::clock()))
             {
                 failures_.Add();
             }
         }
 
     private:
-        PthreadStack &shared_;
         tcp_connection &connection_;
         uint32_t seed_;
         Failures &failures_;
@@ -190,9 +178,8 @@ namespace
     class Reader
     {
     public:
-        Reader(PthreadStack &shared, tcp_connection &connection, Failures &failures, Failures &lost_wakes)
-            : shared_(shared),
-              connection_(connection),
+        Reader(tcp_connection &connection, Failures &failures, Failures &lost_wakes)
+            : connection_(connection),
               failures_(failures),
               lost_wakes_(lost_wakes)
         {
@@ -202,8 +189,8 @@ namespace
         {
             for (bool ended = false; !ended;)
             {
-                const bool read = shared_.wait_unlocked(connection_, Deadline(), [&]()
-                                                        {
+                const bool read = connection_.wait_until(Deadline(), [&]()
+                                                         {
                                                             const tcp_connection::receive_result bytes = connection_.receive();
 
                                                             if (bytes)
@@ -247,7 +234,6 @@ namespace
         }
 
     private:
-        PthreadStack &shared_;
         tcp_connection &connection_;
         Failures &failures_;
         Failures &lost_wakes_;
@@ -256,11 +242,11 @@ namespace
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(SharedStackTcpConcurrencyTests)
+    TEST_GROUP(StackTcpConcurrencyTests)
     {};
 #pragma GCC diagnostic pop
 
-    TEST(SharedStackTcpConcurrencyTests, WritersAndReadersWithoutTheLockLoseNoByteAndNoWakeUp)
+    TEST(StackTcpConcurrencyTests, WritersAndReadersOnTheirOwnThreadsLoseNoByteAndNoWakeUp)
     {
         End client(test_key(1), CLIENT_MAC, CLIENT);
         End server(test_key(101), SERVER_MAC, SERVER);
@@ -279,11 +265,11 @@ namespace
             CHECK_TRUE(step < 32);
 
             const stack_time next = (client.NextDeadline() < server.NextDeadline()) ? client.NextDeadline() : server.NextDeadline();
-            const stack_time now = pthread_primitives::now();
+            const stack_time now = pthread_platform::clock();
 
             if (next > now)
             {
-                pthread_primitives::advance(next - now);
+                pthread_platform::advance(next - now);
             }
 
             client.Poll();
@@ -297,7 +283,7 @@ namespace
         {
             while (!stop.IsSet())
             {
-                client.Shared().run_once();
+                client.Stack().run_once();
             }
         };
 
@@ -305,7 +291,7 @@ namespace
         {
             while (!stop.IsSet())
             {
-                server.Shared().run_once();
+                server.Stack().run_once();
             }
         };
 
@@ -316,24 +302,18 @@ namespace
         minstd::optional<tcp_connection> connecting;
         minstd::optional<tcp_connection> accepted;
 
-        {
-            const PthreadStack::guard locked = server.Shared().lock();
-            network_stack::listen_tcp_result listening = locked->listen_tcp(PORT, {});
+        network_stack::listen_tcp_result listening = server.Stack().listen_tcp(PORT, {});
 
-            CHECK_TRUE(listening.has_value());
-            listener.emplace(minstd::move(*listening));
-        }
+        CHECK_TRUE(listening.has_value());
+        listener.emplace(minstd::move(*listening));
 
-        {
-            const PthreadStack::guard locked = client.Shared().lock();
-            network_stack::connect_tcp_result connected = locked->connect_tcp({.ip_address_ = SERVER, .port_ = PORT}, {}, pthread_primitives::now());
+        network_stack::connect_tcp_result connected = client.Stack().connect_tcp({.ip_address_ = SERVER, .port_ = PORT}, {}, client.Stack().now());
 
-            CHECK_TRUE(connected.has_value());
-            connecting.emplace(minstd::move(*connected));
-        }
+        CHECK_TRUE(connected.has_value());
+        connecting.emplace(minstd::move(*connected));
 
-        CHECK_TRUE(server.Shared().wait_until(*listener, Deadline(), [&]()
-                                              {
+        CHECK_TRUE(listener->wait_until(Deadline(), [&]()
+                                        {
                                                   tcp_listener::accept_result taken = listener->accept();
 
                                                   if (taken)
@@ -343,14 +323,14 @@ namespace
 
                                                   return taken.has_value(); }));
 
-        CHECK_TRUE(client.Shared().wait_unlocked(*connecting, Deadline(), [&]()
-                                                 { return connecting->progress().state_ != tcp_state::SYN_SENT; }));
+        CHECK_TRUE(connecting->wait_until(Deadline(), [&]()
+                                          { return connecting->progress().state_ != tcp_state::SYN_SENT; }));
         CHECK_EQUAL(static_cast<int>(tcp_state::ESTABLISHED), static_cast<int>(connecting->progress().state_));
 
-        Writer client_writer(client.Shared(), *connecting, 0x2545F491, failures, lost_wakes);
-        Writer server_writer(server.Shared(), *accepted, 0x9E3779B9, failures, lost_wakes);
-        Reader client_reader(client.Shared(), *connecting, failures, lost_wakes);
-        Reader server_reader(server.Shared(), *accepted, failures, lost_wakes);
+        Writer client_writer(*connecting, 0x2545F491, failures, lost_wakes);
+        Writer server_writer(*accepted, 0x9E3779B9, failures, lost_wakes);
+        Reader client_reader(*connecting, failures, lost_wakes);
+        Reader server_reader(*accepted, failures, lost_wakes);
 
         Thread client_writing(client_writer);
         Thread server_writing(server_writer);
@@ -371,17 +351,8 @@ namespace
         CHECK_EQUAL(STREAM, client_reader.Received());
         CHECK_EQUAL(STREAM, server_reader.Received());
 
-        {
-            const PthreadStack::guard locked = client.Shared().lock();
-
-            connecting.reset();
-        }
-
-        {
-            const PthreadStack::guard locked = server.Shared().lock();
-
-            accepted.reset();
-            listener.reset();
-        }
+        connecting.reset();
+        accepted.reset();
+        listener.reset();
     }
 } // namespace

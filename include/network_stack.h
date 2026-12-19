@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <initializer_list>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -43,6 +44,7 @@
 #include "stack_counters.h"
 #include "stack_key.h"
 #include "stack_owners.h"
+#include "stack_platform.h"
 #include "stack_time.h"
 #include "tcp_buffer_storage.h"
 #include "tcp_connection_block.h"
@@ -53,21 +55,10 @@
 
 namespace minimaltcpip
 {
-	//  Whether the calling task holds the lock that serialises calls into a stack.  Only the task asking can change the
-	//      answer, so a plain read of who holds it is enough.
-
-	class serialization_check
-	{
-	public:
-		virtual bool held() const = 0;
-
-	protected:
-		~serialization_check() = default;
-	};
-
 	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client per
-	//      interface and a DNS resolver.  Single-threaded: the caller serialises every call, and gives the time as a
-	//      stack_time.
+	//      interface and a DNS resolver.  Any task may call it, or an owner it gave out: each call that needs the stack's
+	//      lock takes it from the stack_platform, and none is ever made holding it.  One task, the network task, calls
+	//      run_once() in a loop.  The time is the platform's clock, read under the lock.
 	//
 	//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
 	//      echo, a lookup, a socket, a TCP connection or listener, or an interface's DHCP client) reaches it through
@@ -85,6 +76,8 @@ namespace minimaltcpip
 #ifdef INCLUDE_TEST_HELPERS
 	class network_stack_test_access;
 #endif
+
+	class interface_group;
 
 	class network_stack final : private send_failure_listener
 	{
@@ -111,14 +104,14 @@ namespace minimaltcpip
 			address_claim                  claim_;
 			dhcp_client                    dhcp_;
 			uint32_t                       link_ups_ = 0;		   //  the interface's count when last seen
-			uint32_t                       generation_ = 0;		   //  advances each time an interface is bound or unbound
+			uint32_t                       generation_ = 0;		   //  advances each time an interface is attached or detached
 			minstd::optional<stack_time>   release_by_;			   //  while a release waits for ARP
 		};
 
 		using route_result = ipv4_output::route_result;
 		using send_result_code = ipv4_output::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
-		using binding_index_result = minstd::value_result<minimaltcpip::binding_result_code, uint32_t>;
+		using binding_index_result = minstd::value_result<minimaltcpip::interface_result_code, uint32_t>;
 
 		//  Who a connection answers to.  Only an OWNER hears of what it does.
 
@@ -126,8 +119,8 @@ namespace minimaltcpip
 		{
 			OWNER = 0,
 			LISTENER,				//  listener_, until accept() hands it out
-			CLOSING,				//  its owner closed it: poll() sends the FIN
-			RESETTING,				//  its listener closed before handing it out: poll() resets it
+			CLOSING,				//  its owner closed it: the timers send the FIN
+			RESETTING,				//  its listener closed before handing it out: the timers reset it
 			STACK,					//  the stack finishes the close alone
 		};
 
@@ -220,11 +213,85 @@ namespace minimaltcpip
 			stack_time              now_;
 		};
 
+		enum class lock_holder : uint32_t
+		{
+			NETWORK_TASK,
+			OTHER_TASK,				//  letting go rings the network task if the call left it an earlier deadline
+		};
+
+		//  Holds the stack's lock until destroyed.  Letting go wakes the tasks waiting on what the calls under it
+		//      completed.
+
+		class lock_scope
+		{
+		public:
+			explicit lock_scope( network_stack&        stack,
+                                 lock_holder           holder = lock_holder::OTHER_TASK )
+				: stack_(stack),
+				  holder_(holder)
+			{
+				stack_.platform_.lock();
+			}
+
+			~lock_scope()
+			{
+				stack_.unlock(holder_);
+			}
+
+			lock_scope( const lock_scope& ) = delete;
+
+			lock_scope&           operator=( const lock_scope& ) = delete;
+
+		private:
+			network_stack&        stack_;
+			lock_holder           holder_;
+		};
+
+		//  Interface activity, and a connection written or read without the lock, rings the network task.
+
+		class activity_doorbell : public network_activity_listener
+		{
+		public:
+			explicit activity_doorbell( stack_platform&        platform ) noexcept
+				: platform_(platform)
+			{
+			}
+
+			void                  activity() override
+			{
+				platform_.ring();
+			}
+
+		private:
+			stack_platform&       platform_;
+		};
+
+		using attached_slot = minstd::optional<minstd::reference_wrapper<network_interface>>;
+
 	public:
 		//	Public static constants
 
 		static constexpr uint32_t            MAX_BINDINGS = network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS;
 		static constexpr uint32_t            MAX_OWNERS = network_stack_limits::MAX_CONTROL_BLOCKS;
+
+		//  A stack_platform's queues: one per owner's signal_index(), and ANY_QUEUE for wait_any().
+
+		static constexpr uint32_t            ANY_QUEUE = MAX_OWNERS;
+		static constexpr uint32_t            WAIT_QUEUES = MAX_OWNERS + 1;
+
+		//  Frames run_once() takes from one interface before the next gets a turn, letting go of the lock after each
+		//      LOCKED_FRAMES so other tasks wait behind no more than those.
+
+		static constexpr uint32_t            RECEIVE_BATCH = 32;
+		static constexpr uint32_t            LOCKED_FRAMES = 8;
+
+		//  The longest run_once() sleeps, so a wake-up missed costs at most this.
+
+		static constexpr milliseconds        IDLE_WAKE{1000};
+
+		static_assert(RECEIVE_BATCH % LOCKED_FRAMES == 0);
+		static_assert(network_stack_limits::MAX_NETWORK_INTERFACES <= 32, "run_once() notes them in a 32-bit set");
+
 		static constexpr milliseconds        HOLD_TIME = ipv4_output::HOLD_TIME;
 		static constexpr milliseconds        MAX_RELEASE_WAIT = arp_cache::RETRY_INTERVAL * arp_cache::MAX_REQUESTS;
 		static constexpr size_t              MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;
@@ -238,7 +305,7 @@ namespace minimaltcpip
 
 		using configuration = interface_configuration;
 
-		//  What start_echo() sends.  Name the fields, so they can't be swapped: {.sequence_ = 1, .payload_length_ = 56}.
+		//  What an interface_group's start_echo() sends.  Name the fields, so they can't be swapped: {.sequence_ = 1, .payload_length_ = 56}.
 
 		struct echo_request
 		{
@@ -246,16 +313,15 @@ namespace minimaltcpip
 			size_t          payload_length_ = 0;
 		};
 
-		//  How connect_tcp() opens a connection.  Name the fields: {.give_up_after_ = milliseconds(30000)}.
+		//  How an interface_group's connect_tcp() opens a connection.  Name the fields: {.give_up_after_ = milliseconds(30000)}.
 
 		struct connect_options
 		{
-			minstd::optional<ipv4_address>        local_address_;	   //  one in use; else the route's (RFC 9293 MUST-43)
 			minstd::optional<milliseconds>        give_up_after_;	   //  R2 (MUST-21): a SYN is still sent for 3 minutes
 			bool                                  no_delay_ = false;   //  Nagle off (MUST-17)
 		};
 
-		//  How listen_tcp() treats the connections it accepts.
+		//  How an interface_group's listen_tcp() treats the connections it accepts.
 
 		struct listen_options
 		{
@@ -268,7 +334,7 @@ namespace minimaltcpip
 		using lookup_status = minimaltcpip::lookup_status;
 
 		using address_state = minimaltcpip::address_state;
-		using binding_progress = minimaltcpip::binding_progress;
+		using interface_progress = minimaltcpip::interface_progress;
 		using dhcp_status = minimaltcpip::dhcp_status;
 
 		using received_datagram = minimaltcpip::received_datagram;
@@ -281,20 +347,22 @@ namespace minimaltcpip
 			BAD_BUFFER_SIZES,       //  a send buffer of 0, or a receive buffer under 2 * MAX_TCP_READ, or either past 1 GB
 		};
 
-		//  bind() checks the configuration before the interface: ALREADY_BOUND and TABLE_FULL mean it was valid.
-
-		enum class bind_result_code : uint32_t
+		enum class attach_result_code : uint32_t
 		{
 			SUCCESS = 0,
-			BAD_PREFIX,				//  outside 1-32
-			BAD_ADDRESS,			//  no host can have it, or it is the subnet's own address or broadcast
-			BAD_GATEWAY,			//  not another host on the subnet, or any other host for a /32
-			BAD_DNS_SERVER,			//  not another host
-			ALREADY_BOUND,			//  through another binding: close that first
-			TABLE_FULL,
+			ALREADY_ATTACHED,		//  through another attached_interface: close that first
+			TABLE_FULL,				//  network_stack_limits::MAX_NETWORK_INTERFACES are attached
 		};
 
-		using binding_result_code = minimaltcpip::binding_result_code;
+		enum class group_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			TOO_MANY_MEMBERS,		//  past network_stack_limits::MAX_NETWORK_INTERFACES
+			DETACHED,				//  a member's attached_interface was closed
+		};
+
+		using interface_result_code = minimaltcpip::interface_result_code;
+		using configure_result_code = minimaltcpip::configure_result_code;
 
 		enum class start_echo_result_code : uint32_t
 		{
@@ -328,7 +396,7 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			BAD_PORT,
 			BAD_TIMEOUT,			//  give_up_after_ isn't positive
-			BAD_LOCAL_ADDRESS,		//  not one the stack has in use
+			BAD_LOCAL_ADDRESS,		//  every member the route could use is pinned to an address not in use
 			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks (MUST-46)
 			NO_ROUTE,
 			NO_FREE_CONNECTION,
@@ -350,7 +418,8 @@ namespace minimaltcpip
 
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
-		using bind_result = minstd::value_result<bind_result_code, binding>;
+		using attach_result = minstd::value_result<attach_result_code, attached_interface>;
+		using group_result = minstd::value_result<group_result_code, interface_group>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
@@ -359,17 +428,18 @@ namespace minimaltcpip
 
 
 		//  A stack in memory from 'resource', in two allocations: the stack, and every TCP connection's buffers, of
-		//      'tcp_buffers' sizes.  'resource' must outlive the stack, and the stack every reference to it.  A success
-		//      always holds one.  Destroying the stack sends nothing: begin_release() a binding first to give its DHCP lease
-		//      back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the caller was built
-		//      with, to compare with the library's.
+		//      'tcp_buffers' sizes.  'resource' and 'platform' must outlive the stack, and the stack every reference to
+		//      it.  A success always holds one.  Destroying the stack sends nothing: begin_release() an interface first to
+		//      give its DHCP lease back.  Each stack needs a key of its own.  Leave 'limits' out: it carries the limits the
+		//      caller was built with, to compare with the library's.
 
 		static create_result         create( minstd::pmr::memory_resource&        resource,
                                              const stack_key&                     key,
+                                             stack_platform&                      platform,
                                              tcp_buffer_sizes                     tcp_buffers = {},
                                              uint32_t                             limits = network_stack_limits::SIGNATURE );
 
-		//  Every binding, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
+		//  Every interface, socket, lookup and echo it gave out must be closed first: destroying it with one open is a
 		//      contract violation.
 
 		~network_stack();
@@ -378,64 +448,31 @@ namespace minimaltcpip
 
 		network_stack&               operator=( const network_stack& ) = delete;
 
-		//  Configures an interface with an empty ARP cache.  The address is used only once ARP finds no other host on it
-		//      (RFC 5227), up to address_claim::MAX_CHECK_TIME later; the binding's address_status() tells when.
+		//  Attaches an interface with no address: configure() or start_dhcp() gives it one.  run_once() reads it, and its
+		//      activity rings the network task.
 
-		bind_result                  bind( link_device&                interface,
-                                           const configuration&        configuration,
-                                           stack_time                  now );
+		attach_result                attach( network_interface&        interface );
 
-		//  Binds the interface with no address and starts its DHCP client; the configuration follows the lease.
+		//  The network task's loop body: up to RECEIVE_BATCH frames from each attached interface, the timers, then a
+		//      sleep until the next is due, an interface has frames, or another task's call needs the stack sooner.
+		//      Returns without sleeping while an interface has more frames.
 
-		bind_result                  start_dhcp( link_device&              interface,
-                                                 stack_time                now );
+		void                         run_once();
 
-		void                         input( link_device&                 interface,
-                                            const ethernet_frame&        frame,
-                                            stack_time                   now );
+		//  The platform's clock: what a wait's deadline counts from.
 
-		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
-		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes poll() due at once.
+		stack_time                   now() const
+		{
+			return platform_.now();
+		}
 
-		void                         poll( stack_time        now );
+		//  Every attached interface, in the table's order, those attached later too: where most operations happen.
 
-		stack_time                   next_deadline() const;
+		interface_group              interfaces();
 
-		//  Sends an echo request.  It is WAITING until a reply or an error comes back, or TIMED_OUT once 'timeout' has
-		//      passed.  It holds its slot until it is closed: there are only MAX_ECHOES.
+		//  These members, in this order.  A member detached later is left out.
 
-		start_echo_result            start_echo( ipv4_address               destination,
-                                                 const echo_request&        request,
-                                                 milliseconds               timeout,
-                                                 stack_time                 now );
-
-		//  Resolves a name with the DNS server of the first interface that is up and has one, or from what that server
-		//      answered before, unless the interface's address or network may have changed since.  localhost, and any name
-		//      under it, is always 127.0.0.1, which nothing can be sent to.  A lookup that localhost, the cache, a bad name
-		//      or having no server settles is done at once.  One sent to a server ends by itself, TIMED_OUT after
-		//      dns_lookup::ATTEMPTS queries.  It holds its slot until it is closed.
-
-		start_lookup_result          start_lookup( minstd::string_view        name,
-                                                   stack_time                 now );
-
-		//  A UDP port, open until the socket is closed or destroyed.  open_udp(udp_port()) takes an ephemeral port.  A
-		//      socket queues up to udp_socket_block::QUEUE_DEPTH datagrams and drops the rest.
-
-		open_udp_result              open_udp( udp_port        port );
-
-		//  Sends a SYN to 'remote' from an ephemeral port: CONNECTED once the peer answers, SETTLED if it refuses or never
-		//      does.  What is sent before then waits for the handshake.
-
-		connect_tcp_result           connect_tcp( const tcp_endpoint&          remote,
-                                                  const connect_options&       options,
-                                                  stack_time                   now );
-
-		//  Listens on 'port' on every interface.  Each connection a SYN opens takes one of the MAX_TCP_CONNECTIONS slots
-		//      until it has been accepted and closed.  When none is free, a SYN takes the slot of the oldest connection a
-		//      listener has not finished its handshake with, or is dropped (RFC 4987 3.4).
-
-		listen_tcp_result            listen_tcp( tcp_port                 port,
-                                                 const listen_options&    options );
+		group_result                 group( std::initializer_list<group_member>        members );
 
 		//  Advances with every completion, for any owner, so a caller can wait on it for several.
 
@@ -444,54 +481,35 @@ namespace minimaltcpip
 			return completions_.load(minstd::memory_order_acquire);
 		}
 
-		//  The signal_index() of each owner something was completed for since the last take, so a caller with a wait
-		//      queue per owner wakes only those.  Needs no lock: take it after letting the lock go.
-		signalled_owners             take_signalled() noexcept
+		//  Calls ready() until it returns true, sleeping until any owner completes something between tries.  False once
+		//      'deadline' passes with ready() never true.  ready() runs without the lock, so it may call anything.
+
+		template <typename Ready>
+		bool                         wait_any( stack_time        deadline,
+                                               Ready&&           ready )
 		{
-			return signals_.take_signalled();
+			return wait_on(ANY_QUEUE, [this]() { return completions(); }, deadline, ready);
 		}
 
-		//  A binding's progress by its id, needing no lock: one closed, released, or replaced by another bind() reads as
-		//      unbound.  For a task that waits on a binding another task may close, without holding the owner.
+		//  An attached interface's progress by its id, needing no lock: one closed reads as detached.  For a task that
+		//      waits on an interface another task may close, without holding the owner.
 
-		binding_progress             binding_progress_of( control_block_id        binding ) const noexcept
+		interface_progress           interface_progress_of( control_block_id        interface ) const noexcept
 		{
-			return unpacked_binding(signals_.published(signal_index(binding), binding.generation_));
-		}
-
-		//  'listener' hears of each TCP send or receive that left the network task something to do: poll() does it.
-		//      Set before, and cleared after, any task calls them.  'listener' must outlive the stack, or be cleared.
-
-		void                         set_activity_listener( network_activity_listener&        listener ) noexcept
-		{
-			activity_listener_ = minstd::reference_wrapper<network_activity_listener>(listener);
-		}
-
-		void                         clear_activity_listener() noexcept
-		{
-			activity_listener_.reset();
-		}
-
-		//  From then on each call that needs the caller's lock, an owner's included, asks 'check' first: a call without it
-		//      is a contract violation.  The lock-free reads never ask.  'check' must outlive the stack, or be cleared.
-
-		void                         set_serialization_check( const serialization_check&        check ) noexcept
-		{
-			serialization_check_ = minstd::reference_wrapper<const serialization_check>(check);
-		}
-
-		void                         clear_serialization_check() noexcept
-		{
-			serialization_check_.reset();
+			return unpacked_interface(signals_.published(signal_index(interface), interface.generation_));
 		}
 
 		static minstd::string_view   to_string( create_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( address_state        state ) noexcept;
 
-		static minstd::string_view   to_string( bind_result_code        code ) noexcept;
+		static minstd::string_view   to_string( attach_result_code        code ) noexcept;
 
-		static minstd::string_view   to_string( binding_result_code        code ) noexcept;
+		static minstd::string_view   to_string( group_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( interface_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( configure_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( echo_state        state ) noexcept;
 
@@ -539,7 +557,8 @@ namespace minimaltcpip
 		friend class network_stack_test_access;
 #endif
 
-		friend class binding;
+		friend class attached_interface;
+		friend class interface_group;
 		friend class control_block_owner;
 		friend class echo;
 		friend class lookup;
@@ -548,6 +567,11 @@ namespace minimaltcpip
 		friend class udp_socket;
 
 		//  Private data members
+
+		stack_platform&         platform_;
+		activity_doorbell       doorbell_;
+		minstd::array<attached_slot, network_stack_limits::MAX_NETWORK_INTERFACES>        interfaces_;
+		stack_time              network_task_wake_ = NO_DEADLINE;		//  when the network task next looks; under the lock
 
 		stack_statistics        statistics_;
 
@@ -567,13 +591,12 @@ namespace minimaltcpip
 		frame_dispatcher        dispatcher_;
 
 		completion_signals<MAX_OWNERS>                                     signals_;
+		minstd::array<group_members, MAX_OWNERS>                          groups_;		   //  by signal_index(), what each owner was opened on
 
 		minstd::atomic<uint32_t>  completions_{0};
-		uint32_t          owners_ = 0;		   //  open bindings, sockets, lookups, echoes, connections and listeners
+		uint32_t          owners_ = 0;		   //  open interfaces, sockets, lookups, echoes, connections and listeners
 
-		minstd::optional<minstd::reference_wrapper<const serialization_check>>        serialization_check_;
-		minstd::optional<minstd::reference_wrapper<network_activity_listener>>        activity_listener_;
-		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for poll(); set without the lock
+		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for run_timers(); set without the lock
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
@@ -613,15 +636,15 @@ namespace minimaltcpip
 			return way;
 		}
 
-		//  What an echo, lookup, connection or binding owner reads of its state without the lock; nothing for other kinds.  Before
+		//  What an echo, lookup, connection or interface owner reads of its state without the lock; nothing for other kinds.  Before
 		//      any signal of the change, so a waiter woken by it sees it.
 
 		void                         publish_state( control_block_id        id );
 
 		static constexpr uint32_t    TCP_ENDING_SHIFT = 4;
-		static constexpr uint32_t    BINDING_BOUND = 1U << 2;
+		static constexpr uint32_t    INTERFACE_ATTACHED = 1U << 2;
 
-		static_assert(static_cast<uint32_t>(address_state::CONFLICT) < BINDING_BOUND);
+		static_assert(static_cast<uint32_t>(address_state::CONFLICT) < INTERFACE_ATTACHED);
 
 		static_assert(static_cast<uint32_t>(tcp_state::TIME_WAIT) < (1U << TCP_ENDING_SHIFT));
 		static_assert((static_cast<uint32_t>(tcp_ending::UNREACHABLE) << TCP_ENDING_SHIFT) <= completion_signals<MAX_OWNERS>::MAX_STATE);
@@ -634,9 +657,9 @@ namespace minimaltcpip
 			return static_cast<uint32_t>(status.state_) | (static_cast<uint32_t>(status.ending_) << TCP_ENDING_SHIFT);
 		}
 
-		static constexpr binding_progress unpacked_binding( uint32_t        state ) noexcept
+		static constexpr interface_progress unpacked_interface( uint32_t        state ) noexcept
 		{
-			return {.bound_ = (state & BINDING_BOUND) != 0, .address_ = static_cast<address_state>(state & (BINDING_BOUND - 1))};
+			return {.attached_ = (state & INTERFACE_ATTACHED) != 0, .address_ = static_cast<address_state>(state & (INTERFACE_ATTACHED - 1))};
 		}
 
 		static constexpr tcp_progress unpacked_progress( uint32_t        state ) noexcept
@@ -645,7 +668,62 @@ namespace minimaltcpip
 			        .ending_ = static_cast<tcp_ending>(state >> TCP_ENDING_SHIFT)};
 		}
 
-		void                         check_serialized() const;
+		//  Any task may take another's signals, but only once they were made, so whoever waits on one is woken.
+
+		void                         unlock( lock_holder        holder );
+
+		//  The count is read before ready(), so a completion after ready() looked always moves it.
+
+		template <typename Count, typename Ready>
+		bool                         wait_on( uint32_t          queue,
+                                              Count&&           count,
+                                              stack_time        deadline,
+                                              Ready&&           ready )
+		{
+			constexpr milliseconds LONGEST_WAIT{3600000};
+
+			for (;;)
+			{
+				const uint32_t seen = count();
+
+				if (ready())
+				{
+					return true;
+				}
+
+				const stack_time now = platform_.now();
+
+				if (now >= deadline)
+				{
+					return false;
+				}
+
+				const milliseconds left = (deadline - now < LONGEST_WAIT) ? milliseconds(deadline - now) : LONGEST_WAIT;
+				const auto moved = [&count, seen]() { return count() != seen; };
+
+				platform_.wait(queue, callable_condition<const decltype(moved)>(moved), left);
+			}
+		}
+
+		//  Under the lock.  False once the interface has nothing more, or isn't attached.
+
+		bool                         receive_one( uint32_t        index );
+
+		attach_result                attach_link( link_device&                interface,
+                                                  const attached_slot&        reader );
+
+		//  Under the lock, as the network task.
+
+		void                         receive_frame( link_device&                 interface,
+                                                    const ethernet_frame&        frame,
+                                                    stack_time                   now );
+
+		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
+		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes them due at once.
+
+		void                         run_timers( stack_time        now );
+
+		stack_time                   earliest_deadline() const;
 
 		//  Each kind's slots in a range of their own; MAX_OWNERS, which signals nothing, for NONE.
 
@@ -673,6 +751,7 @@ namespace minimaltcpip
 		}
 
 		                             network_stack( const stack_key&             key,
+                                                    stack_platform&             platform,
                                                     tcp_buffer_storage&&        tcp_buffers );
 
 		control_block_id             binding_id( uint32_t        binding ) const noexcept
@@ -682,16 +761,17 @@ namespace minimaltcpip
 
 		index_result                 find( const link_device&        interface ) const;
 
-		//  UNBOUND for an id that no longer names a binding.
+		//  DETACHED for an id that no longer names an attached interface.
 
 		binding_index_result         find( control_block_id        binding ) const;
 		index_result                 binding_with( ipv4_address    address ) const;
 
-		using claim_result = minstd::value_result<bind_result_code, uint32_t>;
+		//  Stops what runs on the binding and drops its address, sending nothing; the interface stays attached.  Whether
+		//      it had an address in use.
 
-		claim_result                 claim( link_device&        interface );
+		bool                         clear_address( uint32_t        index );
 
-		//  Stops what runs on the binding and frees it, sending nothing.
+		//  Clears the address and detaches the interface.
 
 		void                         forget_binding( uint32_t        index );
 
@@ -792,7 +872,7 @@ namespace minimaltcpip
                                                    tcp_connection_record&        record,
                                                    stack_time                    now );
 
-		//  Its deadline, or a close or reset that poll() owes it.
+		//  Its deadline, or a close or reset that the timers owe it.
 
 		stack_time                   connection_deadline( const tcp_connection_record&        record ) const;
 
@@ -837,7 +917,7 @@ namespace minimaltcpip
 
 		tcp_listener::accept_result  accept_tcp( control_block_id        listener );
 
-		//  Frees the listener.  The connections it hasn't handed out are reset at the next poll().
+		//  Frees the listener.  The connections it hasn't handed out are reset when the timers next run.
 
 		void                         forget_listener( control_block_id        listener );
 
@@ -845,16 +925,23 @@ namespace minimaltcpip
 
 		echo_status                  echo_status_for( control_block_id        which ) const;
 
-		binding::configuration_result  configuration_for( control_block_id        binding ) const;
+		attached_interface::configure_result      configure_for( control_block_id                  binding,
+                                                             const interface_configuration&    configuration,
+                                                             stack_time                        now );
 
-		binding::address_status_result address_status_for( control_block_id        binding ) const;
+		attached_interface::start_dhcp_result     start_dhcp_for( control_block_id        binding,
+                                                              stack_time              now );
 
-		binding::dhcp_status_result    dhcp_status_for( control_block_id        binding ) const;
+		attached_interface::configuration_result  configuration_for( control_block_id        binding ) const;
 
-		binding::neighbours_result     neighbours_for( control_block_id        binding ) const;
+		attached_interface::address_status_result address_status_for( control_block_id        binding ) const;
 
-		binding::begin_release_result  begin_release_for( control_block_id        binding,
-                                                          stack_time              now );
+		attached_interface::dhcp_status_result    dhcp_status_for( control_block_id        binding ) const;
+
+		attached_interface::neighbours_result     neighbours_for( control_block_id        binding ) const;
+
+		attached_interface::begin_release_result  begin_release_for( control_block_id        binding,
+                                                                     stack_time              now );
 
 		//  Whether a release must wait for ARP: there is a lease, a route to its server over a link that is up, and the
 		//      next hop's hardware address isn't known yet.
@@ -865,14 +952,53 @@ namespace minimaltcpip
 		bool                         release_due( uint32_t        binding,
                                                   stack_time      now );
 
-		//  Sends the RELEASE if the next hop is known, then unbinds and completes RELEASED.
+		//  Sends the RELEASE if the next hop is known, then drops the address and completes RELEASED.
 
 		void                         finish_release( uint32_t        binding,
                                                      stack_time      now );
 
 		//  Where a lookup started now would get its answer.
 
-		minstd::optional<dns_source> find_dns_source() const;
+		minstd::optional<dns_source> find_dns_source( const ipv4_output::route_candidates&        candidates ) const;
+
+		//  A group's members as they stand: the links a route may take, the interfaces it receives on, and whether a
+		//      member was left out of the links as its pinned address isn't in use.
+
+		struct resolved_group
+		{
+			ipv4_output::route_candidates        candidates_;
+			interface_set                        interfaces_;
+			bool                                 pin_missed_ = false;
+		};
+
+		resolved_group               resolve( const group_members&        group ) const;
+
+		//  Whether a socket or listener takes what reaches it on the interface: one of its members, at its pinned address.
+
+		bool                         admits( control_block_id        owner,
+                                             uint32_t                index ) const;
+
+		start_echo_result            start_echo( const group_members&       group,
+                                                 ipv4_address               destination,
+                                                 const echo_request&        request,
+                                                 milliseconds               timeout,
+                                                 stack_time                 now );
+
+		start_lookup_result          start_lookup( const group_members&       group,
+                                                   minstd::string_view        name,
+                                                   stack_time                 now );
+
+		open_udp_result              open_udp( const group_members&        group,
+                                               udp_port                    port );
+
+		connect_tcp_result           connect_tcp( const group_members&         group,
+                                                  const tcp_endpoint&          remote,
+                                                  const connect_options&       options,
+                                                  stack_time                   now );
+
+		listen_tcp_result            listen_tcp( const group_members&     group,
+                                                 tcp_port                 port,
+                                                 const listen_options&    options );
 
 		//  Counts what the classifier decided, and does it.
 

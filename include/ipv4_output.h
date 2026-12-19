@@ -162,17 +162,61 @@ namespace minimaltcpip
         using neighbours_result = minstd::reference_result<minstd::simple_success_or_failure, const arp_cache>;
         using mtu_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 
+        //  The links a route may leave by, the first preferred.
+
+        struct route_candidates
+        {
+            minstd::array<uint32_t, network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS>      links_ = {};
+            uint32_t                                                                           count_ = 0;
+
+            static route_candidates every() noexcept
+            {
+                route_candidates all;
+
+                while (all.count_ < all.links_.size())
+                {
+                    all.links_[all.count_] = all.count_;
+                    all.count_++;
+                }
+
+                return all;
+            }
+
+            bool contains( uint32_t link ) const noexcept
+            {
+                for (uint32_t i = 0; i < count_; i++)
+                {
+                    if (links_[i] == link)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            void add( uint32_t link ) noexcept
+            {
+                if ((count_ < links_.size()) && !contains(link))
+                {
+                    links_[count_++] = link;
+                }
+            }
+        };
+
         ipv4_output( const ipv4_links &links, stack_statistics &statistics, send_failure_listener &listener ) noexcept;
 
         ipv4_output( const ipv4_output & ) = delete;
 
         ipv4_output &operator=( const ipv4_output & ) = delete;
 
-        //  Only by a link that is up now: the one on the most specific subnet the destination is on, else the first with a
-        //      gateway.  The limited broadcast leaves by the first link with an address.  Fails with BAD_DESTINATION or
-        //      NO_ROUTE.
+        //  Only by a candidate that is up now: the one on the most specific subnet the destination is on, the first of
+        //      those equally specific, else the first with a gateway.  The limited broadcast leaves by the first candidate
+        //      with an address.  Fails with BAD_DESTINATION or NO_ROUTE.
 
-        route_result             route( ipv4_address destination, destinations allowed ) const noexcept;
+        route_result             route( ipv4_address             destination,
+                                        destinations             allowed,
+                                        const route_candidates   &candidates = route_candidates::every() ) const noexcept;
 
         //  The way to one host out of this link alone, for what belongs to it: a reply, or its DHCP client's unicasts.
 

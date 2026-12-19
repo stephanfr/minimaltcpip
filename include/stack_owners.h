@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <result>
@@ -18,7 +19,9 @@
 #include "icmp_echo.h"
 #include "interface_configuration.h"
 #include "net_bytes.h"
+#include "network_stack_limits.h"
 #include "port_number.h"
+#include "stack_platform.h"
 #include "stack_time.h"
 #include "tcp_connection_block.h"
 #include "udp.h"
@@ -55,7 +58,7 @@ namespace minimaltcpip
         NONE = 0,                   //  DHCP has no address to check yet
         CHECKING,                   //  confirming it with ARP, or a lease with a DHCP server: the address isn't used yet
         IN_USE,
-        CONFLICT,                   //  another host has the static address: unused until bound again
+        CONFLICT,                   //  another host has the static address: unused until configured again
     };
 
     struct dhcp_status
@@ -65,26 +68,36 @@ namespace minimaltcpip
         dhcp_client::statistics          statistics_;
     };
 
-    //  Whether an interface is still bound through a binding, and its address state, read without the lock.
+    //  Whether an interface is still attached, and its address state, read without the lock.
 
-    struct binding_progress
+    struct interface_progress
     {
-        bool                    bound_ = false;           //  false once closed, moved from or released
+        bool                    attached_ = false;        //  false once closed or moved from
         address_state           address_ = address_state::NONE;
     };
 
-    enum class binding_result_code : uint32_t
+    enum class interface_result_code : uint32_t
     {
         SUCCESS = 0,
-        UNBOUND,                    //  the interface isn't bound through it: it was closed, moved from or released
-        NO_ADDRESS,                 //  none in use: still being checked, taken by another host, or no lease yet
-        NOT_DHCP,                   //  a static binding
+        DETACHED,                   //  closed or moved from
+        NO_ADDRESS,                 //  none in use: not configured, still being checked, taken by another host, or no lease
+        NOT_DHCP,
         RELEASING,
     };
 
-    //  What every owner shares: its stack and its control block, which it frees when closed or destroyed.  That calls
-    //      the stack, so destroy or close() an owner where the stack's other calls are serialised, and before the stack.
-    //      Moving one hands both on, and leaves the one moved from closed.
+    enum class configure_result_code : uint32_t
+    {
+        SUCCESS = 0,
+        BAD_PREFIX,                 //  outside 1-32
+        BAD_ADDRESS,                //  no host can have it, or it is the subnet's own address or broadcast
+        BAD_GATEWAY,                //  not another host on the subnet, or any other host for a /32
+        BAD_DNS_SERVER,             //  not another host
+        DETACHED,
+        RELEASING,
+    };
+
+    //  What every owner shares: its stack and its control block, which it frees when closed or destroyed, from any task.
+    //      Destroy it before the stack.  Moving one hands both on, and leaves the one moved from closed.
 
     class control_block_owner
     {
@@ -103,10 +116,9 @@ namespace minimaltcpip
 
         void                                close();
 
-        //  The next three, the state() of an echo or lookup, and the progress() of a connection or binding, need no lock
-        //      and are safe from any task or core.  A task that waits for this owner reads
-        //      completions() with its status, under the lock, then sleeps until it moves.  Another owner of the same
-        //      slot can move it too, so a waiter may wake for nothing and checks again.  0 once closed.
+        //  The next three, the state() of an echo or lookup, and the progress() of a connection or interface, take no
+        //      lock and are safe from any task or core.  Another owner of the same slot can move completions() too, so
+        //      a waiter may wake for nothing.  0 once closed.
 
         uint32_t                            completions() const noexcept;
 
@@ -115,8 +127,25 @@ namespace minimaltcpip
 
         completion_events                   take_events() noexcept;
 
-        //  Below network_stack::MAX_OWNERS, and no other open owner has it, for a caller that keeps one wait queue per
-        //      owner and wakes those that network_stack::take_signalled() names.
+        //  Sleeps until something is completed for it, and takes it: empty once 'deadline' passes first, or at once
+        //      when it is closed.
+
+        completion_events                   wait( stack_time        deadline );
+
+        //  Calls ready() until it returns true, sleeping until this owner completes something between tries.  False once
+        //      'deadline' passes with ready() never true, or at once when it is closed.  ready() runs without the lock, so
+        //      it may call anything.
+
+        template <typename Ready>
+        bool                                wait_until( stack_time        deadline,
+                                                        Ready&&           ready )
+        {
+            const callable_condition<Ready> condition(ready);
+
+            return wait_until_condition(deadline, condition);
+        }
+
+        //  Below network_stack::MAX_OWNERS, and no other open owner has it: the stack_platform queue its waits sleep on.
 
         uint32_t                            signal_index() const noexcept
         {
@@ -137,18 +166,21 @@ namespace minimaltcpip
 
         uint32_t                                                          published_state() const noexcept;
 
+        bool                                                              wait_until_condition( stack_time                deadline,
+                                                                                                const wait_condition&     ready );
+
         minstd::optional<minstd::reference_wrapper<network_stack>>        stack_;        //  empty once closed
         control_block_id                                                  id_;
         uint32_t                                                          signal_index_ = 0;
     };
 
-    //  An open UDP port, from network_stack::open_udp().
+    //  An open UDP port, from interface_group::open_udp().
     //
-    //      network_stack::open_udp_result opened = stack.open_udp(udp_port());
+    //      network_stack::open_udp_result opened = stack.interfaces().open_udp(udp_port());
     //
     //      if (opened)
     //      {
-    //          (void)opened->send({.ip_address_ = server, .port_ = udp_port(7)}, payload, now);
+    //          (void)opened->send({.ip_address_ = server, .port_ = udp_port(7)}, payload);
     //      }
 
     class [[nodiscard]] udp_socket : public control_block_owner
@@ -172,15 +204,13 @@ namespace minimaltcpip
         //      drop one this socket sent earlier to the same hop.  NOT_SENT when the interface refused it.
 
         send_result                         send( const udp_endpoint        &destination,
-                                                  byte_view                 payload,
-                                                  stack_time                now );
+                                                  byte_view                 payload );
 
-        //  To the request's source, from the address it was sent to, out of the binding it came in on, whatever the
-        //      routes say.  NO_ROUTE once that binding is closed or has lost that address, or has no way to the source.
+        //  To the request's source, from the address it was sent to, out of the interface it came in on, whatever the
+        //      routes say.  NO_ROUTE once that interface is detached or has lost that address, or has no way to the source.
 
         send_result                         reply( const received_datagram  &request,
-                                                   byte_view                payload,
-                                                   stack_time               now );
+                                                   byte_view                payload );
 
         //  Neither takes the stack's lock, so one task may receive while the network task runs.  A socket has at most
         //      one receiving task, and neither call may race close().
@@ -206,10 +236,10 @@ namespace minimaltcpip
         udp_port                            port_;
     };
 
-    //  A TCP connection, from network_stack::connect_tcp() or tcp_listener::accept().  Closing it hands it to the stack,
+    //  A TCP connection, from interface_group::connect_tcp() or tcp_listener::accept().  Closing it hands it to the stack,
     //      which sends what is queued and a FIN, or a RST if something received was never read, and finishes alone.
     //
-    //      network_stack::connect_tcp_result opened = stack.connect_tcp({.ip_address_ = server, .port_ = tcp_port(80)}, {}, now);
+    //      network_stack::connect_tcp_result opened = stack.interfaces().connect_tcp({.ip_address_ = server, .port_ = tcp_port(80)}, {});
     //
     //      if (opened)
     //      {
@@ -232,7 +262,7 @@ namespace minimaltcpip
 
         //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
         //      room again, or shutdown() means there never will be, and SETTLED instead if the connection ends.  The
-        //      network task sends it at its next poll().
+        //      network task sends it next time it runs.
 
         send_result                         send( byte_view         data ) noexcept;
 
@@ -246,11 +276,11 @@ namespace minimaltcpip
         //  A FIN after what is queued: this end sends no more, and can still read.  In SYN-SENT, before the peer has
         //      answered, it ends the connection instead: SETTLED.
 
-        shutdown_result                     shutdown( stack_time        now );
+        shutdown_result                     shutdown();
 
         //  Ends it at once, with a RST if the peer expects more from it: SETTLED, as another task may be waiting on it.
 
-        void                                abort( stack_time        now );
+        void                                abort();
 
         //  A closed state once it is closed.
 
@@ -273,7 +303,7 @@ namespace minimaltcpip
         }
     };
 
-    //  A TCP port listened on, from network_stack::listen_tcp().  Its ACCEPTABLE completion means a connection has
+    //  A TCP port listened on, from interface_group::listen_tcp().  Its ACCEPTABLE completion means a connection has
     //      finished its handshake.  Closing it resets the connections it hasn't handed out.
 
     class [[nodiscard]] tcp_listener : public control_block_owner
@@ -307,7 +337,7 @@ namespace minimaltcpip
         tcp_port                            port_;
     };
 
-    //  A name being resolved, from network_stack::start_lookup().  It settles by itself, and keeps what it found until
+    //  A name being resolved, from interface_group::start_lookup().  It settles by itself, and keeps what it found until
     //      it is closed.  Once its SETTLED completion comes:
     //
     //      const minstd::optional<ipv4_address> address = started->status().address_;      //  empty unless RESOLVED
@@ -338,7 +368,7 @@ namespace minimaltcpip
         }
     };
 
-    //  An echo request, from network_stack::start_echo(), and what came of it, kept until it is closed.
+    //  An echo request, from interface_group::start_echo(), and what came of it, kept until it is closed.
 
     class [[nodiscard]] echo : public control_block_owner
     {
@@ -366,23 +396,35 @@ namespace minimaltcpip
         }
     };
 
-    //  An interface bound to the stack, from network_stack::bind() or start_dhcp().  The stack keeps a reference to the
-    //      interface while it is bound, so the interface must outlive the binding.  Closing it unbinds the interface at
-    //      once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
+    //  An interface attached to the stack, from network_stack::attach(), and how it gets its address.  The stack keeps a
+    //      reference to the interface until this is closed, so the interface must outlive it.  Closing it detaches the
+    //      interface at once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
     //
-    //      const binding::configuration_result in_use = bound->configuration();      //  NO_ADDRESS until checked
+    //      (void)wlan0->start_dhcp(now);
+    //      const attached_interface::configuration_result in_use = wlan0->configuration();     //  NO_ADDRESS until leased
 
-    class [[nodiscard]] binding : public control_block_owner
+    class [[nodiscard]] attached_interface : public control_block_owner
     {
     public:
-        using configuration_result = minstd::value_result<binding_result_code, interface_configuration>;
-        using address_status_result = minstd::value_result<binding_result_code, address_state>;
-        using dhcp_status_result = minstd::value_result<binding_result_code, dhcp_status>;
-        using neighbours_result = minstd::reference_result<binding_result_code, const arp_cache>;
-        using begin_release_result = minstd::status_result<binding_result_code>;
+        using configure_result = minstd::status_result<configure_result_code>;
+        using start_dhcp_result = minstd::status_result<interface_result_code>;
+        using configuration_result = minstd::value_result<interface_result_code, interface_configuration>;
+        using address_status_result = minstd::value_result<interface_result_code, address_state>;
+        using dhcp_status_result = minstd::value_result<interface_result_code, dhcp_status>;
+        using neighbours_result = minstd::value_result<interface_result_code, arp_cache>;
+        using begin_release_result = minstd::status_result<interface_result_code>;
 
-        binding( binding && ) noexcept = default;
-        binding &operator=( binding && ) noexcept = default;
+        attached_interface( attached_interface && ) noexcept = default;
+        attached_interface &operator=( attached_interface && ) noexcept = default;
+
+        //  A static address, in place of what it had, with an empty ARP cache.  The address is used only once ARP finds
+        //      no other host on it (RFC 5227), up to address_claim::MAX_CHECK_TIME later; address_status() tells when.
+
+        configure_result                    configure( const interface_configuration        &configuration );
+
+        //  Drops what it had and starts its DHCP client; the configuration follows the lease.
+
+        start_dhcp_result                   start_dhcp();
 
         //  The configuration in use.
 
@@ -392,27 +434,54 @@ namespace minimaltcpip
 
         //  Without the lock.
 
-        binding_progress                    progress() const noexcept;
+        interface_progress                  progress() const noexcept;
 
         dhcp_status_result                  dhcp() const;
 
-        //  Valid until the next call into the stack.
+        //  A copy of the interface's ARP cache.
 
         neighbours_result                   neighbours() const;
 
-        //  Gives a DHCP lease back, then unbinds the interface and completes RELEASED.  A RELEASE is unicast (RFC 2131
-        //      4.4.4), so it waits up to network_stack::MAX_RELEASE_WAIT for ARP to find the server, and isn't sent when
-        //      there is no lease, no route to the server, the link is down, or ARP never answers.  Until then the binding
-        //      reads as before.
+        //  Gives a DHCP lease back, then drops the address and completes RELEASED; the interface stays attached.  A RELEASE
+        //      is unicast (RFC 2131 4.4.4), so it waits up to network_stack::MAX_RELEASE_WAIT for ARP to find the server,
+        //      and isn't sent when there is no lease, no route to the server, the link is down, or ARP never answers.
+        //      Until then the interface reads as before.
 
-        begin_release_result                begin_release( stack_time        now );
+        begin_release_result                begin_release();
 
     private:
         friend class network_stack;
 
-        binding( network_stack &stack, control_block_id id ) noexcept
+        attached_interface( network_stack &stack, control_block_id id ) noexcept
             : control_block_owner(stack, id)
         {
         }
+    };
+    //  An attached interface in an interface_group, optionally pinned to one of its addresses: a pinned member is used
+    //      only while its interface has that address in use.
+
+    struct group_member
+    {
+        group_member( const attached_interface &interface ) noexcept
+            : interface_(interface.id())
+        {
+        }
+
+        group_member( const attached_interface &interface, ipv4_address address ) noexcept
+            : interface_(interface.id()),
+              address_(address)
+        {
+        }
+
+        control_block_id                    interface_;
+        minstd::optional<ipv4_address>      address_;
+    };
+
+    //  The members of an interface_group, in order, or every attached interface.
+
+    struct group_members
+    {
+        bool                                                                         every_ = true;
+        minstd::array<minstd::optional<group_member>, network_stack_limits::MAX_NETWORK_INTERFACES>   members_;
     };
 } // namespace minimaltcpip

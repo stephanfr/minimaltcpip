@@ -16,7 +16,7 @@ namespace minimaltcpip
     //      is checked when the program is compiled, and a uint16_t always fits; any other number goes through from(),
     //      which refuses one past 65535.  Nothing is cut to 16 bits unseen.
     //
-    //      stack->open_udp(udp_port(53));
+    //      stack.interfaces().open_udp(udp_port(53));
     //      const udp_port::from_result port = udp_port::from(setting);
 
     template <uint8_t PROTOCOL>

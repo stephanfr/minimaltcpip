@@ -133,7 +133,7 @@ namespace
         {
             while ((count_ > 0) && (slots_[first_].arrives_ <= now))
             {
-                stack.input(interface, slots_[first_].frame_, now);
+                input(stack, interface, slots_[first_].frame_, now);
                 first_ = (first_ + 1) % CAPACITY;
                 count_--;
             }
@@ -281,9 +281,9 @@ namespace
             static Wire to_client;
             stack_time now = At(0);
 
-            const binding client_binding = Started(client.bind(client_interface, Configuration(CLIENT), now));
-            const binding server_binding = Started(server.bind(server_interface, Configuration(SERVER), now));
-            tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
+            const attached_interface client_attached = attach_static(client, client_interface, Configuration(CLIENT), now);
+            const attached_interface server_attached = attach_static(server, server_interface, Configuration(SERVER), now);
+            tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> sender;
             minstd::optional<tcp_connection> receiver;
             minstd::optional<tcp_sequence> origin;          //  the stream's first byte
@@ -360,10 +360,10 @@ namespace
             {
                 CHECK_TRUE(now < At(600000));
 
-                if (!sender && client_binding.address_status() && (*client_binding.address_status() == network_stack::address_state::IN_USE) &&
-                    server_binding.address_status() && (*server_binding.address_status() == network_stack::address_state::IN_USE))
+                if (!sender && client_attached.address_status() && (*client_attached.address_status() == network_stack::address_state::IN_USE) &&
+                    server_attached.address_status() && (*server_attached.address_status() == network_stack::address_state::IN_USE))
                 {
-                    sender.emplace(Started(client.connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {}, now)));
+                    sender.emplace(Started(at(now, client.interfaces()).connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {})));
                 }
 
                 if (!receiver)
@@ -396,8 +396,8 @@ namespace
                     three_quarters = (before < 3 * (conditions.length_ / 4)) ? now : three_quarters;
                 }
 
-                client.poll(now);
-                server.poll(now);
+                poll(client, now);
+                poll(server, now);
 
                 client_interface.Drain([&](const ethernet_frame &frame)
                 {
@@ -416,7 +416,7 @@ namespace
                     to_client.Put(frame, now);
                 });
 
-                stack_time next = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+                stack_time next = (next_deadline(client) < next_deadline(server)) ? next_deadline(client) : next_deadline(server);
 
                 for (const minstd::optional<stack_time> &other : {to_server.NextArrival(), to_client.NextArrival(), resumes})
                 {

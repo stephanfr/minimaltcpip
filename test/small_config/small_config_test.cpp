@@ -49,7 +49,7 @@ namespace
 
         for (uint32_t i = 0; i < sockets.size(); i++)
         {
-            network_stack::open_udp_result socket = stack.open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
+            network_stack::open_udp_result socket = stack.interfaces().open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
 
             if (socket)
             {
@@ -64,7 +64,7 @@ namespace
 
         for (uint32_t i = 0; i < listeners.size(); i++)
         {
-            network_stack::listen_tcp_result listener = stack.listen_tcp(tcp_port(static_cast<uint16_t>(80 + i)), {});
+            network_stack::listen_tcp_result listener = stack.interfaces().listen_tcp(tcp_port(static_cast<uint16_t>(80 + i)), {});
 
             if (listener)
             {

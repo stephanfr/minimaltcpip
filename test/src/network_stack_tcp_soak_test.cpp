@@ -115,7 +115,7 @@ namespace
                 const minstd::optional<Sighting> sighting = slot.damaged_ ? minstd::nullopt : SightingOf(slot);
                 const uint64_t resets = stack.count(Counter::TCP_RESETS_SENT);
 
-                stack.input(slot.to_server_ ? server_interface : client_interface, slot.frame_, now);
+                input(stack, slot.to_server_ ? server_interface : client_interface, slot.frame_, now);
 
                 if (sighting && Seen(*sighting))
                 {
@@ -276,25 +276,29 @@ namespace
 
     //  A send or a read that leaves the stack work to do rings it, so the loop polls before moving time on.
 
-    class Bell : public network_activity_listener
+    //  Whether a stack rang its network task since the last take.
+
+    class Bell
     {
     public:
-        void activity() override
+        explicit Bell(const test_platform &platform)
+            : platform_(platform),
+              seen_(platform.rings_)
         {
-            rung_ = true;
         }
 
         bool Take()
         {
-            const bool rung = rung_;
+            const bool rung = platform_.rings_ != seen_;
 
-            rung_ = false;
+            seen_ = platform_.rings_;
 
             return rung;
         }
 
     private:
-        bool rung_ = false;
+        const test_platform &platform_;
+        uint32_t seen_;
     };
 
     //  One end of the transfer: writes its stream as the send buffer takes it, then shuts down, and reads and checks the
@@ -384,7 +388,7 @@ namespace
 
             if (!shut_down_)
             {
-                CHECK_TRUE(connection_->shutdown(now).has_value());
+                CHECK_TRUE(at(now, *connection_).shutdown().has_value());
                 shut_down_ = true;
             }
         }
@@ -444,24 +448,23 @@ namespace
 
         static LossyLink Soak(uint64_t seed)
         {
-            Bell client_bell;
-            Bell server_bell;
-            network_stack::create_result client_owner = create_test_stack(test_key(static_cast<uint8_t>(seed)));
-            network_stack::create_result server_owner = create_test_stack(test_key(static_cast<uint8_t>(seed + 100)));
+            test_platform client_platform;
+            test_platform server_platform;
+            network_stack::create_result client_owner = create_test_stack(test_key(static_cast<uint8_t>(seed)), client_platform);
+            network_stack::create_result server_owner = create_test_stack(test_key(static_cast<uint8_t>(seed + 100)), server_platform);
             network_stack &client = **client_owner;
             network_stack &server = **server_owner;
-
-            client.set_activity_listener(client_bell);
-            server.set_activity_listener(server_bell);
+            Bell client_bell(client_platform);
+            Bell server_bell(server_platform);
 
             Interface client_interface{CLIENT_MAC};
             Interface server_interface{SERVER_MAC};
             LossyLink link(seed * 0x9E3779B97F4A7C15ULL);           //  a die keeps only odd seeds: 2 and 3 would throw alike
             stack_time now = At(0);
 
-            const binding client_binding = Started(client.bind(client_interface, Configuration(CLIENT), now));
-            const binding server_binding = Started(server.bind(server_interface, Configuration(SERVER), now));
-            tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
+            const attached_interface client_binding = attach_static(client, client_interface, Configuration(CLIENT), now);
+            const attached_interface server_binding = attach_static(server, server_interface, Configuration(SERVER), now);
+            tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> connecting;
             Endpoint client_end(1, 2);
             Endpoint server_end(2, 1);
@@ -474,7 +477,7 @@ namespace
                 if (!connecting && client_binding.address_status() && (*client_binding.address_status() == network_stack::address_state::IN_USE) &&
                     server_binding.address_status() && (*server_binding.address_status() == network_stack::address_state::IN_USE))
                 {
-                    connecting.emplace(Started(client.connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {}, now)));
+                    connecting.emplace(Started(at(now, client.interfaces()).connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {})));
                 }
 
                 if (connecting && !client_end.Attached() && (connecting->status().state_ == tcp_state::ESTABLISHED))
@@ -498,7 +501,7 @@ namespace
                 link.Carry(client_interface, true, now);
                 link.Carry(server_interface, false, now);
 
-                stack_time next = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+                stack_time next = (next_deadline(client) < next_deadline(server)) ? next_deadline(client) : next_deadline(server);
                 const minstd::optional<stack_time> arrival = link.NextArrival();
 
                 const bool client_rung = client_bell.Take();
@@ -508,8 +511,8 @@ namespace
                 now = ((next > now) && !client_rung && !server_rung) ? next : now;
 
                 link.Deliver(client, client_interface, server, server_interface, now);
-                client.poll(now);
-                server.poll(now);
+                poll(client, now);
+                poll(server, now);
             }
 
             CHECK_EQUAL(STREAM_LENGTH, client_end.Received());

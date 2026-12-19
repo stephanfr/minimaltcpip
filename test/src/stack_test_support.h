@@ -14,8 +14,10 @@
 #include "__memory_resource/malloc_free_wrapper_memory_resource.h"
 
 #include "control_block.h"
+#include "interface_group.h"
 #include "network_stack.h"
 #include "network_stack_test_access.h"
+#include "test_platform.h"
 
 namespace minimaltcpip
 {
@@ -37,17 +39,115 @@ namespace minimaltcpip
         return *key;
     }
 
+    //  The platform a test stack runs on unless given another: one for every test, its lock let go of whenever a stack is
+    //      made, so a test stopped while the lock was held doesn't fail the next.
+
+    inline test_platform &shared_test_platform()
+    {
+        static test_platform platform;
+
+        return platform;
+    }
+
     //  Its owner, which a test keeps beside a reference to the stack.
 
-    inline network_stack::create_result create_test_stack( const stack_key &key = test_key() )
+    inline network_stack::create_result create_test_stack( const stack_key &key, stack_platform &platform )
     {
         static minstd::pmr::malloc_free_wrapper_memory_resource resource;
 
-        network_stack::create_result created = network_stack::create(resource, key);
+        network_stack::create_result created = network_stack::create(resource, key, platform);
 
         CHECK_TRUE(created.has_value());
 
         return created;
+    }
+
+    inline network_stack::create_result create_test_stack( const stack_key &key = test_key() )
+    {
+        shared_test_platform().held_ = false;
+
+        return create_test_stack(key, shared_test_platform());
+    }
+
+    //  The network task's calls, for a test that feeds frames itself: run_once() without the interface or the sleep.
+    //      Given a time, the test clock is set to it first.
+
+    inline network_stack::attach_result attach( network_stack &stack, network_interface &device )
+    {
+        return stack.attach(device);
+    }
+
+    inline network_stack::attach_result attach( network_stack &stack, link_device &device )
+    {
+        return network_stack_test_access::attach(stack, device);
+    }
+
+    inline void input( network_stack &stack, link_device &device, const ethernet_frame &frame )
+    {
+        network_stack_test_access::input(stack, device, frame);
+    }
+
+    inline void input( network_stack &stack, link_device &device, const ethernet_frame &frame, stack_time now )
+    {
+        test_clock() = now;
+        network_stack_test_access::input(stack, device, frame);
+    }
+
+    inline void poll( network_stack &stack )
+    {
+        network_stack_test_access::poll(stack);
+    }
+
+    inline void poll( network_stack &stack, stack_time now )
+    {
+        test_clock() = now;
+        network_stack_test_access::poll(stack);
+    }
+
+    inline stack_time next_deadline( network_stack &stack )
+    {
+        return network_stack_test_access::next_deadline(stack);
+    }
+
+    //  'device' attached and given a static address, or its DHCP client started; fails the test if either fails.  A
+    //      network_interface is attached as one, for run_once() to read.
+
+    template <typename DEVICE>
+    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration )
+    {
+        network_stack::attach_result attached = attach(stack, device);
+
+        CHECK_TRUE(attached.has_value());
+        CHECK_TRUE(attached->configure(configuration).has_value());
+
+        return minstd::move(*attached);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration, stack_time now )
+    {
+        test_clock() = now;
+
+        return attach_static(stack, device, configuration);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_dhcp( network_stack &stack, DEVICE &device )
+    {
+        network_stack::attach_result attached = attach(stack, device);
+
+        CHECK_TRUE(attached.has_value());
+        CHECK_TRUE(attached->start_dhcp().has_value());
+
+        return minstd::move(*attached);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_dhcp( network_stack &stack, DEVICE &device, stack_time now )
+    {
+        test_clock() = now;
+
+        return attach_dhcp(stack, device);
     }
 
     using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;
@@ -131,21 +231,22 @@ namespace minimaltcpip
         size_t                                size_ = 0;
     };
 
-    //  Every owner signalled since the last call, and what for, taking their events.  An owner that took its events
-    //      itself is left out.  Also checks each owner's published state.
+    //  Every owner with events since the last call, and what for, taking them.  An owner that took its events itself is
+    //      left out.  Also checks each owner's published state.
 
     inline completion_log take_completions( network_stack &stack )
     {
         completion_log log;
 
-        stack.take_signalled().for_each([&](uint32_t index)
-                                        {
-                                            const completion_log::entry taken = network_stack_test_access::take_slot(stack, index);
+        for (uint32_t index = 0; index < network_stack::MAX_OWNERS; index++)
+        {
+            const completion_log::entry taken = network_stack_test_access::take_slot(stack, index);
 
-                                            if (!taken.events_.empty())
-                                            {
-                                                log.add(taken);
-                                            } });
+            if (!taken.events_.empty())
+            {
+                log.add(taken);
+            }
+        }
 
         CHECK_TRUE_TEXT(network_stack_test_access::published_states_agree(stack), "an owner's published state is stale");
 

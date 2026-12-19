@@ -128,7 +128,7 @@ namespace
         uint64_t given_up_ = 0;                 //  connections the link lost too much of for too long
     };
 
-    //  A task in shared_stack's wait_unlocked(): it tries, then sleeps until its owner completes something.
+    //  A task in an owner's wait_until(): it tries, then sleeps until its owner completes something.
 
     class Task
     {
@@ -448,7 +448,7 @@ namespace
                 return Task::Outcome::SLEEPS;
             }
 
-            (void)connection_.shutdown(now);
+            (void)at(now, connection_).shutdown();
             shut_down_ = true;
 
             return Task::Outcome::FINISHED;
@@ -501,12 +501,12 @@ namespace
                 return;
 
             case Interruption::SHUTDOWN:
-                (void)connection_.shutdown(now);
+                (void)at(now, connection_).shutdown();
                 shut_down_ = true;
                 return;
 
             case Interruption::ABORT:
-                connection_.abort(now);
+                at(now, connection_).abort();
                 break;
 
             case Interruption::CLOSE:
@@ -610,39 +610,27 @@ namespace
               tally_(tally),
               dice_(seed * 0x9E3779B97F4A7C15ULL),
               conditions_(Conditions::From(dice_)),
-              stacks_{create_test_stack(test_key(static_cast<uint8_t>(seed))), create_test_stack(test_key(static_cast<uint8_t>(seed + 100)))},
+              stacks_{create_test_stack(test_key(static_cast<uint8_t>(seed)), platforms_[0]),
+                      create_test_stack(test_key(static_cast<uint8_t>(seed + 100)), platforms_[1])},
               interfaces_{queued_interface(MACS[0], conditions_.interface_room_), queued_interface(MACS[1], conditions_.interface_room_)},
               pairs_(1 + dice_.below(MAX_PAIRS))
         {
-            for (size_t i = 0; i < 2; i++)
-            {
-                Stack(i).set_activity_listener(bells_[i]);
-            }
-        }
-
-        ~World()
-        {
-            for (size_t i = 0; i < 2; i++)
-            {
-                Stack(i).clear_activity_listener();
-            }
         }
 
         void Run()
         {
-            const minstd::array<binding, 2> bound = {Bind(0), Bind(1)};
+            const minstd::array<attached_interface, 2> bound = {Attach(0), Attach(1)};
 
             while (!(InUse(bound[0]) && InUse(bound[1])))
             {
                 Step();
             }
 
-            listener_.emplace(Started(Stack(Index(Side::SERVER)).listen_tcp(HTTP, {})));
+            listener_.emplace(Started(Stack(Index(Side::SERVER)).interfaces().listen_tcp(HTTP, {})));
 
             for (uint32_t i = 0; i < pairs_; i++)
             {
-                Add(Side::CLIENT, Started(Stack(Index(Side::CLIENT)).connect_tcp({.ip_address_ = ADDRESSES[Index(Side::SERVER)], .port_ = HTTP},
-                                                                             {.no_delay_ = dice_.below(2) == 0}, now_)));
+                Add(Side::CLIENT, Started(at(now_, Stack(Index(Side::CLIENT)).interfaces()).connect_tcp({.ip_address_ = ADDRESSES[Index(Side::SERVER)], .port_ = HTTP}, {.no_delay_ = dice_.below(2) == 0})));
             }
 
             progressed_ = now_;
@@ -682,42 +670,15 @@ namespace
         }
 
     private:
-        //  What shared_stack's doorbell is to the network task.
-
-        class Bell : public network_activity_listener
-        {
-        public:
-            void activity() override
-            {
-                rung_ = true;
-            }
-
-            bool Rung() const
-            {
-                return rung_;
-            }
-
-            bool Take()
-            {
-                const bool rung = rung_;
-
-                rung_ = false;
-
-                return rung;
-            }
-
-        private:
-            bool rung_ = false;
-        };
-
         uint64_t seed_;
         Tally &tally_;
         die dice_;
         Conditions conditions_;
+        minstd::array<test_platform, 2> platforms_;
         minstd::array<network_stack::create_result, 2> stacks_;
         minstd::array<queued_interface, 2> interfaces_;
         uint32_t pairs_;
-        minstd::array<Bell, 2> bells_;
+        minstd::array<uint32_t, 2> rings_seen_{};        //  each platform's rings when the network task last looked
         minstd::array<stack_time, 2> full_until_{};
         InFlight in_flight_;
         minstd::optional<tcp_listener> listener_;
@@ -746,17 +707,17 @@ namespace
             }
         }
 
-        binding Bind(size_t side)
+        attached_interface Attach(size_t side)
         {
             network_stack::configuration configuration;
 
             configuration.ip_address_ = ADDRESSES[side];
             configuration.prefix_length_ = 24;
 
-            return Started(Stack(side).bind(interfaces_[side], configuration, now_));
+            return attach_static(Stack(side), interfaces_[side], configuration, now_);
         }
 
-        static bool InUse(const binding &bound)
+        static bool InUse(const attached_interface &bound)
         {
             return bound.address_status() && (*bound.address_status() == network_stack::address_state::IN_USE);
         }
@@ -808,19 +769,35 @@ namespace
                 const InFlight::Arrival arrival = in_flight_.Take();
                 const size_t to = Index(arrival.to_);
 
-                Stack(to).input(interfaces_[to], in_flight_.Frame(arrival), now_);
+                input(Stack(to), interfaces_[to], in_flight_.Frame(arrival), now_);
                 Check();
             }
 
             for (size_t i = 0; i < 2; i++)
             {
-                if (bells_[i].Take() || (Stack(i).next_deadline() <= now_))
+                if (TakeRing(i) || (next_deadline(Stack(i)) <= now_))
                 {
-                    Stack(i).poll(now_);
+                    poll(Stack(i), now_);
                 }
             }
 
             Check();
+        }
+
+        //  Whether the stack rang its network task since it last looked.
+
+        bool Rung(size_t i) const
+        {
+            return platforms_[i].rings_ != rings_seen_[i];
+        }
+
+        bool TakeRing(size_t i)
+        {
+            const bool rung = Rung(i);
+
+            rings_seen_[i] = platforms_[i].rings_;
+
+            return rung;
         }
 
         void Accept()
@@ -844,7 +821,7 @@ namespace
 
         void Advance(stack_time no_later_than)
         {
-            const bool rung = bells_[0].Rung() || bells_[1].Rung();
+            const bool rung = Rung(0) || Rung(1);
 
             if (rung && (dice_.below(4) != 0))
             {
@@ -853,7 +830,7 @@ namespace
 
             stack_time next = minstd::min(no_later_than, in_flight_.Next());
 
-            next = minstd::min(next, minstd::min(Stack(0).next_deadline(), Stack(1).next_deadline()));
+            next = minstd::min(next, minstd::min(next_deadline(Stack(0)), next_deadline(Stack(1))));
             next = rung ? minstd::min<stack_time>(next, now_ + milliseconds(5)) : next;
 
             for (const minstd::optional<End> &end : ends_)

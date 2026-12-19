@@ -52,7 +52,10 @@ namespace minimaltcpip
     {
         if (stack_)
         {
-            stack_->get().close(id_);
+            network_stack &stack = stack_->get();
+            const network_stack::lock_scope locked(stack);
+
+            stack.close(id_);
 
             stack_.reset();
             id_ = control_block_id();
@@ -74,14 +77,50 @@ namespace minimaltcpip
         return stack_ ? stack_->get().signals_.published(signal_index_, id_.generation_) : 0;
     }
 
-    udp_socket::send_result udp_socket::send(const udp_endpoint &destination, byte_view payload, stack_time now)
+    completion_events control_block_owner::wait(stack_time deadline)
     {
-        return stack_ ? stack_->get().send_udp(id_, destination, payload, now) : send_result(minstd::unexpected(send_udp_result_code::CLOSED));
+        completion_events events;
+
+        (void)wait_until(deadline, [this, &events]()
+                         {
+                             events = take_events();
+                             return !events.empty(); });
+
+        return events;
     }
 
-    udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload, stack_time now)
+    bool control_block_owner::wait_until_condition(stack_time deadline, const wait_condition &ready)
     {
-        return stack_ ? stack_->get().reply_udp(id_, request, payload, now) : send_result(minstd::unexpected(send_udp_result_code::CLOSED));
+        if (!stack_)
+        {
+            return ready.ready();
+        }
+
+        return stack_->get().wait_on(signal_index_, [this]() { return completions(); }, deadline, [&ready]() { return ready.ready(); });
+    }
+
+    udp_socket::send_result udp_socket::send(const udp_endpoint &destination, byte_view payload)
+    {
+        if (!stack_)
+        {
+            return send_result(minstd::unexpected(send_udp_result_code::CLOSED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().send_udp(id_, destination, payload, stack_->get().now());
+    }
+
+    udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload)
+    {
+        if (!stack_)
+        {
+            return send_result(minstd::unexpected(send_udp_result_code::CLOSED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().reply_udp(id_, request, payload, stack_->get().now());
     }
 
     udp_socket::receive_result udp_socket::receive() noexcept
@@ -104,27 +143,43 @@ namespace minimaltcpip
         return stack_ ? stack_->get().receive_tcp(id_) : receive_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
-    tcp_connection::shutdown_result tcp_connection::shutdown(stack_time now)
+    tcp_connection::shutdown_result tcp_connection::shutdown()
     {
-        return stack_ ? stack_->get().shutdown_tcp(id_, now) : shutdown_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
+        if (!stack_)
+        {
+            return shutdown_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().shutdown_tcp(id_, stack_->get().now());
     }
 
-    void tcp_connection::abort(stack_time now)
+    void tcp_connection::abort()
     {
         if (stack_)
         {
-            stack_->get().abort_tcp(id_, now);
+            const network_stack::lock_scope locked(stack_->get());
+
+            stack_->get().abort_tcp(id_, stack_->get().now());
         }
     }
 
     tcp_status tcp_connection::status() const
     {
-        return stack_ ? stack_->get().tcp_status_for(id_) : tcp_status();
+        if (!stack_)
+        {
+            return tcp_status();
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().tcp_status_for(id_);
     }
 
-    binding_progress binding::progress() const noexcept
+    interface_progress attached_interface::progress() const noexcept
     {
-        return stack_ ? stack_->get().binding_progress_of(id_) : binding_progress();
+        return stack_ ? stack_->get().interface_progress_of(id_) : interface_progress();
     }
 
     tcp_progress tcp_connection::progress() const noexcept
@@ -134,46 +189,133 @@ namespace minimaltcpip
 
     tcp_connection::error_result tcp_connection::take_error()
     {
-        return stack_ ? stack_->get().take_tcp_error(id_) : error_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
+        if (!stack_)
+        {
+            return error_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().take_tcp_error(id_);
     }
 
     tcp_listener::accept_result tcp_listener::accept()
     {
-        return stack_ ? stack_->get().accept_tcp(id_) : accept_result(minstd::unexpected(accept_tcp_result_code::CLOSED));
+        if (!stack_)
+        {
+            return accept_result(minstd::unexpected(accept_tcp_result_code::CLOSED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().accept_tcp(id_);
     }
 
     lookup_status lookup::status() const
     {
-        return stack_ ? stack_->get().lookup_status_for(id_) : lookup_status();
+        if (!stack_)
+        {
+            return lookup_status();
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().lookup_status_for(id_);
     }
 
     echo_status echo::status() const
     {
-        return stack_ ? stack_->get().echo_status_for(id_) : echo_status();
+        if (!stack_)
+        {
+            return echo_status();
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().echo_status_for(id_);
     }
 
-    binding::configuration_result binding::configuration() const
+    attached_interface::configure_result attached_interface::configure(const interface_configuration &configuration)
     {
-        return stack_ ? stack_->get().configuration_for(id_) : configuration_result(minstd::unexpected(binding_result_code::UNBOUND));
+        if (!stack_)
+        {
+            return configure_result(minstd::unexpected(configure_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().configure_for(id_, configuration, stack_->get().now());
     }
 
-    binding::address_status_result binding::address_status() const
+    attached_interface::start_dhcp_result attached_interface::start_dhcp()
     {
-        return stack_ ? stack_->get().address_status_for(id_) : address_status_result(minstd::unexpected(binding_result_code::UNBOUND));
+        if (!stack_)
+        {
+            return start_dhcp_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().start_dhcp_for(id_, stack_->get().now());
     }
 
-    binding::dhcp_status_result binding::dhcp() const
+    attached_interface::configuration_result attached_interface::configuration() const
     {
-        return stack_ ? stack_->get().dhcp_status_for(id_) : dhcp_status_result(minstd::unexpected(binding_result_code::UNBOUND));
+        if (!stack_)
+        {
+            return configuration_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().configuration_for(id_);
     }
 
-    binding::neighbours_result binding::neighbours() const
+    attached_interface::address_status_result attached_interface::address_status() const
     {
-        return stack_ ? stack_->get().neighbours_for(id_) : neighbours_result(minstd::unexpected(binding_result_code::UNBOUND));
+        if (!stack_)
+        {
+            return address_status_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().address_status_for(id_);
     }
 
-    binding::begin_release_result binding::begin_release(stack_time now)
+    attached_interface::dhcp_status_result attached_interface::dhcp() const
     {
-        return stack_ ? stack_->get().begin_release_for(id_, now) : begin_release_result(minstd::unexpected(binding_result_code::UNBOUND));
+        if (!stack_)
+        {
+            return dhcp_status_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().dhcp_status_for(id_);
+    }
+
+    attached_interface::neighbours_result attached_interface::neighbours() const
+    {
+        if (!stack_)
+        {
+            return neighbours_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().neighbours_for(id_);
+    }
+
+    attached_interface::begin_release_result attached_interface::begin_release()
+    {
+        if (!stack_)
+        {
+            return begin_release_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().begin_release_for(id_, stack_->get().now());
     }
 } // namespace minimaltcpip

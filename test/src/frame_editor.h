@@ -99,7 +99,7 @@ namespace minimaltcpip
     //      frame_editor edited(frame);
     //      edited.set(frame_editor::IP + 9, ipv4_header::PROTOCOL_UDP);
     //      edited.reseal_ipv4();
-    //      stack.input(nic, edited.frame(), now);
+    //      input(stack, nic, edited.frame(), now);
 
     class frame_editor : public byte_editor<ethernet_frame::CAPACITY>
     {

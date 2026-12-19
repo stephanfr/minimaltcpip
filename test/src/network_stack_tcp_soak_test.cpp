@@ -115,7 +115,7 @@ namespace
                 const minstd::optional<Sighting> sighting = slot.damaged_ ? minstd::nullopt : SightingOf(slot);
                 const uint64_t resets = stack.count(Counter::TCP_RESETS_SENT);
 
-                stack.input(slot.to_server_ ? server_interface : client_interface, slot.frame_, now);
+                input(stack, slot.to_server_ ? server_interface : client_interface, slot.frame_, now);
 
                 if (sighting && Seen(*sighting))
                 {
@@ -388,7 +388,7 @@ namespace
 
             if (!shut_down_)
             {
-                CHECK_TRUE(connection_->shutdown(now).has_value());
+                CHECK_TRUE(at(now, *connection_).shutdown().has_value());
                 shut_down_ = true;
             }
         }
@@ -464,7 +464,7 @@ namespace
 
             const attached_interface client_binding = attach_static(client, client_interface, Configuration(CLIENT), now);
             const attached_interface server_binding = attach_static(server, server_interface, Configuration(SERVER), now);
-            tcp_listener listener = Started(server.listen_tcp(HTTP, {}));
+            tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> connecting;
             Endpoint client_end(1, 2);
             Endpoint server_end(2, 1);
@@ -477,7 +477,7 @@ namespace
                 if (!connecting && client_binding.address_status() && (*client_binding.address_status() == network_stack::address_state::IN_USE) &&
                     server_binding.address_status() && (*server_binding.address_status() == network_stack::address_state::IN_USE))
                 {
-                    connecting.emplace(Started(client.connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {}, now)));
+                    connecting.emplace(Started(at(now, client.interfaces()).connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {})));
                 }
 
                 if (connecting && !client_end.Attached() && (connecting->status().state_ == tcp_state::ESTABLISHED))
@@ -501,7 +501,7 @@ namespace
                 link.Carry(client_interface, true, now);
                 link.Carry(server_interface, false, now);
 
-                stack_time next = (client.next_deadline() < server.next_deadline()) ? client.next_deadline() : server.next_deadline();
+                stack_time next = (next_deadline(client) < next_deadline(server)) ? next_deadline(client) : next_deadline(server);
                 const minstd::optional<stack_time> arrival = link.NextArrival();
 
                 const bool client_rung = client_bell.Take();
@@ -511,8 +511,8 @@ namespace
                 now = ((next > now) && !client_rung && !server_rung) ? next : now;
 
                 link.Deliver(client, client_interface, server, server_interface, now);
-                client.poll(now);
-                server.poll(now);
+                poll(client, now);
+                poll(server, now);
             }
 
             CHECK_EQUAL(STREAM_LENGTH, client_end.Received());

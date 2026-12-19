@@ -276,6 +276,21 @@ namespace minimaltcpip
         return "unknown";
     }
 
+    minstd::string_view network_stack::to_string(group_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case group_result_code::SUCCESS:
+            return "success";
+        case group_result_code::TOO_MANY_MEMBERS:
+            return "too many members";
+        case group_result_code::DETACHED:
+            return "member detached";
+        }
+
+        return "unknown";
+    }
+
     minstd::string_view network_stack::to_string(interface_result_code code) noexcept
     {
         switch (code)

@@ -11,7 +11,7 @@
 
 minimaltcpip::udp_socket opened(minimaltcpip::network_stack &stack)
 {
-    return minstd::move(*stack.open_udp(minimaltcpip::udp_port()));
+    return minstd::move(*stack.interfaces().open_udp(minimaltcpip::udp_port()));
 }
 
 minimaltcpip::attached_interface attached(minimaltcpip::network_stack &stack, minimaltcpip::network_interface &interface)
@@ -21,13 +21,12 @@ minimaltcpip::attached_interface attached(minimaltcpip::network_stack &stack, mi
 
 minimaltcpip::tcp_connection connected(minimaltcpip::network_stack &stack)
 {
-    return minstd::move(*stack.connect_tcp({.ip_address_ = minimaltcpip::ipv4_address(10, 0, 2, 2), .port_ = minimaltcpip::tcp_port(80)}, {},
-                                           minimaltcpip::stack_time()));
+    return minstd::move(*stack.interfaces().connect_tcp({.ip_address_ = minimaltcpip::ipv4_address(10, 0, 2, 2), .port_ = minimaltcpip::tcp_port(80)}, {}));
 }
 
 minimaltcpip::tcp_listener listening(minimaltcpip::network_stack &stack)
 {
-    return minstd::move(*stack.listen_tcp(minimaltcpip::tcp_port(80), {}));
+    return minstd::move(*stack.interfaces().listen_tcp(minimaltcpip::tcp_port(80), {}));
 }
 
 void use_owners(minimaltcpip::network_stack &stack, minimaltcpip::udp_socket &socket, minimaltcpip::lookup &resolving,

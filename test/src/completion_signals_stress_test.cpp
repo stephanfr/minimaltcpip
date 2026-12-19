@@ -356,26 +356,26 @@ namespace
     public:
         StackUnderTest()
         {
-            interface_.emplace(attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now()));
+            interface_.emplace(attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24}));
 
             for (uint32_t step = 0; (step < 16) && !interface_->configuration(); step++)
             {
                 const stack_time now = stack_.now();
-                const stack_time next = stack_.next_deadline();
+                const stack_time next = next_deadline(stack_);
 
                 if (next > now)
                 {
                     pthread_platform::advance(next - now);
                 }
 
-                stack_.poll(stack_.now());
+                poll(stack_);
             }
 
             CHECK_TRUE(interface_->configuration().has_value());
 
             for (uint32_t i = 0; i < SOCKETS; i++)
             {
-                network_stack::open_udp_result opened = stack_.open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
+                network_stack::open_udp_result opened = stack_.interfaces().open_udp(udp_port(static_cast<uint16_t>(5000 + i)));
 
                 CHECK_TRUE(opened.has_value());
                 sockets_[i].emplace(minstd::move(*opened));
@@ -534,7 +534,7 @@ namespace
             for (uint32_t i = 0; i < LOOKUPS; i++)
             {
                 minstd::optional<lookup> name;
-                network_stack::start_lookup_result started = stack.start_lookup("localhost", stack.now());
+                network_stack::start_lookup_result started = stack.interfaces().start_lookup("localhost");
 
                 if (started)
                 {

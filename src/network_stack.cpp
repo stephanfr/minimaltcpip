@@ -4,6 +4,8 @@
 
 #include "network_stack.h"
 
+#include "interface_group.h"
+
 #include <algorithm>
 #include <array>
 #include <new>
@@ -254,11 +256,6 @@ namespace minimaltcpip
         return attached;
     }
 
-    network_stack::attach_result network_stack::attach(link_device &interface)
-    {
-        return attach_link(interface, attached_slot());
-    }
-
     network_stack::attach_result network_stack::attach_link(link_device &interface, const attached_slot &reader)
     {
         const lock_scope locked(*this);
@@ -377,29 +374,6 @@ namespace minimaltcpip
         return true;
     }
 
-    void network_stack::input(link_device &interface, const ethernet_frame &frame, stack_time now)
-    {
-        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
-
-        receive_frame(interface, frame, now);
-    }
-
-    void network_stack::poll(stack_time now)
-    {
-        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
-
-        run_timers(now);
-    }
-
-    stack_time network_stack::next_deadline()
-    {
-        const lock_scope locked(*this, lock_holder::NETWORK_TASK);
-
-        network_task_wake_ = earliest_deadline();
-
-        return network_task_wake_;
-    }
-
     network_stack::index_result network_stack::find(const link_device &interface) const
     {
         for (uint32_t i = 0; i < MAX_BINDINGS; i++)
@@ -516,7 +490,7 @@ namespace minimaltcpip
         binding_sender sender(*this, *index, now);
 
         record.dhcp_.start(hardware, local_network_random_.fork(hardware), now, sender);
-        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, *index), binding);     //  can't fail: clear_address() freed it
+        (void)dispatcher_.bind(dispatch_key::for_udp(DHCP_CLIENT_PORT, interface_set::only(*index)), binding);     //  can't fail: clear_address() freed it
         publish_state(binding);
 
         return {};
@@ -549,6 +523,7 @@ namespace minimaltcpip
             interfaces_[index].reset();
         }
 
+        dispatcher_.forget_interface(index);
         links_[index] = ipv4_link();
         bindings_[index].generation_ = next_generation(bindings_[index].generation_);
     }
@@ -927,7 +902,9 @@ namespace minimaltcpip
 
     void network_stack::dispatch(uint32_t index, const classification &decided, stack_time now)
     {
-        const frame_dispatcher::find_result owner = dispatcher_.find(decided.key());
+        const frame_dispatcher::find_result found = dispatcher_.find(decided.key());
+        const frame_dispatcher::find_result owner = (found && !admits(*found, index)) ? frame_dispatcher::find_result(minstd::unexpected(minstd::simple_success_or_failure::FAILURE))
+                                                                                     : found;
         const auto udp_input_for = [this, index](const classification &datagram, stack_time at)
         { return udp_input_from(datagram, binding_id(index), at); };
 
@@ -1273,9 +1250,10 @@ namespace minimaltcpip
     {
         //  Only a socket may broadcast: a lookup's server is one host.
 
-        const route_result way = stack_.counted(stack_.output_.route(destination.ip_address_, (owner_.kind_ == control_block_kind::UDP_SOCKET)
-                                                                                                  ? ipv4_output::destinations::HOSTS_AND_BROADCASTS
-                                                                                                  : ipv4_output::destinations::HOSTS));
+        const route_result way = stack_.counted(stack_.output_.route(destination.ip_address_,
+                                                                     (owner_.kind_ == control_block_kind::UDP_SOCKET) ? ipv4_output::destinations::HOSTS_AND_BROADCASTS
+                                                                                                                      : ipv4_output::destinations::HOSTS,
+                                                                     stack_.resolve(stack_.groups_[signal_index(owner_)]).candidates_));
 
         if (!way)
         {
@@ -1290,7 +1268,8 @@ namespace minimaltcpip
     {
         //  A reply comes from the host the echo was sent to, so a broadcast's could never match.
 
-        const route_result way = stack_.counted(stack_.output_.route(destination, ipv4_output::destinations::HOSTS));
+        const route_result way = stack_.counted(stack_.output_.route(destination, ipv4_output::destinations::HOSTS,
+                                                                     stack_.resolve(stack_.groups_[signal_index(owner_)]).candidates_));
 
         if (!way)
         {
@@ -1400,7 +1379,7 @@ namespace minimaltcpip
                            } });
     }
 
-    //  next_deadline() covers the same things.
+    //  earliest_deadline() covers the same things.
 
     void network_stack::run_timers(stack_time now)
     {
@@ -1501,13 +1480,12 @@ namespace minimaltcpip
         return next;
     }
 
-    network_stack::start_echo_result network_stack::start_echo( ipv4_address                destination,
+    network_stack::start_echo_result network_stack::start_echo( const group_members         &group,
+                                                                ipv4_address                destination,
                                                                 const echo_request          &wanted,
                                                                 milliseconds                timeout,
                                                                 stack_time                  now )
     {
-        const lock_scope locked(*this);
-
         recheck_links(now);
 
         if (wanted.payload_length_ > MAX_ECHO_PAYLOAD)
@@ -1533,6 +1511,9 @@ namespace minimaltcpip
         const icmp_echo_fields request = {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = identifier, .sequence_ = wanted.sequence_};
         const control_block_id which = *echoes_.allocate(destination, request, wanted.payload_length_, timeout, now);
         owner_sender sender(*this, which, now);
+
+        groups_[signal_index(which)] = group;
+
         const control_block_sender::send_result sent = echoes_.find(which)->start(sender);
 
         if (!sent)
@@ -1554,10 +1535,11 @@ namespace minimaltcpip
         return found ? found->status() : echo_status();
     }
 
-    minstd::optional<dns_source> network_stack::find_dns_source() const
+    minstd::optional<dns_source> network_stack::find_dns_source(const ipv4_output::route_candidates &candidates) const
     {
-        for (uint32_t i = 0; i < MAX_BINDINGS; i++)
+        for (uint32_t c = 0; c < candidates.count_; c++)
         {
+            const uint32_t i = candidates.links_[c];
             const configuration &in_use = links_[i].config_;
 
             if (links_[i].can_send() && !in_use.dns_server_ip_address_.is_unspecified())
@@ -1572,10 +1554,8 @@ namespace minimaltcpip
         return minstd::nullopt;
     }
 
-    network_stack::start_lookup_result network_stack::start_lookup(minstd::string_view name, stack_time now)
+    network_stack::start_lookup_result network_stack::start_lookup(const group_members &group, minstd::string_view name, stack_time now)
     {
-        const lock_scope locked(*this);
-
         recheck_links(now);
 
         if (!lookups_.peek_free())
@@ -1606,7 +1586,7 @@ namespace minimaltcpip
             return settled({.state_ = lookup_state::RESOLVED, .address_ = ipv4_address::loopback()});
         }
 
-        const minstd::optional<dns_source> source = find_dns_source();
+        const minstd::optional<dns_source> source = find_dns_source(resolve(group).candidates_);
 
         if (!source)
         {
@@ -1624,6 +1604,8 @@ namespace minimaltcpip
         const uint16_t id = static_cast<uint16_t>(dns_random_());
         const udp_port port = ephemeral_port();
         const control_block_id which = *lookups_.allocate(*parsed, *source, id, port);
+
+        groups_[signal_index(which)] = group;
 
         (void)dispatcher_.bind(dispatch_key::for_udp(port), which);     //  can't fail: ephemeral_port() found it free
 
@@ -1655,11 +1637,11 @@ namespace minimaltcpip
         return port;
     }
 
-    network_stack::open_udp_result network_stack::open_udp(udp_port port)
+    network_stack::open_udp_result network_stack::open_udp(const group_members &group, udp_port port)
     {
-        const lock_scope locked(*this);
+        const interface_set interfaces = resolve(group).interfaces_;
 
-        if ((port != udp_port()) && dispatcher_.in_use(dispatch_key::for_udp(port)))
+        if ((port != udp_port()) && dispatcher_.in_use(dispatch_key::for_udp(port, interfaces)))
         {
             return minstd::unexpected(open_udp_result_code::PORT_IN_USE);
         }
@@ -1672,9 +1654,101 @@ namespace minimaltcpip
         const udp_port opened_port = (port != udp_port()) ? port : ephemeral_port();
         const control_block_id which = *sockets_.allocate(opened_port);
 
-        (void)dispatcher_.bind(dispatch_key::for_udp(opened_port), which);     //  can't fail: checked free above
+        groups_[signal_index(which)] = group;
+        (void)dispatcher_.bind(dispatch_key::for_udp(opened_port, interfaces), which);     //  can't fail: checked free above
 
         return udp_socket(*this, which, opened_port);
+    }
+
+    interface_group network_stack::interfaces()
+    {
+        return interface_group(*this, group_members());
+    }
+
+    network_stack::group_result network_stack::group(std::initializer_list<group_member> members)
+    {
+        const lock_scope locked(*this);
+        group_members chosen{.every_ = false};
+        uint32_t count = 0;
+
+        if (members.size() > chosen.members_.size())
+        {
+            return minstd::unexpected(group_result_code::TOO_MANY_MEMBERS);
+        }
+
+        for (const group_member &member : members)
+        {
+            if (!find(member.interface_))
+            {
+                return minstd::unexpected(group_result_code::DETACHED);
+            }
+
+            chosen.members_[count++] = member;
+        }
+
+        return interface_group(*this, chosen);
+    }
+
+    network_stack::resolved_group network_stack::resolve(const group_members &group) const
+    {
+        resolved_group resolved;
+
+        if (group.every_)
+        {
+            resolved.candidates_ = ipv4_output::route_candidates::every();
+            resolved.interfaces_ = interface_set::every();
+
+            return resolved;
+        }
+
+        for (const minstd::optional<group_member> &member : group.members_)
+        {
+            const binding_index_result index = member ? find(member->interface_) : binding_index_result(minstd::unexpected(interface_result_code::DETACHED));
+
+            if (!index)
+            {
+                continue;
+            }
+
+            resolved.interfaces_ = resolved.interfaces_.with(*index);
+
+            if (member->address_ && !(links_[*index].has_address() && (links_[*index].config_.ip_address_ == *member->address_)))
+            {
+                resolved.pin_missed_ = true;
+                continue;
+            }
+
+            resolved.candidates_.add(*index);
+        }
+
+        return resolved;
+    }
+
+    bool network_stack::admits(control_block_id owner, uint32_t index) const
+    {
+        if ((owner.kind_ != control_block_kind::UDP_SOCKET) && (owner.kind_ != control_block_kind::TCP_LISTENER))
+        {
+            return true;
+        }
+
+        const group_members &group = groups_[signal_index(owner)];
+
+        if (group.every_)
+        {
+            return true;
+        }
+
+        for (const minstd::optional<group_member> &member : group.members_)
+        {
+            const binding_index_result member_index = member ? find(member->interface_) : binding_index_result(minstd::unexpected(interface_result_code::DETACHED));
+
+            if (member_index && (*member_index == index) && (!member->address_ || (links_[index].config_.ip_address_ == *member->address_)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     void network_stack::close(control_block_id owner)
@@ -1838,16 +1912,16 @@ namespace minimaltcpip
         return socket->take_error();
     }
 
-    network_stack::listen_tcp_result network_stack::listen_tcp(tcp_port port, const listen_options &options)
+    network_stack::listen_tcp_result network_stack::listen_tcp(const group_members &group, tcp_port port, const listen_options &options)
     {
-        const lock_scope locked(*this);
-
         if (port == tcp_port())
         {
             return minstd::unexpected(listen_tcp_result_code::BAD_PORT);
         }
 
-        if (dispatcher_.in_use(dispatch_key::for_tcp_listener(port)))
+        const interface_set interfaces = resolve(group).interfaces_;
+
+        if (dispatcher_.in_use(dispatch_key::for_tcp_listener(port, interfaces)))
         {
             return minstd::unexpected(listen_tcp_result_code::PORT_IN_USE);
         }
@@ -1859,15 +1933,15 @@ namespace minimaltcpip
 
         const control_block_id which = *listeners_.allocate(tcp_listener_record{.port_ = port, .no_delay_ = options.no_delay_});
 
-        (void)dispatcher_.bind(dispatch_key::for_tcp_listener(port), which);     //  can't fail: checked free above
+        groups_[signal_index(which)] = group;
+        (void)dispatcher_.bind(dispatch_key::for_tcp_listener(port, interfaces), which);     //  can't fail: checked free above
 
         return tcp_listener(*this, which, port);
     }
 
-    network_stack::connect_tcp_result network_stack::connect_tcp(const tcp_endpoint &remote, const connect_options &options, stack_time now)
+    network_stack::connect_tcp_result network_stack::connect_tcp(const group_members &group, const tcp_endpoint &remote, const connect_options &options,
+                                                                 stack_time now)
     {
-        const lock_scope locked(*this);
-
         recheck_links(now);
 
         if (remote.port_ == tcp_port())
@@ -1880,15 +1954,14 @@ namespace minimaltcpip
             return minstd::unexpected(connect_tcp_result_code::BAD_TIMEOUT);
         }
 
-        const index_result chosen = options.local_address_ ? binding_with(*options.local_address_) : index_result(0U);
+        const resolved_group members = resolve(group);
 
-        if (!chosen)
+        if ((members.candidates_.count_ == 0) && members.pin_missed_)
         {
             return minstd::unexpected(connect_tcp_result_code::BAD_LOCAL_ADDRESS);
         }
 
-        const route_result way = options.local_address_ ? output_.route_from(*chosen, remote.ip_address_)
-                                                        : output_.route(remote.ip_address_, ipv4_output::destinations::HOSTS);
+        const route_result way = output_.route(remote.ip_address_, ipv4_output::destinations::HOSTS, members.candidates_);
 
         if (!way)
         {
@@ -2605,5 +2678,41 @@ namespace minimaltcpip
                                   {
                                       record.keeper_ = tcp_keeper::RESETTING;
                                   } });
+    }
+
+    network_stack::start_echo_result interface_group::start_echo(ipv4_address destination, const network_stack::echo_request &request,
+                                                                 milliseconds timeout) const
+    {
+        const network_stack::lock_scope locked(stack_.get());
+
+        return stack_.get().start_echo(members_, destination, request, timeout, stack_.get().now());
+    }
+
+    network_stack::start_lookup_result interface_group::start_lookup(minstd::string_view name) const
+    {
+        const network_stack::lock_scope locked(stack_.get());
+
+        return stack_.get().start_lookup(members_, name, stack_.get().now());
+    }
+
+    network_stack::open_udp_result interface_group::open_udp(udp_port port) const
+    {
+        const network_stack::lock_scope locked(stack_.get());
+
+        return stack_.get().open_udp(members_, port);
+    }
+
+    network_stack::connect_tcp_result interface_group::connect_tcp(const tcp_endpoint &remote, const network_stack::connect_options &options) const
+    {
+        const network_stack::lock_scope locked(stack_.get());
+
+        return stack_.get().connect_tcp(members_, remote, options, stack_.get().now());
+    }
+
+    network_stack::listen_tcp_result interface_group::listen_tcp(tcp_port port, const network_stack::listen_options &options) const
+    {
+        const network_stack::lock_scope locked(stack_.get());
+
+        return stack_.get().listen_tcp(members_, port, options);
     }
 } // namespace minimaltcpip

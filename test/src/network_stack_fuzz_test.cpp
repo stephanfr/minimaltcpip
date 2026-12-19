@@ -263,8 +263,8 @@ namespace
         {
             static_interface_.emplace(attach_static(stack_, lan_, static_configuration_, now_));
             leased_interface_.emplace(attach_dhcp(stack_, leasing_, now_));
-            socket_.emplace(Started(stack_.open_udp(SERVICE_PORT)));
-            listener_.emplace(Started(stack_.listen_tcp(LISTENING_PORT, {})));
+            socket_.emplace(Started(stack_.interfaces().open_udp(SERVICE_PORT)));
+            listener_.emplace(Started(stack_.interfaces().listen_tcp(LISTENING_PORT, {})));
         }
 
         void teardown() override
@@ -318,12 +318,12 @@ namespace
 
         void FeedLan(const ethernet_frame &frame)
         {
-            stack_.input(lan_, frame, now_);
+            input(stack_, lan_, frame, now_);
         }
 
         void FeedLeasing(const ethernet_frame &frame)
         {
-            stack_.input(leasing_, frame, now_);
+            input(stack_, leasing_, frame, now_);
         }
 
         //  A frame of each kind.
@@ -833,7 +833,7 @@ namespace
 
                 echo_.reset();
 
-                network_stack::start_echo_result started = stack_.start_echo(destination, request, milliseconds(1 + dice_.Below(5000)), now_);
+                network_stack::start_echo_result started = at(now_, stack_.interfaces()).start_echo(destination, request, milliseconds(1 + dice_.Below(5000)));
 
                 if (started)
                 {
@@ -846,7 +846,7 @@ namespace
                 const minstd::array<uint8_t, 1472> payload = {};
                 const udp_endpoint to = {.ip_address_ = dice_.OneIn(2) ? REMOTE : PEER, .port_ = udp_port(9)};
 
-                (void)socket_->send(to, byte_view(payload).first(dice_.Below(payload.size() + 1)), now_);
+                (void)at(now_, *socket_).send(to, byte_view(payload).first(dice_.Below(payload.size() + 1)));
             }
 
             if ((round_ % 997) == 0)
@@ -867,7 +867,7 @@ namespace
 
             if (status && (*status == address_state::CONFLICT) && dice_.OneIn(2))
             {
-                CHECK_TRUE(static_interface_->configure(static_configuration_, now_).has_value());
+                CHECK_TRUE(at(now_, *static_interface_).configure(static_configuration_).has_value());
             }
             else if (status && (*status == address_state::CONFLICT))
             {
@@ -890,7 +890,7 @@ namespace
                         const tcp_endpoint to = {.ip_address_ = dice_.OneIn(2) ? REMOTE : PEER, .port_ = dice_.OneIn(4) ? tcp_port(static_cast<uint16_t>(dice_.Roll())) : tcp_port(80)};
                         const network_stack::connect_options options = {.give_up_after_ = dice_.OneIn(2) ? minstd::optional<milliseconds>(milliseconds(1000 + dice_.Below(30000))) : minstd::nullopt,
                                                                         .no_delay_ = dice_.OneIn(2)};
-                        network_stack::connect_tcp_result started = stack_.connect_tcp(to, options, now_);
+                        network_stack::connect_tcp_result started = at(now_, stack_.interfaces()).connect_tcp(to, options);
 
                         if (started)
                         {
@@ -927,10 +927,10 @@ namespace
             switch (dice_.Below(32))
             {
             case 0:
-                (void)connection.shutdown(now_);
+                (void)at(now_, connection).shutdown();
                 break;
             case 1:
-                connection.abort(now_);
+                at(now_, connection).abort();
                 break;
             case 2:
                 connection.close();
@@ -974,7 +974,7 @@ namespace
                 number /= 10;
             }
 
-            network_stack::start_lookup_result started = stack_.start_lookup(minstd::string_view(name.data(), 11), now_);
+            network_stack::start_lookup_result started = at(now_, stack_.interfaces()).start_lookup(minstd::string_view(name.data(), 11));
 
             if (started)
             {
@@ -987,14 +987,14 @@ namespace
 
         void Poll()
         {
-            stack_.poll(now_);
+            poll(stack_, now_);
 
-            if (stack_.next_deadline() <= now_)
+            if (next_deadline(stack_) <= now_)
             {
-                stack_.poll(now_);
+                poll(stack_, now_);
             }
 
-            CHECK_TEXT(stack_.next_deadline() > now_, "poll() leaves something due: its caller would spin");
+            CHECK_TEXT(next_deadline(stack_) > now_, "poll() leaves something due: its caller would spin");
         }
 
         //  Every frame the stack sent is well formed; remembers what a frame can answer or quote.
@@ -1100,7 +1100,7 @@ namespace
 
                 reached_.datagrams_read_++;
 
-                if (dice_.OneIn(4) && socket_->reply(*received, received->payload_.view().first(dice_.Below(64)), now_))
+                if (dice_.OneIn(4) && at(now_, *socket_).reply(*received, received->payload_.view().first(dice_.Below(64))))
                 {
                     reached_.replies_sent_++;
                 }

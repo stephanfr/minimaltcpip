@@ -22,6 +22,37 @@ namespace minimaltcpip
         static constexpr uint32_t MAX_TCP_CONNECTIONS = network_stack::MAX_TCP_CONNECTIONS;
         static constexpr uint32_t MAX_TCP_LISTENERS = network_stack::MAX_TCP_LISTENERS;
 
+        //  What run_once() does with a frame, its timers and its wake-up, for a test that reads the interface itself.  The
+        //      time is the platform's.
+
+        static network_stack::attach_result attach(network_stack &stack, link_device &device)
+        {
+            return stack.attach_link(device, network_stack::attached_slot());
+        }
+
+        static void input(network_stack &stack, link_device &device, const ethernet_frame &frame)
+        {
+            const network_stack::lock_scope locked(stack, network_stack::lock_holder::NETWORK_TASK);
+
+            stack.receive_frame(device, frame, stack.now());
+        }
+
+        static void poll(network_stack &stack)
+        {
+            const network_stack::lock_scope locked(stack, network_stack::lock_holder::NETWORK_TASK);
+
+            stack.run_timers(stack.now());
+        }
+
+        static stack_time next_deadline(network_stack &stack)
+        {
+            const network_stack::lock_scope locked(stack, network_stack::lock_holder::NETWORK_TASK);
+
+            stack.network_task_wake_ = stack.earliest_deadline();
+
+            return stack.network_task_wake_;
+        }
+
         //  As a connection would send it, before there are any.
 
         static control_block_sender::send_result send_tcp(network_stack &stack, const ipv4_endpoints &addresses, const tcp_segment_fields &fields,
@@ -195,6 +226,21 @@ namespace minimaltcpip
                 expected++;
             };
 
+            //  On the interfaces of its group: none, once all of them are detached.
+
+            auto expect_on_group = [&](dispatch_key key, control_block_id owner)
+            {
+                key.interfaces_ = stack.resolve(stack.groups_[stack.signal_index(owner)]).interfaces_;
+
+                if (key.interfaces_ == interface_set())
+                {
+                    expected++;
+                    return;
+                }
+
+                expect(key, owner);
+            };
+
             stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
                                    { expect(dispatch_key::for_echo(echo.identifier()), which); });
 
@@ -206,7 +252,7 @@ namespace minimaltcpip
                                         } });
 
             stack.sockets_.for_each([&](control_block_id which, const udp_socket_block &socket)
-                                    { expect(dispatch_key::for_udp(socket.port()), which); });
+                                    { expect_on_group(dispatch_key::for_udp(socket.port()), which); });
 
             stack.connections_.for_each([&](control_block_id which, const network_stack::tcp_connection_record &record)
                                         {
@@ -218,13 +264,13 @@ namespace minimaltcpip
                                             } });
 
             stack.listeners_.for_each([&](control_block_id which, const network_stack::tcp_listener_record &listener)
-                                      { expect(dispatch_key::for_tcp_listener(listener.port_), which); });
+                                      { expect_on_group(dispatch_key::for_tcp_listener(listener.port_), which); });
 
             for (uint32_t i = 0; i < network_stack::MAX_BINDINGS; i++)
             {
                 if (stack.links_[i].bound() && (stack.bindings_[i].dhcp_.state() != dhcp_client::client_state::STOPPED))
                 {
-                    expect(dispatch_key::for_udp(DHCP_CLIENT_PORT, i), stack.binding_id(i));
+                    expect(dispatch_key::for_udp(DHCP_CLIENT_PORT, interface_set::only(i)), stack.binding_id(i));
                 }
             }
 

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <initializer_list>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -57,7 +58,7 @@ namespace minimaltcpip
 	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client per
 	//      interface and a DNS resolver.  Any task may call it, or an owner it gave out: each call that needs the stack's
 	//      lock takes it from the stack_platform, and none is ever made holding it.  One task, the network task, calls
-	//      run_once() in a loop.  Calls are given the time as a stack_time, from now().
+	//      run_once() in a loop.  The time is the platform's clock, read under the lock.
 	//
 	//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
 	//      echo, a lookup, a socket, a TCP connection or listener, or an interface's DHCP client) reaches it through
@@ -75,6 +76,8 @@ namespace minimaltcpip
 #ifdef INCLUDE_TEST_HELPERS
 	class network_stack_test_access;
 #endif
+
+	class interface_group;
 
 	class network_stack final : private send_failure_listener
 	{
@@ -116,8 +119,8 @@ namespace minimaltcpip
 		{
 			OWNER = 0,
 			LISTENER,				//  listener_, until accept() hands it out
-			CLOSING,				//  its owner closed it: poll() sends the FIN
-			RESETTING,				//  its listener closed before handing it out: poll() resets it
+			CLOSING,				//  its owner closed it: the timers send the FIN
+			RESETTING,				//  its listener closed before handing it out: the timers reset it
 			STACK,					//  the stack finishes the close alone
 		};
 
@@ -302,7 +305,7 @@ namespace minimaltcpip
 
 		using configuration = interface_configuration;
 
-		//  What start_echo() sends.  Name the fields, so they can't be swapped: {.sequence_ = 1, .payload_length_ = 56}.
+		//  What an interface_group's start_echo() sends.  Name the fields, so they can't be swapped: {.sequence_ = 1, .payload_length_ = 56}.
 
 		struct echo_request
 		{
@@ -310,16 +313,15 @@ namespace minimaltcpip
 			size_t          payload_length_ = 0;
 		};
 
-		//  How connect_tcp() opens a connection.  Name the fields: {.give_up_after_ = milliseconds(30000)}.
+		//  How an interface_group's connect_tcp() opens a connection.  Name the fields: {.give_up_after_ = milliseconds(30000)}.
 
 		struct connect_options
 		{
-			minstd::optional<ipv4_address>        local_address_;	   //  one in use; else the route's (RFC 9293 MUST-43)
 			minstd::optional<milliseconds>        give_up_after_;	   //  R2 (MUST-21): a SYN is still sent for 3 minutes
 			bool                                  no_delay_ = false;   //  Nagle off (MUST-17)
 		};
 
-		//  How listen_tcp() treats the connections it accepts.
+		//  How an interface_group's listen_tcp() treats the connections it accepts.
 
 		struct listen_options
 		{
@@ -350,6 +352,13 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			ALREADY_ATTACHED,		//  through another attached_interface: close that first
 			TABLE_FULL,				//  network_stack_limits::MAX_NETWORK_INTERFACES are attached
+		};
+
+		enum class group_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			TOO_MANY_MEMBERS,		//  past network_stack_limits::MAX_NETWORK_INTERFACES
+			DETACHED,				//  a member's attached_interface was closed
 		};
 
 		using interface_result_code = minimaltcpip::interface_result_code;
@@ -387,7 +396,7 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			BAD_PORT,
 			BAD_TIMEOUT,			//  give_up_after_ isn't positive
-			BAD_LOCAL_ADDRESS,		//  not one the stack has in use
+			BAD_LOCAL_ADDRESS,		//  every member the route could use is pinned to an address not in use
 			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks (MUST-46)
 			NO_ROUTE,
 			NO_FREE_CONNECTION,
@@ -410,6 +419,7 @@ namespace minimaltcpip
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
 		using attach_result = minstd::value_result<attach_result_code, attached_interface>;
+		using group_result = minstd::value_result<group_result_code, interface_group>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
 		using open_udp_result = minstd::value_result<open_udp_result_code, udp_socket>;
@@ -443,71 +453,26 @@ namespace minimaltcpip
 
 		attach_result                attach( network_interface&        interface );
 
-		//  For a network task that reads the interface itself and gives its frames to input().
-
-		attach_result                attach( link_device&        interface );
-
 		//  The network task's loop body: up to RECEIVE_BATCH frames from each attached interface, the timers, then a
 		//      sleep until the next is due, an interface has frames, or another task's call needs the stack sooner.
 		//      Returns without sleeping while an interface has more frames.
 
 		void                         run_once();
 
-		//  What run_once() does, for a network task that reads its interfaces itself.
-
-		void                         input( link_device&                 interface,
-                                            const ethernet_frame&        frame,
-                                            stack_time                   now );
-
-		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
-		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes poll() due at once.
-
-		void                         poll( stack_time        now );
-
-		//  A loop of its own sleeps until then; a call from another task that leaves an earlier deadline rings it.
-
-		stack_time                   next_deadline();
+		//  The platform's clock: what a wait's deadline counts from.
 
 		stack_time                   now() const
 		{
 			return platform_.now();
 		}
 
-		//  Sends an echo request.  It is WAITING until a reply or an error comes back, or TIMED_OUT once 'timeout' has
-		//      passed.  It holds its slot until it is closed: there are only MAX_ECHOES.
+		//  Every attached interface, in the table's order, those attached later too: where most operations happen.
 
-		start_echo_result            start_echo( ipv4_address               destination,
-                                                 const echo_request&        request,
-                                                 milliseconds               timeout,
-                                                 stack_time                 now );
+		interface_group              interfaces();
 
-		//  Resolves a name with the DNS server of the first interface that is up and has one, or from what that server
-		//      answered before, unless the interface's address or network may have changed since.  localhost, and any name
-		//      under it, is always 127.0.0.1, which nothing can be sent to.  A lookup that localhost, the cache, a bad name
-		//      or having no server settles is done at once.  One sent to a server ends by itself, TIMED_OUT after
-		//      dns_lookup::ATTEMPTS queries.  It holds its slot until it is closed.
+		//  These members, in this order.  A member detached later is left out.
 
-		start_lookup_result          start_lookup( minstd::string_view        name,
-                                                   stack_time                 now );
-
-		//  A UDP port, open until the socket is closed or destroyed.  open_udp(udp_port()) takes an ephemeral port.  A
-		//      socket queues up to udp_socket_block::QUEUE_DEPTH datagrams and drops the rest.
-
-		open_udp_result              open_udp( udp_port        port );
-
-		//  Sends a SYN to 'remote' from an ephemeral port: CONNECTED once the peer answers, SETTLED if it refuses or never
-		//      does.  What is sent before then waits for the handshake.
-
-		connect_tcp_result           connect_tcp( const tcp_endpoint&          remote,
-                                                  const connect_options&       options,
-                                                  stack_time                   now );
-
-		//  Listens on 'port' on every interface.  Each connection a SYN opens takes one of the MAX_TCP_CONNECTIONS slots
-		//      until it has been accepted and closed.  When none is free, a SYN takes the slot of the oldest connection a
-		//      listener has not finished its handshake with, or is dropped (RFC 4987 3.4).
-
-		listen_tcp_result            listen_tcp( tcp_port                 port,
-                                                 const listen_options&    options );
+		group_result                 group( std::initializer_list<group_member>        members );
 
 		//  Advances with every completion, for any owner, so a caller can wait on it for several.
 
@@ -539,6 +504,8 @@ namespace minimaltcpip
 		static minstd::string_view   to_string( address_state        state ) noexcept;
 
 		static minstd::string_view   to_string( attach_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( group_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( interface_result_code        code ) noexcept;
 
@@ -591,6 +558,7 @@ namespace minimaltcpip
 #endif
 
 		friend class attached_interface;
+		friend class interface_group;
 		friend class control_block_owner;
 		friend class echo;
 		friend class lookup;
@@ -623,11 +591,12 @@ namespace minimaltcpip
 		frame_dispatcher        dispatcher_;
 
 		completion_signals<MAX_OWNERS>                                     signals_;
+		minstd::array<group_members, MAX_OWNERS>                          groups_;		   //  by signal_index(), what each owner was opened on
 
 		minstd::atomic<uint32_t>  completions_{0};
 		uint32_t          owners_ = 0;		   //  open interfaces, sockets, lookups, echoes, connections and listeners
 
-		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for poll(); set without the lock
+		minstd::atomic<uint32_t>  tcp_catching_up_{0};		   //  a bit per connection slot, for run_timers(); set without the lock
 		stack_time        next_icmp_error_;
 
 		secure_random        dns_random_;				   //  query ids, and ephemeral ports
@@ -743,11 +712,14 @@ namespace minimaltcpip
 		attach_result                attach_link( link_device&                interface,
                                                   const attached_slot&        reader );
 
-		//  input(), poll() and next_deadline() under the lock.
+		//  Under the lock, as the network task.
 
 		void                         receive_frame( link_device&                 interface,
                                                     const ethernet_frame&        frame,
                                                     stack_time                   now );
+
+		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
+		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes them due at once.
 
 		void                         run_timers( stack_time        now );
 
@@ -900,7 +872,7 @@ namespace minimaltcpip
                                                    tcp_connection_record&        record,
                                                    stack_time                    now );
 
-		//  Its deadline, or a close or reset that poll() owes it.
+		//  Its deadline, or a close or reset that the timers owe it.
 
 		stack_time                   connection_deadline( const tcp_connection_record&        record ) const;
 
@@ -945,7 +917,7 @@ namespace minimaltcpip
 
 		tcp_listener::accept_result  accept_tcp( control_block_id        listener );
 
-		//  Frees the listener.  The connections it hasn't handed out are reset at the next poll().
+		//  Frees the listener.  The connections it hasn't handed out are reset when the timers next run.
 
 		void                         forget_listener( control_block_id        listener );
 
@@ -987,7 +959,46 @@ namespace minimaltcpip
 
 		//  Where a lookup started now would get its answer.
 
-		minstd::optional<dns_source> find_dns_source() const;
+		minstd::optional<dns_source> find_dns_source( const ipv4_output::route_candidates&        candidates ) const;
+
+		//  A group's members as they stand: the links a route may take, the interfaces it receives on, and whether a
+		//      member was left out of the links as its pinned address isn't in use.
+
+		struct resolved_group
+		{
+			ipv4_output::route_candidates        candidates_;
+			interface_set                        interfaces_;
+			bool                                 pin_missed_ = false;
+		};
+
+		resolved_group               resolve( const group_members&        group ) const;
+
+		//  Whether a socket or listener takes what reaches it on the interface: one of its members, at its pinned address.
+
+		bool                         admits( control_block_id        owner,
+                                             uint32_t                index ) const;
+
+		start_echo_result            start_echo( const group_members&       group,
+                                                 ipv4_address               destination,
+                                                 const echo_request&        request,
+                                                 milliseconds               timeout,
+                                                 stack_time                 now );
+
+		start_lookup_result          start_lookup( const group_members&       group,
+                                                   minstd::string_view        name,
+                                                   stack_time                 now );
+
+		open_udp_result              open_udp( const group_members&        group,
+                                               udp_port                    port );
+
+		connect_tcp_result           connect_tcp( const group_members&         group,
+                                                  const tcp_endpoint&          remote,
+                                                  const connect_options&       options,
+                                                  stack_time                   now );
+
+		listen_tcp_result            listen_tcp( const group_members&     group,
+                                                 tcp_port                 port,
+                                                 const listen_options&    options );
 
 		//  Counts what the classifier decided, and does it.
 

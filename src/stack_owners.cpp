@@ -99,7 +99,7 @@ namespace minimaltcpip
         return stack_->get().wait_on(signal_index_, [this]() { return completions(); }, deadline, [&ready]() { return ready.ready(); });
     }
 
-    udp_socket::send_result udp_socket::send(const udp_endpoint &destination, byte_view payload, stack_time now)
+    udp_socket::send_result udp_socket::send(const udp_endpoint &destination, byte_view payload)
     {
         if (!stack_)
         {
@@ -108,10 +108,10 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().send_udp(id_, destination, payload, now);
+        return stack_->get().send_udp(id_, destination, payload, stack_->get().now());
     }
 
-    udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload, stack_time now)
+    udp_socket::send_result udp_socket::reply(const received_datagram &request, byte_view payload)
     {
         if (!stack_)
         {
@@ -120,7 +120,7 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().reply_udp(id_, request, payload, now);
+        return stack_->get().reply_udp(id_, request, payload, stack_->get().now());
     }
 
     udp_socket::receive_result udp_socket::receive() noexcept
@@ -143,7 +143,7 @@ namespace minimaltcpip
         return stack_ ? stack_->get().receive_tcp(id_) : receive_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
-    tcp_connection::shutdown_result tcp_connection::shutdown(stack_time now)
+    tcp_connection::shutdown_result tcp_connection::shutdown()
     {
         if (!stack_)
         {
@@ -152,16 +152,16 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().shutdown_tcp(id_, now);
+        return stack_->get().shutdown_tcp(id_, stack_->get().now());
     }
 
-    void tcp_connection::abort(stack_time now)
+    void tcp_connection::abort()
     {
         if (stack_)
         {
             const network_stack::lock_scope locked(stack_->get());
 
-            stack_->get().abort_tcp(id_, now);
+            stack_->get().abort_tcp(id_, stack_->get().now());
         }
     }
 
@@ -235,7 +235,7 @@ namespace minimaltcpip
         return stack_->get().echo_status_for(id_);
     }
 
-    attached_interface::configure_result attached_interface::configure(const interface_configuration &configuration, stack_time now)
+    attached_interface::configure_result attached_interface::configure(const interface_configuration &configuration)
     {
         if (!stack_)
         {
@@ -244,10 +244,10 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().configure_for(id_, configuration, now);
+        return stack_->get().configure_for(id_, configuration, stack_->get().now());
     }
 
-    attached_interface::start_dhcp_result attached_interface::start_dhcp(stack_time now)
+    attached_interface::start_dhcp_result attached_interface::start_dhcp()
     {
         if (!stack_)
         {
@@ -256,7 +256,7 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().start_dhcp_for(id_, now);
+        return stack_->get().start_dhcp_for(id_, stack_->get().now());
     }
 
     attached_interface::configuration_result attached_interface::configuration() const
@@ -307,7 +307,7 @@ namespace minimaltcpip
         return stack_->get().neighbours_for(id_);
     }
 
-    attached_interface::begin_release_result attached_interface::begin_release(stack_time now)
+    attached_interface::begin_release_result attached_interface::begin_release()
     {
         if (!stack_)
         {
@@ -316,6 +316,6 @@ namespace minimaltcpip
 
         const network_stack::lock_scope locked(stack_->get());
 
-        return stack_->get().begin_release_for(id_, now);
+        return stack_->get().begin_release_for(id_, stack_->get().now());
     }
 } // namespace minimaltcpip

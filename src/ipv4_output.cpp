@@ -51,7 +51,7 @@ namespace minimaltcpip
         return true;
     }
 
-    ipv4_output::route_result ipv4_output::route(ipv4_address destination, destinations allowed) const noexcept
+    ipv4_output::route_result ipv4_output::route(ipv4_address destination, destinations allowed, const route_candidates &candidates) const noexcept
     {
         if (!is_sendable(destination, allowed))
         {
@@ -60,8 +60,9 @@ namespace minimaltcpip
 
         minstd::optional<uint32_t> on_link;
 
-        for (uint32_t i = 0; i < MAX_LINKS; i++)
+        for (uint32_t c = 0; c < candidates.count_; c++)
         {
+            const uint32_t i = candidates.links_[c];
             const interface_configuration &candidate = links_[i].config_;
 
             if (!links_[i].can_send())
@@ -93,8 +94,10 @@ namespace minimaltcpip
             return minstd::unexpected(send_result_code::NO_ROUTE);
         }
 
-        for (uint32_t i = 0; i < MAX_LINKS; i++)
+        for (uint32_t c = 0; c < candidates.count_; c++)
         {
+            const uint32_t i = candidates.links_[c];
+
             if (links_[i].can_send() && !links_[i].config_.gateway_ip_address_.is_unspecified())
             {
                 return route_entry(i, gateway_for(i, destination));

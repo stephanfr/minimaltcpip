@@ -57,7 +57,7 @@ namespace
 
         void Attach()
         {
-            interface_.emplace(attach_static(Stack(), nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}, Stack().now()));
+            interface_.emplace(attach_static(Stack(), nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}));
         }
 
         bool Configured()
@@ -67,12 +67,12 @@ namespace
 
         stack_time NextDeadline()
         {
-            return Stack().next_deadline();
+            return next_deadline(Stack());
         }
 
         void Poll()
         {
-            Stack().poll(Stack().now());
+            poll(Stack());
         }
 
         network_stack &Stack()
@@ -151,7 +151,7 @@ namespace
                 }
             }
 
-            if (!connection_.shutdown(pthread_platform::clock()))
+            if (!connection_.shutdown())
             {
                 failures_.Add();
             }
@@ -290,12 +290,12 @@ namespace
         minstd::optional<tcp_connection> connecting;
         minstd::optional<tcp_connection> accepted;
 
-        network_stack::listen_tcp_result listening = server.Stack().listen_tcp(PORT, {});
+        network_stack::listen_tcp_result listening = server.Stack().interfaces().listen_tcp(PORT, {});
 
         CHECK_TRUE(listening.has_value());
         listener.emplace(minstd::move(*listening));
 
-        network_stack::connect_tcp_result connected = client.Stack().connect_tcp({.ip_address_ = SERVER, .port_ = PORT}, {}, client.Stack().now());
+        network_stack::connect_tcp_result connected = client.Stack().interfaces().connect_tcp({.ip_address_ = SERVER, .port_ = PORT}, {});
 
         CHECK_TRUE(connected.has_value());
         connecting.emplace(minstd::move(*connected));

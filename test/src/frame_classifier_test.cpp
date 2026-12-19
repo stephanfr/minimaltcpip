@@ -550,7 +550,7 @@ namespace
         CheckDisposition(disposition::DISPATCH, decided);
         CHECK_EQUAL(static_cast<int>(dispatch_event::DATA), static_cast<int>(decided.event()));
         CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED);
-        CHECK_TRUE(decided.key() == dispatch_key::for_echo(0x1234, BINDING));
+        CHECK_TRUE(decided.key() == dispatch_key::for_echo(0x1234, interface_set::only(BINDING)));
         CHECK_FALSE(decided.reply_if_unclaimed().has_value());
         CHECK_EQUAL(9, decided.parsed().icmp_->sequence());
         CHECK_TRUE(decided.parsed().ip_->source() == PEER);
@@ -584,7 +584,7 @@ namespace
             CheckDisposition(disposition::DISPATCH, from_udp);
             CHECK_EQUAL(static_cast<int>(dispatch_event::ERROR), static_cast<int>(from_udp.event()));
             CheckCounts(from_udp.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
-            CHECK_TRUE(from_udp.key() == dispatch_key::for_udp(udp_port(5353), BINDING));
+            CHECK_TRUE(from_udp.key() == dispatch_key::for_udp(udp_port(5353), interface_set::only(BINDING)));
             CHECK_FALSE(from_udp.reply_if_unclaimed().has_value());
             CHECK_TRUE(from_udp.parsed().quote_->destination() == STRANGER);
             CHECK_EQUAL(type, from_udp.parsed().icmp_->type());
@@ -596,7 +596,7 @@ namespace
             CheckDisposition(disposition::DISPATCH, from_echo);
             CHECK_EQUAL(static_cast<int>(dispatch_event::ERROR), static_cast<int>(from_echo.event()));
             CheckCounts(from_echo.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
-            CHECK_TRUE(from_echo.key() == dispatch_key::for_echo(0x4321, BINDING));
+            CHECK_TRUE(from_echo.key() == dispatch_key::for_echo(0x4321, interface_set::only(BINDING)));
             CHECK_EQUAL(2, from_echo.parsed().quote_->sequence());
 
             const ethernet_frame about_tcp = IcmpFrame(type, 1, tcp.bytes());
@@ -605,7 +605,7 @@ namespace
             CheckDisposition(disposition::DISPATCH, from_tcp);
             CHECK_EQUAL(static_cast<int>(dispatch_event::ERROR), static_cast<int>(from_tcp.event()));
             CheckCounts(from_tcp.counts(), Counter::IP_RECEIVED, Counter::ICMP_RECEIVED, Counter::ICMP_ERRORS_RECEIVED);
-            CHECK_TRUE(from_tcp.key() == dispatch_key::for_tcp(connection, BINDING));
+            CHECK_TRUE(from_tcp.key() == dispatch_key::for_tcp(connection, interface_set::only(BINDING)));
             CHECK_FALSE(from_tcp.reply_if_unclaimed().has_value());
             CHECK_EQUAL(1000U, from_tcp.parsed().quote_->tcp_sequence_number().value());
         }
@@ -662,7 +662,7 @@ namespace
         CheckDisposition(disposition::DISPATCH, decided);
         CHECK_EQUAL(static_cast<int>(dispatch_event::DATA), static_cast<int>(decided.event()));
         CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::UDP_RECEIVED);
-        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), BINDING));
+        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), interface_set::only(BINDING)));
         CHECK_EQUAL(udp_port(9000), decided.parsed().udp_->source_port());
         CHECK_TRUE(decided.parsed().udp_->payload() == byte_view(DATA));
         CHECK_FALSE(decided.reply_now().has_value());
@@ -681,7 +681,7 @@ namespace
         const classification decided = frame_classifier::classify_ipv4(other, frame, false);
 
         CheckDisposition(disposition::DISPATCH, decided);
-        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), OTHER_BINDING));
+        CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), interface_set::only(OTHER_BINDING)));
     }
 
     TEST(FrameClassifierTcpTests, AMalformedSegmentIsDropped)
@@ -744,7 +744,7 @@ namespace
         CheckDisposition(disposition::DISPATCH, decided);
         CHECK_TRUE(decided.key() == dispatch_key::for_tcp({.local_ = {.ip_address_ = HOST, .port_ = tcp_port(80)},
                                                            .remote_ = {.ip_address_ = PEER, .port_ = tcp_port(40000)}},
-                                                          BINDING));
+                                                          interface_set::only(BINDING)));
         CHECK_TRUE(decided.parsed().ip_.has_value());
         CHECK_TRUE(decided.parsed().tcp_.has_value());
         CHECK_EQUAL(500U, decided.parsed().tcp_->sequence().value());
@@ -757,7 +757,7 @@ namespace
 
         CHECK_TRUE(elsewhere.key() == dispatch_key::for_tcp({.local_ = {.ip_address_ = OTHER_HOST, .port_ = tcp_port(80)},
                                                              .remote_ = {.ip_address_ = PEER, .port_ = tcp_port(40000)}},
-                                                            OTHER_BINDING));
+                                                            interface_set::only(OTHER_BINDING)));
     }
 
     TEST(FrameClassifierTcpTests, AResetIsNeverAnswered)

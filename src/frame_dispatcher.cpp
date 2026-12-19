@@ -38,8 +38,9 @@ namespace minimaltcpip
                 continue;
             }
 
-            const bool overlaps = !key.binding_ || !existing->key_.binding_ || (*key.binding_ == *existing->key_.binding_);
-            const bool over_reserved = key.binding_ && !existing->key_.binding_ && (existing->owner_.kind_ == control_block_kind::NONE);
+            const bool overlaps = key.interfaces_.intersects(existing->key_.interfaces_);
+            const bool over_reserved = !key.interfaces_.is_every() && existing->key_.interfaces_.is_every() &&
+                                       (existing->owner_.kind_ == control_block_kind::NONE);
 
             if (same_local(key, existing->key_) && overlaps && !over_reserved)
             {
@@ -73,10 +74,19 @@ namespace minimaltcpip
         }
     }
 
+    void frame_dispatcher::forget_interface(uint32_t index)
+    {
+        for (minstd::optional<entry> &bound : entries_)
+        {
+            if (bound)
+            {
+                bound->key_.interfaces_ = bound->key_.interfaces_.without(index);
+            }
+        }
+    }
+
     frame_dispatcher::find_result frame_dispatcher::find(const dispatch_key &key) const
     {
-        find_result any_interface = minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-
         if (key.connection_)
         {
             for (const minstd::optional<entry> &bound : entries_)
@@ -88,33 +98,31 @@ namespace minimaltcpip
             }
         }
 
-        const dispatch_key without_connection = {.ethertype_ = key.ethertype_, .protocol_ = key.protocol_, .local_ = key.local_, .binding_ = key.binding_};
+        const dispatch_key without_connection = {.ethertype_ = key.ethertype_, .protocol_ = key.protocol_, .local_ = key.local_, .interfaces_ = key.interfaces_};
+        minstd::optional<entry> narrowest;
 
         for (const minstd::optional<entry> &bound : entries_)
         {
-            if (!bound || !same_local(without_connection, bound->key_))
+            if (bound && same_local(without_connection, bound->key_) && bound->key_.interfaces_.intersects(key.interfaces_) &&
+                (!narrowest || (bound->key_.interfaces_.breadth() < narrowest->key_.interfaces_.breadth())))
             {
-                continue;
-            }
-
-            if (!bound->key_.binding_)
-            {
-                any_interface = bound->owner_;
-            }
-            else if (key.binding_ && (*key.binding_ == *bound->key_.binding_))
-            {
-                return bound->owner_;
+                narrowest = bound;
             }
         }
 
-        return any_interface;
+        if (!narrowest)
+        {
+            return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
+        }
+
+        return narrowest->owner_;
     }
 
     bool frame_dispatcher::in_use(const dispatch_key &key) const
     {
         for (const minstd::optional<entry> &bound : entries_)
         {
-            if (bound && same_local(key, bound->key_))
+            if (bound && same_local(key, bound->key_) && bound->key_.interfaces_.intersects(key.interfaces_))
             {
                 return true;
             }

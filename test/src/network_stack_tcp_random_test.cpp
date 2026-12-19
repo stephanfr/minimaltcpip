@@ -448,7 +448,7 @@ namespace
                 return Task::Outcome::SLEEPS;
             }
 
-            (void)connection_.shutdown(now);
+            (void)at(now, connection_).shutdown();
             shut_down_ = true;
 
             return Task::Outcome::FINISHED;
@@ -501,12 +501,12 @@ namespace
                 return;
 
             case Interruption::SHUTDOWN:
-                (void)connection_.shutdown(now);
+                (void)at(now, connection_).shutdown();
                 shut_down_ = true;
                 return;
 
             case Interruption::ABORT:
-                connection_.abort(now);
+                at(now, connection_).abort();
                 break;
 
             case Interruption::CLOSE:
@@ -626,12 +626,11 @@ namespace
                 Step();
             }
 
-            listener_.emplace(Started(Stack(Index(Side::SERVER)).listen_tcp(HTTP, {})));
+            listener_.emplace(Started(Stack(Index(Side::SERVER)).interfaces().listen_tcp(HTTP, {})));
 
             for (uint32_t i = 0; i < pairs_; i++)
             {
-                Add(Side::CLIENT, Started(Stack(Index(Side::CLIENT)).connect_tcp({.ip_address_ = ADDRESSES[Index(Side::SERVER)], .port_ = HTTP},
-                                                                             {.no_delay_ = dice_.below(2) == 0}, now_)));
+                Add(Side::CLIENT, Started(at(now_, Stack(Index(Side::CLIENT)).interfaces()).connect_tcp({.ip_address_ = ADDRESSES[Index(Side::SERVER)], .port_ = HTTP}, {.no_delay_ = dice_.below(2) == 0})));
             }
 
             progressed_ = now_;
@@ -770,15 +769,15 @@ namespace
                 const InFlight::Arrival arrival = in_flight_.Take();
                 const size_t to = Index(arrival.to_);
 
-                Stack(to).input(interfaces_[to], in_flight_.Frame(arrival), now_);
+                input(Stack(to), interfaces_[to], in_flight_.Frame(arrival), now_);
                 Check();
             }
 
             for (size_t i = 0; i < 2; i++)
             {
-                if (TakeRing(i) || (Stack(i).next_deadline() <= now_))
+                if (TakeRing(i) || (next_deadline(Stack(i)) <= now_))
                 {
-                    Stack(i).poll(now_);
+                    poll(Stack(i), now_);
                 }
             }
 
@@ -831,7 +830,7 @@ namespace
 
             stack_time next = minstd::min(no_later_than, in_flight_.Next());
 
-            next = minstd::min(next, minstd::min(Stack(0).next_deadline(), Stack(1).next_deadline()));
+            next = minstd::min(next, minstd::min(next_deadline(Stack(0)), next_deadline(Stack(1))));
             next = rung ? minstd::min<stack_time>(next, now_ + milliseconds(5)) : next;
 
             for (const minstd::optional<End> &end : ends_)

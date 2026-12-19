@@ -2483,9 +2483,9 @@ namespace
             CHECK_TRUE(network_stack_test_access::dispatcher_agrees(stack));
         }
         
-        void Feed(const ethernet_frame &input, stack_time now)
+        void Feed(const ethernet_frame &frame, stack_time now)
         {
-            stack.input(nic, input, now);
+            input(stack, nic, frame, now);
         }
 
         //  The next frame sent, as a UDP datagram.
@@ -2513,7 +2513,7 @@ namespace
         {
             for (stack_time at = now; at <= now + address_claim_test_access::MAX_CHECK_TIME; at += 10ms)
             {
-                stack.poll(at);
+                poll(stack, at);
 
                 if (HasAddress() && (Configured().ip_address_ == HOST))
                 {
@@ -2588,7 +2588,7 @@ namespace
 
             const stack_time bound = Checked(now);
 
-            stack.poll(bound + address_claim_test_access::ANNOUNCE_INTERVAL);
+            poll(stack, bound + address_claim_test_access::ANNOUNCE_INTERVAL);
             Feed(ArpRequestFrame(SERVER), bound + address_claim_test_access::ANNOUNCE_INTERVAL);
             nic.taken = nic.count;
 
@@ -2602,7 +2602,7 @@ namespace
         {
             const stack_time forgotten = Lease(At(0)) + arp_cache_test_access::LIFETIME + address_claim_test_access::ANNOUNCE_INTERVAL + 1ms;
 
-            stack.poll(forgotten);
+            poll(stack, forgotten);
             nic.taken = nic.count;
             take_completions(stack);
 
@@ -2629,7 +2629,7 @@ namespace
 
         bool IsCached(stack_time now)
         {
-            lookup resolving = Started(stack.start_lookup("peer.tnic", now));
+            lookup resolving = Started(at(now, stack.interfaces()).start_lookup("peer.tnic"));
             const bool was_cached = resolving.status().cached_;
 
             resolving.close();
@@ -2642,7 +2642,7 @@ namespace
 
         void CacheAnAnswer(stack_time now)
         {
-            lookup resolving = Started(stack.start_lookup("peer.tnic", now));
+            lookup resolving = Started(at(now, stack.interfaces()).start_lookup("peer.tnic"));
 
             CHECK_TRUE(NextDatagram());
 
@@ -2664,7 +2664,7 @@ namespace
             configuration.dns_server_ip_address_ = SERVER;
 
             Bind(configuration, At(0));
-            stack.poll(Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL);
+            poll(stack, Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL);
             nic.taken = nic.count = 0;
             Feed(ArpRequestFrame(SERVER), At(0));
             nic.taken = nic.count;
@@ -2729,16 +2729,16 @@ namespace
         check_only_completion(stack, nic_interface->id(), completion_event::ADDRESS_CHANGED);
         CHECK_EQUAL(1, stack.count(Counter::DHCP_LEASES));
         CHECK_EQUAL(static_cast<int>(State::BOUND), static_cast<int>(Dhcp().state_));
-        CHECK_EQUAL(bound + address_claim_test_access::ANNOUNCE_INTERVAL, stack.next_deadline());
-        stack.poll(bound + address_claim_test_access::ANNOUNCE_INTERVAL);
+        CHECK_EQUAL(bound + address_claim_test_access::ANNOUNCE_INTERVAL, next_deadline(stack));
+        poll(stack, bound + address_claim_test_access::ANNOUNCE_INTERVAL);
         CHECK_EQUAL(address_claim_test_access::ANNOUNCE_NUM, stack.count(Counter::ARP_ANNOUNCEMENTS_SENT));
-        CHECK_EQUAL(At(10) + 1800000ms, stack.next_deadline());
+        CHECK_EQUAL(At(10) + 1800000ms, next_deadline(stack));
     }
 
     TEST(NetworkStackAddressingTests, AnAddressAnotherHostAnswersForIsDeclinedAndNeverConfigured)
     {
         Acknowledged(At(0));
-        stack.poll(At(0) + address_claim_test_access::PROBE_WAIT);
+        poll(stack, At(0) + address_claim_test_access::PROBE_WAIT);
         CHECK_EQUAL(1, stack.count(Counter::ARP_PROBES_SENT));
 
         take_completions(stack);
@@ -2762,7 +2762,7 @@ namespace
 
         for (stack_time at = At(1500); at < At(1500) + address_claim_test_access::MAX_CHECK_TIME; at += 100ms)
         {
-            stack.poll(at);
+            poll(stack, at);
         }
 
         CHECK_FALSE(HasAddress());
@@ -2813,7 +2813,7 @@ namespace
         const stack_time up = bound + 60000ms;
 
         nic.link_up_count++;
-        stack.poll(up);
+        poll(stack, up);
 
         CHECK_FALSE(HasAddress());
         CHECK_EQUAL(static_cast<int>(network_stack::address_state::CHECKING), static_cast<int>(*nic_interface->address_status()));
@@ -2844,15 +2844,15 @@ namespace
         const stack_time bound = Lease(At(0));
 
         nic.link_up_count++;
-        stack.poll(bound + 60000ms);
+        poll(stack, bound + 60000ms);
         CHECK_FALSE(HasAddress());
 
         const stack_time again = Lease(bound + 120000ms);
 
         nic.link_up_count++;
-        stack.poll(again + 60000ms);
+        poll(stack, again + 60000ms);
         take_completions(stack);
-        CHECK_TRUE(nic_interface->begin_release(again + 60000ms).has_value());
+        CHECK_TRUE(at(again + 60000ms, *nic_interface).begin_release().has_value());
         CheckReleased(nic_interface->id());
 
         //  Only the REQUEST that asks to keep the lease, from no address.
@@ -2880,7 +2880,7 @@ namespace
         const stack_time up = bound + 60000ms;
 
         nic.link_up_count++;
-        stack.poll(up);
+        poll(stack, up);
         check_address_changed();
 
         CHECK_TRUE(NextDatagram());
@@ -2894,7 +2894,7 @@ namespace
         const stack_time resumed = Checked(up);
 
         check_address_changed();
-        stack.poll(resumed + address_claim_test_access::ANNOUNCE_INTERVAL);
+        poll(stack, resumed + address_claim_test_access::ANNOUNCE_INTERVAL);
 
         //  RENEWED at T1, with the server's MAC learned first so the request goes out.
 
@@ -2902,7 +2902,7 @@ namespace
 
         Feed(ArpRequestFrame(SERVER), renewal - 1ms);
         nic.taken = nic.count;
-        stack.poll(renewal);
+        poll(stack, renewal);
         CHECK_TRUE(NextDatagram());
 
         const dhcp_message::parse_result renew = dhcp_message::parse(sent.udp_->payload());
@@ -2939,7 +2939,7 @@ namespace
         CHECK_EQUAL(0, stack.count(Counter::ARP_REPLIES_SENT));
 
         CHECK_EQUAL(static_cast<int>(network_stack::start_echo_result_code::NO_ROUTE),
-                    static_cast<int>(stack.start_echo(SERVER, {.sequence_ = 1, .payload_length_ = 8}, ECHO_TIMEOUT, At(0)).result_code()));
+                    static_cast<int>(at(At(0), stack.interfaces()).start_echo(SERVER, {.sequence_ = 1, .payload_length_ = 8}, ECHO_TIMEOUT).result_code()));
         CHECK_EQUAL(1, stack.count(Counter::IP_NO_ROUTE));
 
         //  A reply to a client that isn't asking is no one's.
@@ -2952,7 +2952,7 @@ namespace
     {
         Lease(At(0), 100);
 
-        stack.poll(At(50000));
+        poll(stack, At(50000));
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(sent.destination_ == SERVER);
         CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
@@ -2973,7 +2973,7 @@ namespace
         const stack_time leased = Lease(At(60000));
 
         take_completions(stack);
-        CHECK_TRUE(nic_interface->begin_release(leased + address_claim_test_access::ANNOUNCE_INTERVAL).has_value());
+        CHECK_TRUE(at(leased + address_claim_test_access::ANNOUNCE_INTERVAL, *nic_interface).begin_release().has_value());
         CHECK_TRUE(NextDatagram());
 
         const dhcp_message::parse_result release = dhcp_message::parse(sent.udp_->payload());
@@ -2997,7 +2997,7 @@ namespace
 
         for (stack_time at = At(0); at <= At(0) + address_claim_test_access::MAX_CHECK_TIME + address_claim_test_access::ANNOUNCE_INTERVAL; at += 10ms)
         {
-            stack.poll(at);
+            poll(stack, at);
         }
 
         CHECK_TRUE(first_binding.configuration()->ip_address_ == configuration.ip_address_);
@@ -3019,7 +3019,7 @@ namespace
 
         const stack_time bound = Checked(start);
 
-        stack.poll(bound + address_claim_test_access::ANNOUNCE_INTERVAL);
+        poll(stack, bound + address_claim_test_access::ANNOUNCE_INTERVAL);
         nic.taken = nic.count;
         first_bound.taken = first_bound.count;
 
@@ -3027,7 +3027,7 @@ namespace
 
         const stack_time renewal = start + 1800000ms;
 
-        stack.poll(renewal);
+        poll(stack, renewal);
         CHECK_EQUAL(0, first_bound.Pending());
         CHECK_EQUAL(1, nic.Pending());
 
@@ -3051,7 +3051,7 @@ namespace
         CHECK_TRUE(sent.destination_ == far_server);
         CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
 
-        CHECK_TRUE(nic_interface->begin_release(renewal).has_value());
+        CHECK_TRUE(at(renewal, *nic_interface).begin_release().has_value());
         CHECK_EQUAL(0, first_bound.Pending());
         CHECK_TRUE(NextDatagram());
 
@@ -3081,11 +3081,11 @@ namespace
             Feed(DhcpFrame(reply, ipv4_address::broadcast()), At(0));
         }
 
-        stack.poll(Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL);
+        poll(stack, Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL);
 
         const counter_values before = counter_snapshot(stack);
 
-        stack.poll(Dhcp().lease_.renew_);
+        poll(stack, Dhcp().lease_.renew_);
         check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE});
     }
 
@@ -3094,8 +3094,8 @@ namespace
         const stack_time forgotten = LeaseThenForgetTheServer();
         const uint64_t requests = stack.count(Counter::ARP_REQUESTS_SENT);
 
-        CHECK_TRUE(nic_interface->begin_release(forgotten).has_value());
-        stack.poll(forgotten + 10ms);
+        CHECK_TRUE(at(forgotten, *nic_interface).begin_release().has_value());
+        poll(stack, forgotten + 10ms);
         CHECK_EQUAL(requests + 1, stack.count(Counter::ARP_REQUESTS_SENT));
         CHECK_EQUAL(1, nic.Pending());
         CHECK_TRUE(Configured().ip_address_ == HOST);
@@ -3121,18 +3121,18 @@ namespace
         const uint64_t requests = stack.count(Counter::ARP_REQUESTS_SENT);
         const uint64_t dropped = stack.count(Counter::HELD_FRAMES_DROPPED);
 
-        CHECK_TRUE(nic_interface->begin_release(forgotten).has_value());
+        CHECK_TRUE(at(forgotten, *nic_interface).begin_release().has_value());
 
         for (stack_time at = forgotten; at < forgotten + network_stack::MAX_RELEASE_WAIT; at += 10ms)
         {
-            stack.poll(at);
+            poll(stack, at);
         }
 
         CHECK_EQUAL(requests + arp_cache_test_access::MAX_REQUESTS, stack.count(Counter::ARP_REQUESTS_SENT));
         check_no_completions(stack);
         nic.taken = nic.count;
 
-        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        poll(stack, forgotten + network_stack::MAX_RELEASE_WAIT);
         CheckReleased(nic_interface->id());
         CHECK_EQUAL(0, nic.Pending());
         CHECK_EQUAL(dropped, stack.count(Counter::HELD_FRAMES_DROPPED));
@@ -3146,21 +3146,21 @@ namespace
         const stack_time released = forgotten + 500ms;
 
         {
-            const echo unanswered = Started(stack.start_echo(SERVER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, forgotten));
+            const echo unanswered = Started(at(forgotten, stack.interfaces()).start_echo(SERVER, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT));
         }
 
-        CHECK_TRUE(nic_interface->begin_release(released).has_value());
+        CHECK_TRUE(at(released, *nic_interface).begin_release().has_value());
 
         for (stack_time at = released; at <= forgotten + network_stack::MAX_RELEASE_WAIT; at += 10ms)
         {
-            stack.poll(at);
+            poll(stack, at);
         }
 
         CHECK_EQUAL(1, stack.count(Counter::ARP_FAILURES));
         check_no_completions(stack);
-        CHECK_EQUAL(released + network_stack::MAX_RELEASE_WAIT, stack.next_deadline());
+        CHECK_EQUAL(released + network_stack::MAX_RELEASE_WAIT, next_deadline(stack));
 
-        stack.poll(released + network_stack::MAX_RELEASE_WAIT);
+        poll(stack, released + network_stack::MAX_RELEASE_WAIT);
         CheckReleased(nic_interface->id());
     }
 
@@ -3170,12 +3170,12 @@ namespace
 
         Configure();
         take_completions(stack);
-        CHECK_TRUE(nic_interface->begin_release(At(0)).has_value());
+        CHECK_TRUE(at(At(0), *nic_interface).begin_release().has_value());
         CheckReleased(nic_interface->id());
 
         StartDhcp(At(0));
         nic.taken = nic.count;
-        CHECK_TRUE(nic_interface->begin_release(At(0)).has_value());
+        CHECK_TRUE(at(At(0), *nic_interface).begin_release().has_value());
         CheckReleased(nic_interface->id());
         CHECK_EQUAL(0, nic.Pending());
 
@@ -3184,7 +3184,7 @@ namespace
         const stack_time forgotten = LeaseThenForgetTheServer();
 
         nic.link_is_up = false;
-        CHECK_TRUE(nic_interface->begin_release(forgotten).has_value());
+        CHECK_TRUE(at(forgotten, *nic_interface).begin_release().has_value());
         CheckReleased(nic_interface->id());
         CHECK_EQUAL(0, nic.Pending());
     }
@@ -3198,10 +3198,10 @@ namespace
         fixed.ip_address_ = HOST;
         fixed.prefix_length_ = 24;
 
-        CHECK_TRUE(nic_interface->begin_release(forgotten).has_value());
-        CHECK_EQUAL(static_cast<int>(InterfaceCode::RELEASING), static_cast<int>(nic_interface->begin_release(forgotten + 10ms).result_code()));
-        CHECK_EQUAL(static_cast<int>(InterfaceCode::RELEASING), static_cast<int>(nic_interface->start_dhcp(forgotten + 10ms).result_code()));
-        CHECK_EQUAL(static_cast<int>(ConfigureCode::RELEASING), static_cast<int>(nic_interface->configure(fixed, forgotten + 10ms).result_code()));
+        CHECK_TRUE(at(forgotten, *nic_interface).begin_release().has_value());
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::RELEASING), static_cast<int>(at(forgotten + 10ms, *nic_interface).begin_release().result_code()));
+        CHECK_EQUAL(static_cast<int>(InterfaceCode::RELEASING), static_cast<int>(at(forgotten + 10ms, *nic_interface).start_dhcp().result_code()));
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::RELEASING), static_cast<int>(at(forgotten + 10ms, *nic_interface).configure(fixed).result_code()));
         CHECK_EQUAL(requests + 1, stack.count(Counter::ARP_REQUESTS_SENT));
         CHECK_TRUE(HasAddress());
         check_no_completions(stack);
@@ -3211,7 +3211,7 @@ namespace
     {
         const stack_time forgotten = LeaseThenForgetTheServer();
 
-        CHECK_TRUE(nic_interface->begin_release(forgotten).has_value());
+        CHECK_TRUE(at(forgotten, *nic_interface).begin_release().has_value());
         nic.taken = nic.count;
 
         const control_block_id closed = nic_interface->id();
@@ -3220,14 +3220,14 @@ namespace
         check_only_completion(stack, closed, completion_event::RELEASED);
 
         Feed(ServerAnswersArp(), forgotten + 20ms);
-        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        poll(stack, forgotten + network_stack::MAX_RELEASE_WAIT);
         CHECK_EQUAL(0, nic.Pending());
         check_no_completions(stack);
 
         //  The interface bound again has no release.
 
         StartDhcp(forgotten + network_stack::MAX_RELEASE_WAIT);
-        stack.poll(forgotten + network_stack::MAX_RELEASE_WAIT);
+        poll(stack, forgotten + network_stack::MAX_RELEASE_WAIT);
         CHECK_TRUE(nic_interface->dhcp().has_value());
     }
 
@@ -3237,21 +3237,21 @@ namespace
         Configure();
 
         CHECK_EQUAL(static_cast<int>(InterfaceCode::NOT_DHCP), static_cast<int>(nic_interface->dhcp().result_code()));
-        CHECK_EQUAL(At(0) + arp_cache_test_access::LIFETIME, stack.next_deadline());       //  the server's ARP entry, and no DHCP timer
+        CHECK_EQUAL(At(0) + arp_cache_test_access::LIFETIME, next_deadline(stack));       //  the server's ARP entry, and no DHCP timer
 
         network_stack::configuration bad;
 
         bad.ip_address_ = HOST;
         bad.prefix_length_ = 24;
         bad.dns_server_ip_address_ = ipv4_address::broadcast();
-        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_DNS_SERVER), static_cast<int>(nic_interface->configure(bad, At(0)).result_code()));
+        CHECK_EQUAL(static_cast<int>(ConfigureCode::BAD_DNS_SERVER), static_cast<int>(at(At(0), *nic_interface).configure(bad).result_code()));
     }
 
     TEST(NetworkStackAddressingTests, LookupQueriesTheServerThenAnswersFromTheCache)
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("Peer.TNIC", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("Peer.TNIC"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(slot.status().state_));
         CHECK_FALSE(slot.status().address_.has_value());
@@ -3271,7 +3271,7 @@ namespace
         CHECK_FALSE(slot.status().cached_);
         slot.close();
 
-        lookup again = Started(stack.start_lookup("peer.tnic.", At(200)));
+        lookup again = Started(at(At(200), stack.interfaces()).start_lookup("peer.tnic."));
 
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(again.status().state_));
         CHECK_TRUE(again.status().cached_);
@@ -3279,7 +3279,7 @@ namespace
         CHECK_EQUAL(1, stack.count(Counter::DNS_CACHE_HITS));
         again.close();
 
-        CHECK_TRUE(Started(stack.start_lookup("peer.tnic", At(60100))).status().state_ == LookupState::WAITING);
+        CHECK_TRUE(Started(at(At(60100), stack.interfaces()).start_lookup("peer.tnic")).status().state_ == LookupState::WAITING);
     }
 
     TEST(NetworkStackAddressingTests, AnAnswerIsCachedOnlyForTheServerAndLinkItCameFrom)
@@ -3316,15 +3316,15 @@ namespace
 
         while (!second_binding.configuration())
         {
-            now = stack.next_deadline();
-            stack.poll(now);
+            now = next_deadline(stack);
+            poll(stack, now);
         }
 
         Feed(ArpRequestFrame(SERVER), now);
         nic.taken = nic.count = 0;
         CacheAnAnswer(now);
 
-        lookup before = Started(stack.start_lookup("other.tnic", now));
+        lookup before = Started(at(now, stack.interfaces()).start_lookup("other.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3338,7 +3338,7 @@ namespace
 
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, late.bytes()), now);
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(before.status().state_));
-        CHECK_FALSE(Started(stack.start_lookup("other.tnic", now)).status().cached_);
+        CHECK_FALSE(Started(at(now, stack.interfaces()).start_lookup("other.tnic")).status().cached_);
 
         second_binding.close();
     }
@@ -3355,7 +3355,7 @@ namespace
 
         //  The same link, binding and server, but another address.
 
-        stack.poll(renewal);
+        poll(stack, renewal);
         CHECK_TRUE(NextDatagram());
         Feed(DhcpFrame(Reply(dhcp_message::message_type::ACK, dhcp_message::parse(sent.udp_->payload())->xid_, OTHER), HOST), renewal);
 
@@ -3364,8 +3364,8 @@ namespace
         while (!HasAddress() || (Configured().ip_address_ == HOST))
         {
             CHECK_TRUE(now <= renewal + address_claim_test_access::MAX_CHECK_TIME);
-            now = stack.next_deadline();
-            stack.poll(now);
+            now = next_deadline(stack);
+            poll(stack, now);
         }
 
         CHECK_TRUE(Configured().ip_address_ == OTHER);
@@ -3385,7 +3385,7 @@ namespace
         Feed(ArpRequestFrame(SERVER), heard);
         nic.taken = nic.count;
 
-        stack.poll(renewal);
+        poll(stack, renewal);
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(sent.destination_ == SERVER);
         CHECK_TRUE(sent.destination_mac_ == SERVER_MAC);
@@ -3396,24 +3396,24 @@ namespace
         CHECK_TRUE(asked.has_value());
         CHECK_EQUAL(arp_packet_test_access::REQUEST, asked->operation());
         CHECK_TRUE(asked->target_address() == SERVER);
-        CHECK_TRUE(stack.next_deadline() > renewal);
+        CHECK_TRUE(next_deadline(stack) > renewal);
     }
 
     TEST(NetworkStackAddressingTests, LookupRetriesThenTimesOut)
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("lost.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("lost.tnic"));
 
-        CHECK_EQUAL(At(0) + network_stack_test_access::DNS_RETRY_INTERVAL, stack.next_deadline());
+        CHECK_EQUAL(At(0) + network_stack_test_access::DNS_RETRY_INTERVAL, next_deadline(stack));
 
         for (uint32_t query = 2; query <= network_stack_test_access::DNS_ATTEMPTS; query++)
         {
-            stack.poll(At(0) + network_stack_test_access::DNS_RETRY_INTERVAL * (query - 1));
+            poll(stack, At(0) + network_stack_test_access::DNS_RETRY_INTERVAL * (query - 1));
             CHECK_EQUAL(query, slot.status().queries_);
         }
 
-        stack.poll(At(0) + network_stack_test_access::DNS_RETRY_INTERVAL * network_stack_test_access::DNS_ATTEMPTS);
+        poll(stack, At(0) + network_stack_test_access::DNS_RETRY_INTERVAL * network_stack_test_access::DNS_ATTEMPTS);
         CHECK_EQUAL(static_cast<int>(LookupState::TIMED_OUT), static_cast<int>(slot.status().state_));
         CHECK_EQUAL(network_stack_test_access::DNS_ATTEMPTS, nic.Pending());
         CHECK_EQUAL(network_stack_test_access::DNS_ATTEMPTS, stack.count(Counter::DNS_QUERIES_SENT));
@@ -3458,8 +3458,8 @@ namespace
 
         while (!bound.configuration())
         {
-            now = stack.next_deadline();
-            stack.poll(now);
+            now = next_deadline(stack);
+            poll(stack, now);
         }
 
         for (uint32_t i = 0; i < restarts; i++)
@@ -3467,10 +3467,10 @@ namespace
             const attached_interface restarted = attach_dhcp(stack, other, now);
         }
 
-        stack.input(nic, ArpRequestFrame(SERVER), now);
+        input(stack, nic, ArpRequestFrame(SERVER), now);
         nic.taken = nic.count;
 
-        const lookup resolving = Started(stack.start_lookup("peer.tnic", now));
+        const lookup resolving = Started(at(now, stack.interfaces()).start_lookup("peer.tnic"));
 
         const minstd::optional<SentDatagram> query = ParseSentUdp(*nic.Take());
 
@@ -3529,7 +3529,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3543,7 +3543,7 @@ namespace
         CHECK_FALSE(slot.status().address_.has_value());
         slot.close();
 
-        lookup again = Started(stack.start_lookup("peer.tnic", At(2)));
+        lookup again = Started(at(At(2), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(again.status().state_));
     }
@@ -3575,7 +3575,7 @@ namespace
              renewal - 1ms);
         CHECK_EQUAL(1, stack.count(Counter::ICMP_REDIRECTS_ACCEPTED));
 
-        stack.poll(renewal);
+        poll(stack, renewal);
         nic.taken = nic.count - 1;
         Feed(ArpRequestFrame(SERVER), renewal);
         nic.taken = nic.count - 2;
@@ -3588,7 +3588,7 @@ namespace
         CHECK_TRUE(Configured().gateway_ip_address_ == new_router);
         nic.taken = nic.count;
 
-        const echo pinged = Started(stack.start_echo(far_host, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT, renewal));
+        const echo pinged = Started(at(renewal, stack.interfaces()).start_echo(far_host, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT));
         CHECK_EQUAL(1, nic.Pending());
 
         const arp_packet::parse_result asked = arp_packet::parse(*nic.Take());
@@ -3646,7 +3646,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3689,7 +3689,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3721,7 +3721,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3771,7 +3771,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 
@@ -3863,21 +3863,21 @@ namespace
         const stack_time start = Checked(At(0)) + address_claim_test_access::ANNOUNCE_INTERVAL;
         const stack_time arp_gives_up = start + arp_cache_test_access::MAX_REQUESTS * arp_cache_test_access::RETRY_INTERVAL;
 
-        stack.poll(start);
+        poll(stack, start);
         take_completions(stack);
 
-        lookup resolving = Started(stack.start_lookup("peer.tnic", start));
+        lookup resolving = Started(at(start, stack.interfaces()).start_lookup("peer.tnic"));
 
         for (stack_time at = start; at < arp_gives_up; at += 100ms)
         {
-            stack.poll(at);
+            poll(stack, at);
         }
 
         CHECK_EQUAL(0, stack.count(Counter::HELD_FRAMES_DROPPED));
 
         //  The first query and its retry were both held.
 
-        stack.poll(arp_gives_up);
+        poll(stack, arp_gives_up);
         CHECK_EQUAL(1, stack.count(Counter::ARP_FAILURES));
         CHECK_EQUAL(2, stack.count(Counter::HELD_FRAMES_DROPPED));
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(resolving.status().state_));
@@ -3886,13 +3886,13 @@ namespace
 
         //  Its next retry is still due.
 
-        CHECK_EQUAL(start + 2 * network_stack_test_access::DNS_RETRY_INTERVAL, stack.next_deadline());
+        CHECK_EQUAL(start + 2 * network_stack_test_access::DNS_RETRY_INTERVAL, next_deadline(stack));
     }
 
     TEST(NetworkStackAddressingTests, LookupsWithoutAServerOrWithABadNameEndAtOnce)
     {
-        lookup no_server = Started(stack.start_lookup("peer.tnic", At(0)));
-        lookup bad_name = Started(stack.start_lookup("a..b", At(0)));
+        lookup no_server = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
+        lookup bad_name = Started(at(At(0), stack.interfaces()).start_lookup("a..b"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::NO_SERVER), static_cast<int>(no_server.status().state_));
         CHECK_EQUAL(static_cast<int>(LookupState::BAD_NAME), static_cast<int>(bad_name.status().state_));
@@ -3904,11 +3904,11 @@ namespace
 
         for (minstd::optional<lookup> &each : lookups)
         {
-            each.emplace(Started(stack.start_lookup("x.tnic", At(0))));
+            each.emplace(Started(at(At(0), stack.interfaces()).start_lookup("x.tnic")));
         }
 
         CHECK_EQUAL(static_cast<int>(network_stack::start_lookup_result_code::NO_FREE_SLOT),
-                    static_cast<int>(stack.start_lookup("x.tnic", At(0)).result_code()));
+                    static_cast<int>(at(At(0), stack.interfaces()).start_lookup("x.tnic").result_code()));
     }
 
     TEST(NetworkStackAddressingTests, LocalhostIsLoopbackAndNeverAskedFor)
@@ -3917,7 +3917,7 @@ namespace
         {
             for (const minstd::string_view &name : {minstd::string_view("localhost"), minstd::string_view("App.LOCALHOST.")})
             {
-                lookup resolving = Started(stack.start_lookup(name, At(0)));
+                lookup resolving = Started(at(At(0), stack.interfaces()).start_lookup(name));
 
                 CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(resolving.status().state_));
                 CHECK_TRUE(resolving.status().address_ == ipv4_address(127, 0, 0, 1));
@@ -3939,7 +3939,7 @@ namespace
 
         for (const minstd::string_view &name : {minstd::string_view("localhost.tnic"), minstd::string_view("notlocalhost")})
         {
-            lookup resolving = Started(stack.start_lookup(name, At(0)));
+            lookup resolving = Started(at(At(0), stack.interfaces()).start_lookup(name));
 
             CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(resolving.status().state_));
             CHECK_TRUE(NextDatagram());
@@ -3951,10 +3951,10 @@ namespace
     {
         Configure();
 
-        udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+        udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
 
-        CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.open_udp(udp_port(5000)).result_code()));
-        CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.open_udp(DHCP_CLIENT_PORT).result_code()));
+        CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.interfaces().open_udp(udp_port(5000)).result_code()));
+        CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.interfaces().open_udp(DHCP_CLIENT_PORT).result_code()));
 
         for (uint8_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH + 1; i++)
         {
@@ -3993,18 +3993,18 @@ namespace
         CHECK_EQUAL(1, stack.count(Counter::UDP_NO_PORT));
 
         socket.close();
-        CHECK_TRUE(stack.open_udp(udp_port(5000)).has_value());
+        CHECK_TRUE(stack.interfaces().open_udp(udp_port(5000)).has_value());
     }
 
     TEST(NetworkStackAddressingTests, AClosedSocketCannotReachTheSocketReusingItsSlot)
     {
         Configure();
 
-        udp_socket closed = Started(stack.open_udp(udp_port(5000)));
+        udp_socket closed = Started(stack.interfaces().open_udp(udp_port(5000)));
 
         closed.close();
 
-        udp_socket successor = Started(stack.open_udp(udp_port(5001)));
+        udp_socket successor = Started(stack.interfaces().open_udp(udp_port(5001)));
         const minstd::array<uint8_t, 1> one = {1};
 
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = udp_port(1), .destination_ = udp_port(5001)}, byte_view(one)), At(0));
@@ -4013,7 +4013,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::CLOSED), static_cast<int>(closed.receive().result_code()));
         CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::CLOSED), static_cast<int>(closed.take_error().result_code()));
         CHECK_EQUAL(static_cast<int>(SendCode::CLOSED),
-                    static_cast<int>(closed.send({.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(one), At(0)).result_code()));
+                    static_cast<int>(at(At(0), closed).send({.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(one)).result_code()));
 
         closed.close();
         CHECK_EQUAL(udp_port(5001), successor.port());
@@ -4033,7 +4033,7 @@ namespace
 
         //  Closed with its oldest datagram in the middle of the ring.
 
-        udp_socket closed = Started(stack.open_udp(udp_port(5000)));
+        udp_socket closed = Started(stack.interfaces().open_udp(udp_port(5000)));
 
         feed_from(udp_port(1));
         feed_from(udp_port(2));
@@ -4041,7 +4041,7 @@ namespace
         CHECK_TRUE(closed.receive().has_value());
         closed.close();
 
-        udp_socket reopened = Started(stack.open_udp(udp_port(5000)));
+        udp_socket reopened = Started(stack.interfaces().open_udp(udp_port(5000)));
 
         CHECK_EQUAL(static_cast<int>(network_stack::receive_udp_result_code::EMPTY),
                     static_cast<int>(reopened.receive().result_code()));
@@ -4069,11 +4069,11 @@ namespace
     {
         Configure();
 
-        lookup finished = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup finished = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         finished.close();
 
-        lookup successor = Started(stack.start_lookup("other.tnic", At(0)));
+        lookup successor = Started(at(At(0), stack.interfaces()).start_lookup("other.tnic"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(finished.status().state_));
         finished.close();
@@ -4086,7 +4086,7 @@ namespace
 
         for (uint32_t i = 0; i < network_stack_test_access::MAX_UDP_SOCKETS; i++)
         {
-            sockets[i].emplace(Started(stack.open_udp(udp_port(0))));
+            sockets[i].emplace(Started(stack.interfaces().open_udp(udp_port(0))));
             CHECK_TRUE(sockets[i]->port().value() >= network_stack_test_access::FIRST_EPHEMERAL_PORT);
 
             for (uint32_t j = 0; j < i; j++)
@@ -4095,17 +4095,17 @@ namespace
             }
         }
 
-        CHECK_EQUAL(static_cast<int>(OpenCode::NO_FREE_SOCKET), static_cast<int>(stack.open_udp(udp_port(0)).result_code()));
+        CHECK_EQUAL(static_cast<int>(OpenCode::NO_FREE_SOCKET), static_cast<int>(stack.interfaces().open_udp(udp_port(0)).result_code()));
     }
 
     TEST(NetworkStackAddressingTests, SentDatagramsCarryAValidChecksum)
     {
         Configure();
 
-        udp_socket socket = Started(stack.open_udp(udp_port(0)));
+        udp_socket socket = Started(stack.interfaces().open_udp(udp_port(0)));
         const minstd::array<uint8_t, 5> payload = {9, 8, 7, 6, 5};
 
-        CHECK_TRUE(socket.send({.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(payload), At(0)).has_value());
+        CHECK_TRUE(at(At(0), socket).send({.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(payload)).has_value());
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(sent.source_ == HOST);
         CHECK_EQUAL(socket.port(), sent.udp_->source_port());
@@ -4113,14 +4113,14 @@ namespace
         CHECK_TRUE(sent.udp_->payload() == byte_view(payload));
 
         auto refused = [&](udp_socket &from, const udp_endpoint &destination, byte_view data)
-        { return static_cast<int>(from.send(destination, data, At(0)).result_code()); };
+        { return static_cast<int>(at(At(0), from).send(destination, data).result_code()); };
 
         CHECK_EQUAL(static_cast<int>(SendCode::BAD_PORT), refused(socket, {.ip_address_ = SERVER, .port_ = udp_port(0)}, byte_view(payload)));
         static const minstd::array<uint8_t, network_stack::MAX_UDP_PAYLOAD + 1> too_long = {};
 
         CHECK_EQUAL(static_cast<int>(SendCode::TOO_LONG), refused(socket, {.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(too_long)));
 
-        udp_socket closed = Started(stack.open_udp(udp_port(0)));
+        udp_socket closed = Started(stack.interfaces().open_udp(udp_port(0)));
 
         closed.close();
         CHECK_EQUAL(static_cast<int>(SendCode::CLOSED), refused(closed, {.ip_address_ = SERVER, .port_ = udp_port(7)}, byte_view(payload).first(1)));
@@ -4130,7 +4130,7 @@ namespace
     {
         Configure();
 
-        lookup slot = Started(stack.start_lookup("peer.tnic", At(0)));
+        lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("peer.tnic"));
 
         CHECK_TRUE(NextDatagram());
 

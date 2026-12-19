@@ -10,19 +10,37 @@
 
 #include <array>
 #include <optional>
+#include <utility>
 
 #include "network_stack.h"
 
 namespace minimaltcpip
 {
+    //  The clock every test_platform reads, so stacks talking to each other share it.  A test sets it, or at() does.
+
+    inline stack_time &test_clock()
+    {
+        static stack_time now{milliseconds(1000000)};
+
+        return now;
+    }
+
+    //  'receiver', once the test clock reads 'now': at(now, socket).send(server, payload.view()).
+
+    template <typename RECEIVER>
+    RECEIVER &&at( stack_time now, RECEIVER &&receiver )
+    {
+        test_clock() = now;
+
+        return minstd::forward<RECEIVER>(receiver);
+    }
+
     //  One task's platform, recording what the stack asks of it.  Its lock fails the test if taken twice, so every test
     //      also checks the stack never takes its own lock again.  Nothing ever wakes a wait, so a wait whose condition
     //      doesn't hold lasts its whole timeout, which the clock then skips.
 
     struct test_platform final : public stack_platform
     {
-        static constexpr stack_time START{milliseconds(1000000)};
-
         void lock() override
         {
             CHECK_FALSE_TEXT(held_, "the stack took its lock twice");
@@ -43,7 +61,7 @@ namespace minimaltcpip
 
             if (!condition.ready())
             {
-                now_ += timeout;
+                test_clock() += timeout;
             }
         }
 
@@ -64,7 +82,7 @@ namespace minimaltcpip
 
         stack_time now() const override
         {
-            return now_;
+            return test_clock();
         }
 
         bool held_ = false;
@@ -72,7 +90,6 @@ namespace minimaltcpip
         uint32_t rings_ = 0;
         minstd::array<uint32_t, network_stack::WAIT_QUEUES> waits_{};
         minstd::array<uint32_t, network_stack::WAIT_QUEUES> wakes_{};
-        stack_time now_ = START;
         minstd::optional<milliseconds> last_wait_;
         minstd::optional<milliseconds> slept_;
     };

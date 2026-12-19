@@ -93,12 +93,12 @@ namespace
 
         attached_interface attach_host()
         {
-            attached_interface bound = attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24}, stack_.now());
+            attached_interface bound = attach_static(stack_, nic_, {.ip_address_ = HOST, .prefix_length_ = 24});
 
             for (uint32_t step = 0; (step < 16) && !bound.configuration(); step++)
             {
-                platform_.now_ = stack_.next_deadline();
-                stack_.poll(stack_.now());
+                test_clock() = next_deadline(stack_);
+                poll(stack_);
             }
 
             CHECK_TRUE(bound.configuration().has_value());
@@ -110,7 +110,7 @@ namespace
 
         echo echo_soon()
         {
-            return taken(stack_.start_echo(PEER, {.sequence_ = 0, .payload_length_ = 0}, milliseconds(10), stack_.now()));
+            return taken(stack_.interfaces().start_echo(PEER, {.sequence_ = 0, .payload_length_ = 0}, milliseconds(10)));
         }
     };
 
@@ -125,11 +125,11 @@ namespace
     {
         stack_fixture fixture;
         const attached_interface bound = fixture.attach_host();
-        const udp_socket first = taken(fixture.stack_.open_udp(udp_port(5000)));
-        const udp_socket second = taken(fixture.stack_.open_udp(udp_port(5001)));
+        const udp_socket first = taken(fixture.stack_.interfaces().open_udp(udp_port(5000)));
+        const udp_socket second = taken(fixture.stack_.interfaces().open_udp(udp_port(5001)));
         const uint32_t any_wakes = fixture.platform_.wakes_[network_stack::ANY_QUEUE];
 
-        fixture.stack_.input(fixture.nic_, datagram_to(udp_port(5000)), fixture.stack_.now());
+        input(fixture.stack_, fixture.nic_, datagram_to(udp_port(5000)));
 
         CHECK_EQUAL(1, fixture.platform_.wakes_[first.signal_index()]);
         CHECK_EQUAL(0, fixture.platform_.wakes_[second.signal_index()]);
@@ -177,7 +177,7 @@ namespace
     TEST(StackWaitTests, ACheckThatHoldsAtOnceNeverWaits)
     {
         stack_fixture fixture;
-        udp_socket socket = taken(fixture.stack_.open_udp(udp_port(5000)));
+        udp_socket socket = taken(fixture.stack_.interfaces().open_udp(udp_port(5000)));
         uint32_t checks = 0;
 
         CHECK_TRUE(socket.wait_until(fixture.stack_.now() + milliseconds(100), [&]()
@@ -192,7 +192,7 @@ namespace
     TEST(StackWaitTests, ACheckIsRetriedAfterWaitingOnItsOwnersQueue)
     {
         stack_fixture fixture;
-        udp_socket socket = taken(fixture.stack_.open_udp(udp_port(5000)));
+        udp_socket socket = taken(fixture.stack_.interfaces().open_udp(udp_port(5000)));
         uint32_t checks = 0;
 
         CHECK_TRUE(socket.wait_until(fixture.stack_.now() + milliseconds(100), [&]()
@@ -233,9 +233,9 @@ namespace
     {
         stack_fixture fixture;
         const attached_interface bound = fixture.attach_host();
-        udp_socket socket = taken(fixture.stack_.open_udp(udp_port(5000)));
+        udp_socket socket = taken(fixture.stack_.interfaces().open_udp(udp_port(5000)));
 
-        fixture.stack_.input(fixture.nic_, datagram_to(udp_port(5000)), fixture.stack_.now());
+        input(fixture.stack_, fixture.nic_, datagram_to(udp_port(5000)));
 
         CHECK_TRUE(socket.wait(fixture.stack_.now() + milliseconds(100)) == completion_events().add(completion_event::RECEIVED));
         CHECK_EQUAL(0, fixture.platform_.waits_[socket.signal_index()]);
@@ -250,7 +250,7 @@ namespace
     TEST(StackWaitTests, AClosedOwnersWaitReturnsAtOnce)
     {
         stack_fixture fixture;
-        udp_socket socket = taken(fixture.stack_.open_udp(udp_port(5000)));
+        udp_socket socket = taken(fixture.stack_.interfaces().open_udp(udp_port(5000)));
         const stack_time start = fixture.stack_.now();
 
         socket.close();
@@ -336,7 +336,7 @@ namespace
 
         CHECK_EQUAL(2, fixture.nic_.waiting());
 
-        attached.emplace(taken(fixture.stack_.attach(fixture.nic_)));
+        attached.emplace(taken(attach(fixture.stack_, fixture.nic_)));
         CHECK_TRUE(fixture.nic_.has_listener());
 
         fixture.stack_.run_once();
@@ -357,7 +357,7 @@ namespace
     {
         stack_fixture fixture;
         const uint32_t rings = fixture.platform_.rings_;
-        const attached_interface attached = taken(fixture.stack_.attach(static_cast<link_device &>(fixture.nic_)));
+        const attached_interface attached = taken(attach(fixture.stack_, static_cast<link_device &>(fixture.nic_)));
 
         CHECK_FALSE(fixture.nic_.has_listener());
         CHECK_EQUAL(rings, fixture.platform_.rings_);
@@ -371,7 +371,7 @@ namespace
     TEST(StackNetworkTaskTests, AnAttachedInterfacesActivityRingsTheNetworkTask)
     {
         stack_fixture fixture;
-        const attached_interface attached = taken(fixture.stack_.attach(fixture.nic_));
+        const attached_interface attached = taken(attach(fixture.stack_, fixture.nic_));
         const uint32_t rings = fixture.platform_.rings_;
 
         CHECK_TRUE(rings > 0);
@@ -387,31 +387,31 @@ namespace
 
         static_assert(network_stack_limits::MAX_NETWORK_INTERFACES == 4, "one interface named for each slot");
 
-        attached[0].emplace(taken(fixture.stack_.attach(fixture.nic_)));
+        attached[0].emplace(taken(attach(fixture.stack_, fixture.nic_)));
 
         CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::ALREADY_ATTACHED),
-                    static_cast<int>(fixture.stack_.attach(fixture.nic_).result_code()));
+                    static_cast<int>(attach(fixture.stack_, fixture.nic_).result_code()));
         CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::ALREADY_ATTACHED),
-                    static_cast<int>(fixture.stack_.attach(static_cast<link_device &>(fixture.nic_)).result_code()));
+                    static_cast<int>(attach(fixture.stack_, static_cast<link_device &>(fixture.nic_)).result_code()));
 
         for (uint32_t i = 1; i < attached.size(); i++)
         {
-            attached[i].emplace(taken(fixture.stack_.attach(others[i])));
+            attached[i].emplace(taken(attach(fixture.stack_, others[i])));
         }
 
-        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::TABLE_FULL), static_cast<int>(fixture.stack_.attach(others[0]).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::attach_result_code::TABLE_FULL), static_cast<int>(attach(fixture.stack_, others[0]).result_code()));
         CHECK_FALSE(others[0].has_listener());
 
         attached[0].reset();
 
-        attached[0].emplace(taken(fixture.stack_.attach(others[0])));
+        attached[0].emplace(taken(attach(fixture.stack_, others[0])));
     }
 
     TEST(StackNetworkTaskTests, ABatchLeftWaitingIsReadBeforeSleeping)
     {
         stack_fixture fixture;
         const ethernet_frame frame = datagram_to(udp_port(5000));
-        const attached_interface attached = taken(fixture.stack_.attach(fixture.nic_));
+        const attached_interface attached = taken(attach(fixture.stack_, fixture.nic_));
 
         for (uint32_t i = 0; i < network_stack::RECEIVE_BATCH + 1; i++)
         {
@@ -434,7 +434,7 @@ namespace
         stack_fixture fixture;
         lock_watching_interface nic(fixture.platform_);
         const ethernet_frame frame = datagram_to(udp_port(5000));
-        const attached_interface attached = taken(fixture.stack_.attach(nic));
+        const attached_interface attached = taken(attach(fixture.stack_, nic));
 
         for (uint32_t i = 0; i < 2 * network_stack::LOCKED_FRAMES + 1; i++)
         {

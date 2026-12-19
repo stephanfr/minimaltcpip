@@ -14,6 +14,7 @@
 #include "interface_configuration.h"
 #include "link_device.h"
 #include "network_interface.h"
+#include "interface_group.h"
 #include "network_stack.h"
 #include "network_stack_limits.h"
 #include "stack_platform.h"

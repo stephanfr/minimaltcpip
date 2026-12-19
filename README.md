@@ -11,6 +11,7 @@ lock.
 - [The platform](#the-platform)
 - [The network loop](#the-network-loop)
 - [Completions](#completions)
+- [Interface groups](#interface-groups)
 - [Lookups, sockets and echoes](#lookups-sockets-and-echoes)
 - [TCP](#tcp)
 - [Limits](#limits)
@@ -45,8 +46,9 @@ owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of 
 task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a `udp_socket`'s `receive()` and
 `take_error()`, for one task receiving: see [A UDP client](#a-udp-client).
 
-**Calls are given the time.**  Pass `now` as a `stack_time` from `stack.now()`, the platform's monotonic clock in
-milliseconds.  `run_once()` reads it itself.  Intervals are `milliseconds`, so a time and an interval can't be swapped.
+**The time is the platform's.**  The stack reads the `stack_platform`'s monotonic clock, in milliseconds, under its
+lock, so no call is given the time.  A wait's deadline is a `stack_time` counted from `stack.now()`, and intervals are
+`milliseconds`, so a time and an interval can't be swapped.
 
 **Memory is allocated once.**  `create()` takes two allocations from a `memory_resource`, and nothing after that: the
 stack, 70 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
@@ -57,14 +59,15 @@ size no connection could use, a send buffer of 0 or a receive buffer under twice
 `BAD_BUFFER_SIZES`.  The resource and the platform must outlive the stack.  Everything else is fixed: see
 [Limits](#limits).
 
-**Owners close themselves.**  `attach()`, `open_udp()`, `start_lookup()`, `start_echo()`, `connect_tcp()`,
-`listen_tcp()` and a listener's `accept()` each return a move-only owner, which holds its slot until it is closed or
-destroyed, from any task.  Close or destroy every owner before the stack.
+**Owners close themselves.**  The stack's `attach()`, an [interface group](#interface-groups)'s `open_udp()`,
+`start_lookup()`, `start_echo()`, `connect_tcp()` and `listen_tcp()`, and a listener's `accept()` each return a
+move-only owner, which holds its slot until it is closed or destroyed, from any task.  Close or destroy every owner
+before the stack.
 
 **Interfaces outlive their attachment.**  The stack keeps a reference to an attached interface until its
 `attached_interface` is closed.  A `transmit()` is called with the stack's lock held, from any task.
 
-**Frames given to it are not kept.**  An `ethernet_frame` given to `input()` is read during the call.  An
+**Frames received are not kept.**  A frame an interface's `receive()` gives is let go once the stack has read it.  An
 `attached_interface`'s `neighbours()` is a copy of its ARP cache.
 
 **What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
@@ -116,10 +119,9 @@ if (eth0 && wlan0)
     (void)eth0->configure({.ip_address_ = ipv4_address(192, 168, 1, 50),
                            .prefix_length_ = 24,
                            .gateway_ip_address_ = ipv4_address(192, 168, 1, 1),
-                           .dns_server_ip_address_ = ipv4_address(192, 168, 1, 1)},
-                          now);
+                           .dns_server_ip_address_ = ipv4_address(192, 168, 1, 1)});
 
-    (void)wlan0->start_dhcp(now);
+    (void)wlan0->start_dhcp();
 }
 ```
 
@@ -178,7 +180,7 @@ threads.  The atomics the stack's lock-free calls use are 32-bit, so any target 
 ```cpp
 for (;;) { stack.run_once(); }                     //  the network task
 
-network_stack::start_lookup_result started = stack.start_lookup("example.com", stack.now());      //  any task
+network_stack::start_lookup_result started = stack.interfaces().start_lookup("example.com");      //  any task
 
 if (started)
 {
@@ -206,32 +208,14 @@ interface watched by id.
 
 ## The network loop
 
-`run_once()` is the network loop.  A network task that reads an interface itself attaches it as a `link_device`, which
-`run_once()` leaves alone, and makes the calls `run_once()` does:
+`run_once()` is the network task's loop body, and the only way frames and time reach the stack.  It takes frames from
+each attached `network_interface`'s `receive()`: a driver whose frames arrive elsewhere, in an interrupt or a ring,
+queues them there and tells its activity listener, which rings the network task.
 
-```cpp
-for (;;)
-{
-    while (const optional<received_frame> received = eth0_driver.receive())      //  your driver
-    {
-        stack.input(eth0_device, ethernet_frame(received->bytes()), stack.now());
-    }
-
-    stack.poll(stack.now());
-
-    wait_until(stack.next_deadline());     //  on the platform's doorbell or the driver
-}
-```
-
-`input()` answers ARP and pings, reassembles fragments, and hands what is for a socket, a lookup, an echo or a DHCP
-client to it, or to a TCP connection or listener.  `poll()` runs every timer: ARP retries and expiry, datagrams held
-for ARP, address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's
+For each frame it answers ARP and pings, reassembles fragments, and hands what is for a socket, a lookup, an echo or a
+DHCP client to it, or to a TCP connection or listener.  Then it runs every timer: ARP retries and expiry, datagrams
+held for ARP, address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's
 retransmissions, delayed ACKs, window probes and TIME-WAIT.
-
-Each takes the lock for itself.  `next_deadline()` is `NO_DEADLINE` when nothing is pending, and the stack notes it as
-the time the loop will look again: a call from another task that leaves something due sooner, an ARP request, a retry
-or a delayed ACK, rings the platform.  So sleep on the doorbell `ring()` sets, and wake too when the interface has
-frames or its link changed.  If a wake-up can be missed, wake at least every second or so anyway.
 
 ## Completions
 
@@ -279,12 +263,41 @@ task waiting on several owners, though every completion wakes every such waiter.
 
 **Poll.**  A program that never waits reads each owner's `take_events()` after each pass of the loop.
 
+## Interface groups
+
+Lookups, sockets, echoes and connections are opened on an `interface_group`: the interfaces they may use, in order.
+`stack.interfaces()` is every attached interface, those attached later too, in the order they took their slots.
+`stack.group()` lists some:
+
+```cpp
+network_stack::group_result wired = stack.group({*eth0});
+network_stack::group_result wired_first = stack.group({*eth0, *wlan0});
+network_stack::group_result from_50 = stack.group({{*eth0, ipv4_address(192, 168, 1, 50)}});
+
+if (wired)
+{
+    network_stack::open_udp_result opened = wired->open_udp(udp_port(5000));
+}
+```
+
+What sends picks one member that is up and has its address in use: the one whose subnet holds the destination, the
+most specific first and then in member order, else the first with a gateway.  A group selects; it doesn't spread
+traffic, and an open connection keeps the member it chose.  A lookup asks the DNS server of the first member that has
+one.  A socket or a listener receives only what comes in on its members, so sockets on groups with no member in common
+can share a port.
+
+A member given an address is pinned: it is used only while its interface has that address in use, and a socket or a
+listener on it receives nothing while it doesn't.  A member detached later is left out of the group and of what was
+opened on it, and an interface attached again in its slot is not the member.  `group()` is `DETACHED` for a member
+detached already, and `TOO_MANY_MEMBERS` past `network_stack_limits::MAX_NETWORK_INTERFACES`.  A group is a value that
+owns nothing: what it opens keeps what it needs, so it may be dropped at once, but it must not outlive the stack.
+
 ## Lookups, sockets and echoes
 
 ### A lookup
 
 ```cpp
-network_stack::start_lookup_result started = stack.start_lookup("example.com", now);
+network_stack::start_lookup_result started = stack.interfaces().start_lookup("example.com");
 
 if (started)
 {
@@ -303,21 +316,21 @@ if (started)
 }
 ```
 
-A lookup asks the DNS server of the first interface that is up and has one.  It ends by itself, `TIMED_OUT` after
+A lookup asks the DNS server of the first member of its group that is up and has one.  It ends by itself, `TIMED_OUT` after
 `dns_lookup::ATTEMPTS` queries.  `localhost`, a cached answer, a bad name and having no server settle it at once, and
 `localhost` is always `127.0.0.1`.
 
 ### A UDP client
 
 ```cpp
-network_stack::open_udp_result opened = stack.open_udp(udp_port());              //  an ephemeral port
+network_stack::open_udp_result opened = stack.interfaces().open_udp(udp_port());              //  an ephemeral port
 
 if (opened)
 {
     udp_socket &socket = *opened;
 
     const udp_endpoint echo_server = {.ip_address_ = server, .port_ = udp_port(7)};
-    const udp_socket::send_result sent = socket.send(echo_server, request.view(), now);
+    const udp_socket::send_result sent = socket.send(echo_server, request.view());
 
     //  ... after its RECEIVED completion, read until it is empty:
 
@@ -358,11 +371,11 @@ A port given to `open_udp()` is that port.  Answer each request with `reply()`. 
 was sent to, out of the interface it came in on, so a client that asked one of several addresses hears from that one:
 
 ```cpp
-network_stack::open_udp_result opened = stack.open_udp(udp_port(5000));
+network_stack::open_udp_result opened = stack.interfaces().open_udp(udp_port(5000));
 
 //  ... for each datagram received:
 
-(void)opened->reply(*received, answer.view(), now);
+(void)opened->reply(*received, answer.view());
 ```
 
 A request sent to a broadcast is answered from the address of the interface it came in on.  `reply()` is `NO_ROUTE`
@@ -373,7 +386,7 @@ once that interface is detached or has lost the address.
 ```cpp
 const network_stack::echo_request request = {.sequence_ = 1, .payload_length_ = 56};
 
-network_stack::start_echo_result pinged = stack.start_echo(host, request, milliseconds(1000), now);
+network_stack::start_echo_result pinged = stack.interfaces().start_echo(host, request, milliseconds(1000));
 
 if (pinged)
 {
@@ -407,22 +420,22 @@ open.  Its completions say when to act:
 ```cpp
 const tcp_endpoint echo_server = {.ip_address_ = server, .port_ = tcp_port(7)};
 
-network_stack::connect_tcp_result opened = stack.connect_tcp(echo_server, {}, now);
+network_stack::connect_tcp_result opened = stack.interfaces().connect_tcp(echo_server, {});
 ```
 
 What is sent before `CONNECTED` waits for the handshake.  A connection refused or never answered is `SETTLED`, ending
 `REFUSED`, `UNREACHABLE` or `TIMED_OUT`.  The options are named fields: `give_up_after_` is R2, how long the
 connection waits for something new to be acknowledged before it gives up, 100 s by default.  A SYN is sent again for
-at least 3 minutes whatever it says.  `no_delay_` turns off Nagle's algorithm, and `local_address_` picks one of the
-stack's addresses instead of the route's.
+at least 3 minutes whatever it says.  `no_delay_` turns off Nagle's algorithm.  To connect from one address rather than
+the route's, connect on a group whose member is pinned to it: `BAD_LOCAL_ADDRESS` if that address isn't in use.
 
 ### Listening
 
 ```cpp
-network_stack::listen_tcp_result listening = stack.listen_tcp(tcp_port(7), {});
+network_stack::listen_tcp_result listening = stack.interfaces().listen_tcp(tcp_port(7), {});
 ```
 
-A listener takes connections to its port on every interface.  After its `ACCEPTABLE` completion, accept until
+A listener takes connections to its port on every member of its group.  After its `ACCEPTABLE` completion, accept until
 `EMPTY`:
 
 ```cpp
@@ -463,7 +476,7 @@ while (sent < data.length())
 `send()` copies what fits into the connection's send buffer, 16 KB by default, and says how much, so it may take less than all.
 When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`, and `SETTLED` instead if
 the connection ends.  It is `CLOSING` after `shutdown()`, and `CLOSED` once the connection has ended.  The network task
-sends what is queued at its next `poll()`.  It waits for a full segment while data is unacknowledged, unless
+sends what is queued the next time it runs.  It waits for a full segment while data is unacknowledged, unless
 `no_delay_` is set, and paces what it sends by the peer's window and the congestion window.
 
 ### Receiving
@@ -504,7 +517,7 @@ A send or receive that leaves the network task something to do, data to send or 
 ### Closing
 
 ```cpp
-(void)connection.shutdown(now);                                                  //  a FIN after what is queued
+(void)connection.shutdown();                                                     //  a FIN after what is queued
 
 //  ... read until END, then:
 
@@ -648,7 +661,7 @@ safe for the stack adding and the socket's receiver taking without a lock.
 
 A TCP connection is a `tcp_connection_block`, which runs RFC 9293 3.10 for one connection and sends through the
 stack.  Its buffers are byte rings, each safe for one task adding and another taking without a lock, its initial
-sequence numbers come from ChaCha20 keyed by the stack's key (RFC 6528), and its timers are deadlines that `poll()`
+sequence numbers come from ChaCha20 keyed by the stack's key (RFC 6528), and its timers are deadlines that `run_once()`
 runs.  When its owner closes it, the stack keeps it until it
 finishes.  One in TIME-WAIT moves to the `tcp_time_wait_table`, which keeps only what it needs to answer the peer.
 
@@ -665,5 +678,6 @@ threads (`pthread_platform`), with a network thread, a feeder, readers receiving
 a task opening lookups and waiting for them.  Two stacks linked by their interfaces pass 400 KB each way, a writer and a
 reader at each end without the lock, and the byte and datagram rings and the triple buffer are raced on
 their own.  `make tsan` checks those races too.  Elsewhere the stack runs on `test_platform`, which fails a test
-whose stack takes its lock twice.  Every test that takes the stack's completions also checks that each owner's
+whose stack takes its lock twice, on a clock the test sets: such a test feeds frames and runs the timers itself,
+through `network_stack_test_access`.  Every test that takes the stack's completions also checks that each owner's
 published state matches its status.

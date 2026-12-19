@@ -120,7 +120,7 @@ namespace minimaltcpip
         classification decided(disposition::DISPATCH, counts);
 
         decided.reply_if_unclaimed_ = if_unclaimed;
-        decided.key_ = dispatch_key::for_udp(datagram.destination_port(), binding);
+        decided.key_ = dispatch_key::for_udp(datagram.destination_port(), interface_set::only(binding));
         decided.parsed_.ip_ = packet;
         decided.parsed_.udp_ = datagram;
 
@@ -132,7 +132,7 @@ namespace minimaltcpip
     {
         classification decided(disposition::DISPATCH, counts);
 
-        decided.key_ = dispatch_key::for_echo(echo_reply.identifier(), binding);
+        decided.key_ = dispatch_key::for_echo(echo_reply.identifier(), interface_set::only(binding));
         decided.parsed_.ip_ = packet;
         decided.parsed_.icmp_ = echo_reply;
 
@@ -147,7 +147,7 @@ namespace minimaltcpip
         decided.reply_if_unclaimed_ = if_unclaimed;
         decided.key_ = dispatch_key::for_tcp({.local_ = {.ip_address_ = packet.destination(), .port_ = segment.destination_port()},
                                               .remote_ = {.ip_address_ = packet.source(), .port_ = segment.source_port()}},
-                                             binding);
+                                             interface_set::only(binding));
         decided.parsed_.ip_ = packet;
         decided.parsed_.tcp_ = segment;
 
@@ -323,12 +323,12 @@ namespace minimaltcpip
 
         if (quote->protocol() == ipv4_header::PROTOCOL_UDP)
         {
-            return classification::dispatch_error(counts, dispatch_key::for_udp(quote->source_port(), context.binding_), packet, error, *quote);
+            return classification::dispatch_error(counts, dispatch_key::for_udp(quote->source_port(), interface_set::only(context.binding_)), packet, error, *quote);
         }
 
         if (quote->echo_request())
         {
-            return classification::dispatch_error(counts, dispatch_key::for_echo(quote->identifier(), context.binding_), packet, error, *quote);
+            return classification::dispatch_error(counts, dispatch_key::for_echo(quote->identifier(), interface_set::only(context.binding_)), packet, error, *quote);
         }
 
         if (quote->protocol() == ipv4_header::PROTOCOL_TCP)
@@ -336,7 +336,7 @@ namespace minimaltcpip
             const tcp_endpoints connection = {.local_ = {.ip_address_ = quote->source(), .port_ = quote->tcp_source_port()},
                                               .remote_ = {.ip_address_ = quote->destination(), .port_ = quote->tcp_destination_port()}};
 
-            return classification::dispatch_error(counts, dispatch_key::for_tcp(connection, context.binding_), packet, error, *quote);
+            return classification::dispatch_error(counts, dispatch_key::for_tcp(connection, interface_set::only(context.binding_)), packet, error, *quote);
         }
 
         return classification::drop(counts);

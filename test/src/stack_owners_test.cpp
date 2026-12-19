@@ -51,7 +51,7 @@ namespace
 
         bool PortFree(udp_port port)
         {
-            return stack.open_udp(port).has_value();
+            return stack.interfaces().open_udp(port).has_value();
         }
 
         uint32_t Owners()
@@ -64,7 +64,7 @@ namespace
     TEST(StackOwnerTests, ASocketClosesWhenDestroyed)
     {
         {
-            const udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+            const udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
 
             CHECK_FALSE(PortFree(udp_port(5000)));
             CHECK_EQUAL(1, Owners());
@@ -76,7 +76,7 @@ namespace
 
     TEST(StackOwnerTests, ASocketClosesOnce)
     {
-        udp_socket first = Started(stack.open_udp(udp_port(5000)));
+        udp_socket first = Started(stack.interfaces().open_udp(udp_port(5000)));
 
         first.close();
         CHECK_TRUE(first.id() == control_block_id());
@@ -85,7 +85,7 @@ namespace
 
         //  Closing it again leaves alone the socket that took its port and its slot.
 
-        const udp_socket second = Started(stack.open_udp(udp_port(5000)));
+        const udp_socket second = Started(stack.interfaces().open_udp(udp_port(5000)));
 
         first.close();
         CHECK_FALSE(PortFree(udp_port(5000)));
@@ -94,7 +94,7 @@ namespace
 
     TEST(StackOwnerTests, AMovedSocketIsClosedOnlyByItsNewOwner)
     {
-        udp_socket first = Started(stack.open_udp(udp_port(5000)));
+        udp_socket first = Started(stack.interfaces().open_udp(udp_port(5000)));
         const control_block_id id = first.id();
         udp_socket second = minstd::move(first);
 
@@ -111,8 +111,8 @@ namespace
 
     TEST(StackOwnerTests, AssigningASocketClosesTheOneItHeld)
     {
-        udp_socket kept = Started(stack.open_udp(udp_port(5000)));
-        udp_socket moved = Started(stack.open_udp(udp_port(5001)));
+        udp_socket kept = Started(stack.interfaces().open_udp(udp_port(5000)));
+        udp_socket moved = Started(stack.interfaces().open_udp(udp_port(5001)));
 
         kept = minstd::move(moved);
 
@@ -129,15 +129,15 @@ namespace
     {
         network_stack::create_result other_owner = create_test_stack(test_key(100));
         network_stack &other = **other_owner;
-        udp_socket here = Started(stack.open_udp(udp_port(5000)));
-        const udp_socket there = Started(other.open_udp(udp_port(5000)));
+        udp_socket here = Started(stack.interfaces().open_udp(udp_port(5000)));
+        const udp_socket there = Started(other.interfaces().open_udp(udp_port(5000)));
 
         CHECK_TRUE(here.id() == there.id());
 
         here.close();
 
         CHECK_TRUE(PortFree(udp_port(5000)));
-        CHECK_FALSE(other.open_udp(udp_port(5000)).has_value());
+        CHECK_FALSE(other.interfaces().open_udp(udp_port(5000)).has_value());
         CHECK_EQUAL(1, network_stack_test_access::owners(other));
     }
 
@@ -146,21 +146,21 @@ namespace
     TEST(StackOwnerTests, ALookupClosesWhenDestroyedAndOnce)
     {
         {
-            const lookup resolving = Started(stack.start_lookup("a..b", At(0)));
+            const lookup resolving = Started(at(At(0), stack.interfaces()).start_lookup("a..b"));
 
             CHECK_EQUAL(1, Owners());
         }
 
         CHECK_EQUAL(0, Owners());
 
-        lookup first = Started(stack.start_lookup("a..b", At(0)));
+        lookup first = Started(at(At(0), stack.interfaces()).start_lookup("a..b"));
 
         first.close();
         CHECK_TRUE(first.id() == control_block_id());
         CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(first.status().state_));
         CHECK_FALSE(first.status().address_.has_value());
 
-        const lookup second = Started(stack.start_lookup("localhost", At(0)));
+        const lookup second = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
 
         first.close();
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(second.status().state_));
@@ -169,7 +169,7 @@ namespace
 
     TEST(StackOwnerTests, AMovedLookupIsClosedOnlyByItsNewOwner)
     {
-        lookup first = Started(stack.start_lookup("localhost", At(0)));
+        lookup first = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
         lookup second = minstd::move(first);
 
         first.close();
@@ -180,7 +180,7 @@ namespace
 
         //  Assigning closes the one it held.
 
-        lookup other = Started(stack.start_lookup("a..b", At(0)));
+        lookup other = Started(at(At(0), stack.interfaces()).start_lookup("a..b"));
 
         second = minstd::move(other);
         CHECK_EQUAL(static_cast<int>(LookupState::BAD_NAME), static_cast<int>(second.status().state_));
@@ -194,7 +194,7 @@ namespace
         test_platform &platform = shared_test_platform();
         const test_platform before = platform;
 
-        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
+        lookup resolved = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
 
         CHECK_EQUAL(1, resolved.completions());
         CHECK_EQUAL(before.wakes_[resolved.signal_index()] + 1, platform.wakes_[resolved.signal_index()]);
@@ -215,13 +215,13 @@ namespace
 
         for (uint32_t i = 0; i < SOCKETS; i++)
         {
-            sockets[i].emplace(Started(stack.open_udp(udp_port(static_cast<uint16_t>(5000 + i)))));
+            sockets[i].emplace(Started(stack.interfaces().open_udp(udp_port(static_cast<uint16_t>(5000 + i)))));
             indexes[i] = sockets[i]->signal_index();
         }
 
         for (uint32_t i = 0; i < LOOKUPS; i++)
         {
-            lookups[i].emplace(Started(stack.start_lookup("localhost", At(0))));
+            lookups[i].emplace(Started(at(At(0), stack.interfaces()).start_lookup("localhost")));
             indexes[SOCKETS + i] = lookups[i]->signal_index();
         }
 
@@ -238,8 +238,8 @@ namespace
 
     TEST(StackOwnerTests, ALookupsStateReadsWithoutTheLockAsItsStatusDoes)
     {
-        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
-        const lookup refused = Started(stack.start_lookup("a..b", At(0)));
+        lookup resolved = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
+        const lookup refused = Started(at(At(0), stack.interfaces()).start_lookup("a..b"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(resolved.state()));
         CHECK_EQUAL(static_cast<int>(LookupState::BAD_NAME), static_cast<int>(refused.state()));
@@ -255,7 +255,7 @@ namespace
 
     TEST(StackOwnerTests, AClosedOwnerHasNoCompletionsOrEvents)
     {
-        lookup resolved = Started(stack.start_lookup("localhost", At(0)));
+        lookup resolved = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
 
         resolved.close();
 
@@ -265,7 +265,7 @@ namespace
 
     TEST(StackOwnerTests, AMovedOwnerKeepsItsSignals)
     {
-        lookup first = Started(stack.start_lookup("localhost", At(0)));
+        lookup first = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
         const uint32_t index = first.signal_index();
         lookup second = minstd::move(first);
 
@@ -284,13 +284,13 @@ namespace
 
         {
             network_stack::create_result tidy = create_test_stack(test_key(50));
-            const udp_socket closed = Started((*tidy)->open_udp(udp_port(5000)));
+            const udp_socket closed = Started((*tidy)->interfaces().open_udp(udp_port(5000)));
         }
 
         CHECK_EQUAL(0, failures_reported);
 
         network_stack::create_result doomed = create_test_stack(test_key(60));
-        udp_socket open = Started((*doomed)->open_udp(udp_port(5000)));
+        udp_socket open = Started((*doomed)->interfaces().open_udp(udp_port(5000)));
 
         network_stack_test_access::abandon(open);
 
@@ -318,14 +318,14 @@ namespace
         };
 
         {
-            udp_socket socket = Started(stack.open_udp(udp_port(5000)));
+            udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
             took_lock(1);
 
-            (void)socket.send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view(), At(0));
+            (void)at(At(0), socket).send({.ip_address_ = ipv4_address::loopback(), .port_ = udp_port(7)}, byte_view());
             took_lock(1);
 
-            stack.poll(At(0));
-            (void)stack.next_deadline();
+            poll(stack, At(0));
+            (void)next_deadline(stack);
             took_lock(2);
 
             (void)stack.completions();

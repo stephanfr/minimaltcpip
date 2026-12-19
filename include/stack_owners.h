@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <result>
@@ -18,6 +19,7 @@
 #include "icmp_echo.h"
 #include "interface_configuration.h"
 #include "net_bytes.h"
+#include "network_stack_limits.h"
 #include "port_number.h"
 #include "stack_platform.h"
 #include "stack_time.h"
@@ -172,13 +174,13 @@ namespace minimaltcpip
         uint32_t                                                          signal_index_ = 0;
     };
 
-    //  An open UDP port, from network_stack::open_udp().
+    //  An open UDP port, from interface_group::open_udp().
     //
-    //      network_stack::open_udp_result opened = stack.open_udp(udp_port());
+    //      network_stack::open_udp_result opened = stack.interfaces().open_udp(udp_port());
     //
     //      if (opened)
     //      {
-    //          (void)opened->send({.ip_address_ = server, .port_ = udp_port(7)}, payload, now);
+    //          (void)opened->send({.ip_address_ = server, .port_ = udp_port(7)}, payload);
     //      }
 
     class [[nodiscard]] udp_socket : public control_block_owner
@@ -202,15 +204,13 @@ namespace minimaltcpip
         //      drop one this socket sent earlier to the same hop.  NOT_SENT when the interface refused it.
 
         send_result                         send( const udp_endpoint        &destination,
-                                                  byte_view                 payload,
-                                                  stack_time                now );
+                                                  byte_view                 payload );
 
         //  To the request's source, from the address it was sent to, out of the interface it came in on, whatever the
         //      routes say.  NO_ROUTE once that interface is detached or has lost that address, or has no way to the source.
 
         send_result                         reply( const received_datagram  &request,
-                                                   byte_view                payload,
-                                                   stack_time               now );
+                                                   byte_view                payload );
 
         //  Neither takes the stack's lock, so one task may receive while the network task runs.  A socket has at most
         //      one receiving task, and neither call may race close().
@@ -236,10 +236,10 @@ namespace minimaltcpip
         udp_port                            port_;
     };
 
-    //  A TCP connection, from network_stack::connect_tcp() or tcp_listener::accept().  Closing it hands it to the stack,
+    //  A TCP connection, from interface_group::connect_tcp() or tcp_listener::accept().  Closing it hands it to the stack,
     //      which sends what is queued and a FIN, or a RST if something received was never read, and finishes alone.
     //
-    //      network_stack::connect_tcp_result opened = stack.connect_tcp({.ip_address_ = server, .port_ = tcp_port(80)}, {}, now);
+    //      network_stack::connect_tcp_result opened = stack.interfaces().connect_tcp({.ip_address_ = server, .port_ = tcp_port(80)}, {});
     //
     //      if (opened)
     //      {
@@ -262,7 +262,7 @@ namespace minimaltcpip
 
         //  How much of 'data' it queued, which may be less than all, or FULL.  Either way, SENDABLE comes once there is
         //      room again, or shutdown() means there never will be, and SETTLED instead if the connection ends.  The
-        //      network task sends it at its next poll().
+        //      network task sends it next time it runs.
 
         send_result                         send( byte_view         data ) noexcept;
 
@@ -276,11 +276,11 @@ namespace minimaltcpip
         //  A FIN after what is queued: this end sends no more, and can still read.  In SYN-SENT, before the peer has
         //      answered, it ends the connection instead: SETTLED.
 
-        shutdown_result                     shutdown( stack_time        now );
+        shutdown_result                     shutdown();
 
         //  Ends it at once, with a RST if the peer expects more from it: SETTLED, as another task may be waiting on it.
 
-        void                                abort( stack_time        now );
+        void                                abort();
 
         //  A closed state once it is closed.
 
@@ -303,7 +303,7 @@ namespace minimaltcpip
         }
     };
 
-    //  A TCP port listened on, from network_stack::listen_tcp().  Its ACCEPTABLE completion means a connection has
+    //  A TCP port listened on, from interface_group::listen_tcp().  Its ACCEPTABLE completion means a connection has
     //      finished its handshake.  Closing it resets the connections it hasn't handed out.
 
     class [[nodiscard]] tcp_listener : public control_block_owner
@@ -337,7 +337,7 @@ namespace minimaltcpip
         tcp_port                            port_;
     };
 
-    //  A name being resolved, from network_stack::start_lookup().  It settles by itself, and keeps what it found until
+    //  A name being resolved, from interface_group::start_lookup().  It settles by itself, and keeps what it found until
     //      it is closed.  Once its SETTLED completion comes:
     //
     //      const minstd::optional<ipv4_address> address = started->status().address_;      //  empty unless RESOLVED
@@ -368,7 +368,7 @@ namespace minimaltcpip
         }
     };
 
-    //  An echo request, from network_stack::start_echo(), and what came of it, kept until it is closed.
+    //  An echo request, from interface_group::start_echo(), and what came of it, kept until it is closed.
 
     class [[nodiscard]] echo : public control_block_owner
     {
@@ -420,12 +420,11 @@ namespace minimaltcpip
         //  A static address, in place of what it had, with an empty ARP cache.  The address is used only once ARP finds
         //      no other host on it (RFC 5227), up to address_claim::MAX_CHECK_TIME later; address_status() tells when.
 
-        configure_result                    configure( const interface_configuration        &configuration,
-                                                       stack_time                           now );
+        configure_result                    configure( const interface_configuration        &configuration );
 
         //  Drops what it had and starts its DHCP client; the configuration follows the lease.
 
-        start_dhcp_result                   start_dhcp( stack_time        now );
+        start_dhcp_result                   start_dhcp();
 
         //  The configuration in use.
 
@@ -448,7 +447,7 @@ namespace minimaltcpip
         //      and isn't sent when there is no lease, no route to the server, the link is down, or ARP never answers.
         //      Until then the interface reads as before.
 
-        begin_release_result                begin_release( stack_time        now );
+        begin_release_result                begin_release();
 
     private:
         friend class network_stack;
@@ -457,5 +456,32 @@ namespace minimaltcpip
             : control_block_owner(stack, id)
         {
         }
+    };
+    //  An attached interface in an interface_group, optionally pinned to one of its addresses: a pinned member is used
+    //      only while its interface has that address in use.
+
+    struct group_member
+    {
+        group_member( const attached_interface &interface ) noexcept
+            : interface_(interface.id())
+        {
+        }
+
+        group_member( const attached_interface &interface, ipv4_address address ) noexcept
+            : interface_(interface.id()),
+              address_(address)
+        {
+        }
+
+        control_block_id                    interface_;
+        minstd::optional<ipv4_address>      address_;
+    };
+
+    //  The members of an interface_group, in order, or every attached interface.
+
+    struct group_members
+    {
+        bool                                                                         every_ = true;
+        minstd::array<minstd::optional<group_member>, network_stack_limits::MAX_NETWORK_INTERFACES>   members_;
     };
 } // namespace minimaltcpip

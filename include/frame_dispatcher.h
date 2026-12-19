@@ -14,6 +14,7 @@
 
 #include "control_block.h"
 #include "ethernet.h"
+#include "interface_set.h"
 #include "ipv4.h"
 #include "network_stack_limits.h"
 #include "port_number.h"
@@ -29,30 +30,30 @@ namespace minimaltcpip
         uint16_t                        ethertype_ = 0;
         uint8_t                         protocol_ = 0;
         uint16_t                        local_ = 0;             //  UDP or TCP port, or ICMP echo identifier
-        minstd::optional<uint32_t>      binding_;               //  empty: any interface
+        interface_set                   interfaces_ = interface_set::every();       //  a received packet's: only its own
         minstd::optional<tcp_endpoints> connection_;            //  a TCP connection's, or a received segment's
 
-        static dispatch_key for_udp( udp_port port, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
+        static dispatch_key for_udp( udp_port port, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port.value(), .binding_ = binding};
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port.value(), .interfaces_ = interfaces};
         }
 
-        static dispatch_key for_echo( uint16_t identifier, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
+        static dispatch_key for_echo( uint16_t identifier, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_ICMP, .local_ = identifier, .binding_ = binding};
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_ICMP, .local_ = identifier, .interfaces_ = interfaces};
         }
 
-        static dispatch_key for_tcp_listener( tcp_port port ) noexcept
+        static dispatch_key for_tcp_listener( tcp_port port, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_TCP, .local_ = port.value()};
+            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_TCP, .local_ = port.value(), .interfaces_ = interfaces};
         }
 
-        static dispatch_key for_tcp( const tcp_endpoints &connection, const minstd::optional<uint32_t> &binding = minstd::nullopt ) noexcept
+        static dispatch_key for_tcp( const tcp_endpoints &connection, interface_set interfaces = interface_set::every() ) noexcept
         {
             return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4,
                     .protocol_ = ipv4_header::PROTOCOL_TCP,
                     .local_ = connection.local_.port_.value(),
-                    .binding_ = binding,
+                    .interfaces_ = interfaces,
                     .connection_ = connection};
         }
 
@@ -90,8 +91,9 @@ namespace minimaltcpip
         static minstd::string_view to_string( bind_result_code code ) noexcept;
 
         //  A default-constructed owner reserves the key for good.  IN_USE for the same local value on an interface it is
-        //      already bound on, except that a key for one interface may be bound over one reserved for any, and wins.  A
-        //      connection's key clashes only with the same connection's, so a listener and its connections share a port.
+        //      already bound on, except that a key for some interfaces may be bound over one reserved for every one, and
+        //      wins.  A connection's key clashes only with the same connection's, so a listener and its connections share a
+        //      port.
 
         bind_result     bind( const dispatch_key &key, control_block_id owner );
 
@@ -99,12 +101,16 @@ namespace minimaltcpip
 
         void            unbind( control_block_id owner );
 
-        //  key.binding_ is the packet's interface: the entry for the segment's connection, else one for that interface,
-        //      else one for any.
+        //  A detached interface, taken out of every key that names it.  A key for every interface keeps it, for the next.
+
+        void            forget_interface( uint32_t index );
+
+        //  key.interfaces_ is the packet's interface: the entry for the segment's connection, else the one for the fewest
+        //      interfaces that holds it.
 
         find_result     find( const dispatch_key &key ) const;
 
-        //  Whether bind() would refuse the key for any interface.  Ignores key.binding_.
+        //  Whether the local value is bound on any of the key's interfaces.
 
         bool            in_use( const dispatch_key &key ) const;
 

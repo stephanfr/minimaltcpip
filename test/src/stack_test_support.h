@@ -14,6 +14,7 @@
 #include "__memory_resource/malloc_free_wrapper_memory_resource.h"
 
 #include "control_block.h"
+#include "interface_group.h"
 #include "network_stack.h"
 #include "network_stack_test_access.h"
 #include "test_platform.h"
@@ -68,16 +69,75 @@ namespace minimaltcpip
         return create_test_stack(key, shared_test_platform());
     }
 
+    //  The network task's calls, for a test that feeds frames itself: run_once() without the interface or the sleep.
+    //      Given a time, the test clock is set to it first.
+
+    inline network_stack::attach_result attach( network_stack &stack, network_interface &device )
+    {
+        return stack.attach(device);
+    }
+
+    inline network_stack::attach_result attach( network_stack &stack, link_device &device )
+    {
+        return network_stack_test_access::attach(stack, device);
+    }
+
+    inline void input( network_stack &stack, link_device &device, const ethernet_frame &frame )
+    {
+        network_stack_test_access::input(stack, device, frame);
+    }
+
+    inline void input( network_stack &stack, link_device &device, const ethernet_frame &frame, stack_time now )
+    {
+        test_clock() = now;
+        network_stack_test_access::input(stack, device, frame);
+    }
+
+    inline void poll( network_stack &stack )
+    {
+        network_stack_test_access::poll(stack);
+    }
+
+    inline void poll( network_stack &stack, stack_time now )
+    {
+        test_clock() = now;
+        network_stack_test_access::poll(stack);
+    }
+
+    inline stack_time next_deadline( network_stack &stack )
+    {
+        return network_stack_test_access::next_deadline(stack);
+    }
+
     //  'device' attached and given a static address, or its DHCP client started; fails the test if either fails.  A
     //      network_interface is attached as one, for run_once() to read.
 
     template <typename DEVICE>
-    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration, stack_time now )
+    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration )
     {
-        network_stack::attach_result attached = stack.attach(device);
+        network_stack::attach_result attached = attach(stack, device);
 
         CHECK_TRUE(attached.has_value());
-        CHECK_TRUE(attached->configure(configuration, now).has_value());
+        CHECK_TRUE(attached->configure(configuration).has_value());
+
+        return minstd::move(*attached);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_static( network_stack &stack, DEVICE &device, const interface_configuration &configuration, stack_time now )
+    {
+        test_clock() = now;
+
+        return attach_static(stack, device, configuration);
+    }
+
+    template <typename DEVICE>
+    attached_interface attach_dhcp( network_stack &stack, DEVICE &device )
+    {
+        network_stack::attach_result attached = attach(stack, device);
+
+        CHECK_TRUE(attached.has_value());
+        CHECK_TRUE(attached->start_dhcp().has_value());
 
         return minstd::move(*attached);
     }
@@ -85,12 +145,9 @@ namespace minimaltcpip
     template <typename DEVICE>
     attached_interface attach_dhcp( network_stack &stack, DEVICE &device, stack_time now )
     {
-        network_stack::attach_result attached = stack.attach(device);
+        test_clock() = now;
 
-        CHECK_TRUE(attached.has_value());
-        CHECK_TRUE(attached->start_dhcp(now).has_value());
-
-        return minstd::move(*attached);
+        return attach_dhcp(stack, device);
     }
 
     using counter_values = minstd::array<uint64_t, stack_statistics::SIZE>;

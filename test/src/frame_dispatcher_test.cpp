@@ -49,18 +49,18 @@ namespace
 
     TEST(FrameDispatcherTests, KeysNameTheirProtocolLocalValueAndInterface)
     {
-        const dispatch_key udp = dispatch_key::for_udp(PORT, 2U);
+        const dispatch_key udp = dispatch_key::for_udp(PORT, interface_set::only(2));
         const dispatch_key echo = dispatch_key::for_echo(PORT.value());
 
         CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, udp.ethertype_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_UDP, udp.protocol_);
         CHECK_EQUAL(PORT.value(), udp.local_);
-        CHECK_EQUAL(2, *udp.binding_);
+        CHECK_TRUE(udp.interfaces_ == interface_set::only(2));
         CHECK_EQUAL(ipv4_header::PROTOCOL_ICMP, echo.protocol_);
-        CHECK_FALSE(echo.binding_.has_value());
+        CHECK_TRUE(echo.interfaces_.is_every());
 
-        CHECK_TRUE(udp == dispatch_key::for_udp(PORT, 2U));
-        CHECK_FALSE(udp == dispatch_key::for_udp(PORT, 1U));
+        CHECK_TRUE(udp == dispatch_key::for_udp(PORT, interface_set::only(2)));
+        CHECK_FALSE(udp == dispatch_key::for_udp(PORT, interface_set::only(1)));
         CHECK_FALSE(udp == dispatch_key::for_udp(PORT));
         CHECK_FALSE(echo == dispatch_key::for_udp(PORT));
     }
@@ -70,40 +70,80 @@ namespace
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT), SOCKET);
 
         CheckOwner(SOCKET, dispatch_key::for_udp(PORT));
-        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 0U));
-        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 3U));
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(0)));
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(3)));
 
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(udp_port(PORT.value() + 1), 0U)).has_value());
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_echo(PORT.value(), 0U)).has_value());
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(0))).has_value());
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_echo(PORT.value(), interface_set::only(0))).has_value());
     }
 
     TEST(FrameDispatcherTests, AKeyForOneInterfaceIsFoundOnlyOnIt)
     {
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, 1U), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(1)), SOCKET);
 
-        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 1U));
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT, 0U)).has_value());
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT)).has_value());
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(1)));
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT, interface_set::only(0))).has_value());
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT, interface_set())).has_value());
+    }
+
+    TEST(FrameDispatcherTests, KeysOnDisjointInterfacesShareALocalValue)
+    {
+        const interface_set first_two = interface_set::only(0).with(1);
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80), first_two), SOCKET);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_tcp_listener(tcp_port(80), interface_set::only(1).with(2)), LOOKUP);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80), interface_set::only(2).with(3)), LOOKUP);
+
+        CheckOwner(SOCKET, dispatch_key::for_tcp_listener(tcp_port(80), interface_set::only(0)));
+        CheckOwner(SOCKET, dispatch_key::for_tcp_listener(tcp_port(80), interface_set::only(1)));
+        CheckOwner(LOOKUP, dispatch_key::for_tcp_listener(tcp_port(80), interface_set::only(3)));
+    }
+
+    TEST(FrameDispatcherTests, TheKeyForTheFewestInterfacesWins)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT), control_block_id());
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0).with(1)), SOCKET);
+
+        CheckOwner(SOCKET, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)));
+        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, interface_set::only(2)));
+    }
+
+    TEST(FrameDispatcherTests, ADetachedInterfaceLeavesEveryKeyButOnesForAll)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(0).with(1)), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1)), LOOKUP);
+
+        dispatcher.forget_interface(1);
+
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(0)));
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(PORT, interface_set::only(1))).has_value());
+        CheckOwner(LOOKUP, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(1)));
+
+        //  Another key may then take the place on that interface.
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(1)), BINDING);
+        CHECK_EQUAL(3, dispatcher.size());
     }
 
     TEST(FrameDispatcherTests, OverlappingKeysAreInUse)
     {
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT), SOCKET);
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT), LOOKUP);
-        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT, 1U), LOOKUP);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(PORT, interface_set::only(1)), LOOKUP);
 
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U), SOCKET);
-        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(1)), SOCKET);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(1)), LOOKUP);
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(udp_port(PORT.value() + 1)), LOOKUP);
 
         //  Another interface, or another protocol, doesn't overlap.
 
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), 2U), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(2)), LOOKUP);
         CheckBind(BindCode::SUCCESS, dispatch_key::for_echo(PORT.value()), LOOKUP);
 
-        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, 1U));
-        CheckOwner(SOCKET, dispatch_key::for_udp(udp_port(PORT.value() + 1), 1U));
-        CheckOwner(LOOKUP, dispatch_key::for_udp(udp_port(PORT.value() + 1), 2U));
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(1)));
+        CheckOwner(SOCKET, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(1)));
+        CheckOwner(LOOKUP, dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(2)));
         CHECK_EQUAL(4, dispatcher.size());
     }
 
@@ -111,14 +151,14 @@ namespace
     {
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT), control_block_id());
         CheckBind(BindCode::IN_USE, dispatch_key::for_udp(RESERVED_PORT), SOCKET);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, 1U), BINDING);
-        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(RESERVED_PORT, 1U), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)), BINDING);
+        CheckBind(BindCode::IN_USE, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)), SOCKET);
 
-        CheckOwner(BINDING, dispatch_key::for_udp(RESERVED_PORT, 1U));
-        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, 0U));
+        CheckOwner(BINDING, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)));
+        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0)));
 
         dispatcher.unbind(BINDING);
-        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, 1U));
+        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)));
     }
 
     TEST(FrameDispatcherTests, AnInterfacesKeyWinsWhicheverEntryComesFirst)
@@ -128,10 +168,10 @@ namespace
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT), SOCKET);
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT), control_block_id());
         dispatcher.unbind(SOCKET);
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, 1U), BINDING);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)), BINDING);
 
-        CheckOwner(BINDING, dispatch_key::for_udp(RESERVED_PORT, 1U));
-        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, 0U));
+        CheckOwner(BINDING, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(1)));
+        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0)));
     }
 
     TEST(FrameDispatcherTests, UnbindRemovesEveryKeyOfThatOwnerAndNoOther)
@@ -167,16 +207,17 @@ namespace
         CHECK_EQUAL(1, dispatcher.size());
     }
 
-    TEST(FrameDispatcherTests, InUseMatchesWhatBindWouldRefuseForAnyInterface)
+    TEST(FrameDispatcherTests, InUseMatchesWhatBindWouldRefuseOnTheKeysInterfaces)
     {
         CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(PORT)));
 
         CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT), control_block_id());
-        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, 1U), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(1)), SOCKET);
 
         CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(RESERVED_PORT)));
         CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(PORT)));
-        CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(PORT, 2U)));
+        CHECK_TRUE(dispatcher.in_use(dispatch_key::for_udp(PORT, interface_set::only(1).with(2))));
+        CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(PORT, interface_set::only(2))));
         CHECK_FALSE(dispatcher.in_use(dispatch_key::for_echo(PORT.value())));
         CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(udp_port(PORT.value() + 1))));
 
@@ -203,17 +244,17 @@ namespace
 
     TEST(FrameDispatcherTests, TcpKeysNameAConnectionOrAListenersPort)
     {
-        const dispatch_key connection = dispatch_key::for_tcp(CONNECTION, 1U);
+        const dispatch_key connection = dispatch_key::for_tcp(CONNECTION, interface_set::only(1));
         const dispatch_key listener = dispatch_key::for_tcp_listener(tcp_port(80));
 
         CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, connection.ethertype_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, connection.protocol_);
         CHECK_EQUAL(80, connection.local_);
-        CHECK_EQUAL(1, *connection.binding_);
+        CHECK_TRUE(connection.interfaces_ == interface_set::only(1));
         CHECK_TRUE(*connection.connection_ == CONNECTION);
         CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, listener.protocol_);
         CHECK_EQUAL(80, listener.local_);
-        CHECK_FALSE(listener.binding_.has_value());
+        CHECK_TRUE(listener.interfaces_.is_every());
         CHECK_FALSE(listener.connection_.has_value());
 
         CHECK_FALSE(dispatch_key::for_tcp(CONNECTION) == dispatch_key::for_tcp(OTHER_CONNECTION));
@@ -229,15 +270,15 @@ namespace
         CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
         CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(OTHER_CONNECTION), BINDING);
 
-        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, 0U));
-        CheckOwner(BINDING, dispatch_key::for_tcp(OTHER_CONNECTION, 0U));
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
+        CheckOwner(BINDING, dispatch_key::for_tcp(OTHER_CONNECTION, interface_set::only(0)));
 
         dispatcher.unbind(BINDING);
-        CheckOwner(LOOKUP, dispatch_key::for_tcp(OTHER_CONNECTION, 0U));
+        CheckOwner(LOOKUP, dispatch_key::for_tcp(OTHER_CONNECTION, interface_set::only(0)));
 
         dispatcher.unbind(LOOKUP);
-        CHECK_FALSE(dispatcher.find(dispatch_key::for_tcp(OTHER_CONNECTION, 0U)).has_value());
-        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, 0U));
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_tcp(OTHER_CONNECTION, interface_set::only(0))).has_value());
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
     }
 
     TEST(FrameDispatcherTests, AListenerSharesItsPortWithConnectionsButNotWithAnotherListener)

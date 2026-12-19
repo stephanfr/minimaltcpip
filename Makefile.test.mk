@@ -46,12 +46,14 @@ compile-checks:
 		$(MINIMALSTDLIB_DIR)/test/compile_checks/run_compile_checks.sh $$file $(CC) $(INCLUDE_DIRS) $(CPP_FLAGS) -Werror=unused-result || exit 1; \
 	done
 
-#  The README's TCP examples, which must be the code its tests run.
+#  The README's examples, which must be the code its tests run.
 
 .PHONY: readme-check
 
 readme-check:
-	@python3 tools/check_readme.py README.md test/src/network_stack_tcp_test.cpp
+	@python3 tools/check_readme.py README.md \
+		--examples test/src/readme_examples_test.cpp "Starting a stack" "Completions" "Interface groups" "Lookups, sockets and echoes" \
+		--examples test/src/network_stack_tcp_test.cpp "TCP"
 
 #  The library again, built with each test/<config>/minimaltcpip_config.h, and the tests that check what its limits do.
 

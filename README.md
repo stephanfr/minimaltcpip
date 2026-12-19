@@ -27,8 +27,9 @@ The library is C++20 with no exceptions, no RTTI and no standard library: `minim
 - `make native` builds `lib/x64/libminimaltcpip.a` for the host (`lib/arm64` on an Arm host).
 
 Put `include` on the include path, and include only `minimaltcpip.h`.  Everything is in namespace `minimaltcpip`, and
-`network_stack` is where to start.  Headers that `minimaltcpip.h` doesn't include are internal.  `network_stack.h`
-needs some of them for its data members, so their names are visible too, but only the library may use them.
+`network_stack` is where to start.  The examples below are written as if after `using namespace minimaltcpip;`.  Headers
+that `minimaltcpip.h` doesn't include are internal.  `network_stack.h` needs some of them for its data members, so their
+names are visible too, but only the library may use them.
 
 Every fallible call returns a result from minimalstdlib's `<result>`, marked `[[nodiscard]]`, with a code enum whose
 first value is `SUCCESS`.  Reading a failed result's value calls the hook set with `minstd::set_failure_hook()` and
@@ -39,12 +40,12 @@ then fails, so test the result first.  `network_stack::to_string()` names the st
 **Any task may call it.**  The stack takes its own lock, from the `stack_platform` given to `create()`, for each call
 that needs it, and lets go before it returns, so no caller ever holds it.  The same goes for every owner it gave out
 (`attached_interface`, `udp_socket`, `lookup`, `echo`, `tcp_connection`, `tcp_listener`).  Some calls never take it,
-and are safe from any task or core: the stack's `completions()`, `interface_progress_of()`, `count()` and `statistics()`,
-and an
-owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of an `echo` or `lookup`, and the
-`progress()` of a `tcp_connection` or `attached_interface`.  A `tcp_connection`'s `send()` and `receive()` don't either, for one
-task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a `udp_socket`'s `receive()` and
-`take_error()`, for one task receiving: see [A UDP client](#a-udp-client).
+and are safe from any task or core: the stack's `completions()`, `interface_progress_of()`, `count()` and
+`statistics()`, and an owner's `completions()`, `take_events()` and `signal_index()`, the `state()` of an `echo` or
+`lookup`, and the `progress()` of a `tcp_connection` or `attached_interface`.  A `tcp_connection`'s `send()` and
+`receive()` don't either, for one task sending and one receiving: see [Without the lock](#without-the-lock).  Nor do a
+`udp_socket`'s `receive()` and `take_error()`, for one task receiving: see [A UDP client](#a-udp-client).  An
+interrupt calls nothing that takes the lock, and the network task never waits on an owner, which only it can complete.
 
 **The time is the platform's.**  The stack reads the `stack_platform`'s monotonic clock, in milliseconds, under its
 lock, so no call is given the time.  A wait's deadline is a `stack_time` counted from `stack.now()`, and intervals are
@@ -53,11 +54,10 @@ lock, so no call is given the time.  A wait's deadline is a `stack_time` counted
 **Memory is allocated once.**  `create()` takes two allocations from a `memory_resource`, and nothing after that: the
 stack, 70 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
 16 KB receive buffer for each of its eight connections.  Their sizes are `create()`'s, so one build can give a board
-with little memory small ones and another large ones: `create(resource, key, platform, {.send_ = 65536, .receive_ =
-65536})`.  A
-size no connection could use, a send buffer of 0 or a receive buffer under twice `MAX_TCP_READ`, is refused,
-`BAD_BUFFER_SIZES`.  The resource and the platform must outlive the stack.  Everything else is fixed: see
-[Limits](#limits).
+with little memory small ones and another large ones:
+`create(resource, key, platform, {.send_ = 65536, .receive_ = 65536})`.  A size no connection could use, a send buffer
+of 0 or a receive buffer under twice `MAX_TCP_READ`, is refused, `BAD_BUFFER_SIZES`.  The resource and the platform
+must outlive the stack.  Everything else is fixed: see [Limits](#limits).
 
 **Owners close themselves.**  The stack's `attach()`, an [interface group](#interface-groups)'s `open_udp()`,
 `start_lookup()`, `start_echo()`, `connect_tcp()` and `listen_tcp()`, and a listener's `accept()` each return a
@@ -85,10 +85,6 @@ transaction ids, ephemeral ports.  Use a secure source, and new bytes at every s
 zeros, as from a source that failed.
 
 ```cpp
-#include <minimaltcpip.h>
-
-using namespace minimaltcpip;
-
 const stack_key::parse_result key = stack_key::from_bytes(random.view());        //  'random': 32 secure bytes
 
 if (!key)
@@ -177,45 +173,26 @@ while nobody sleeps is kept for the next `sleep()`.  No timeout is longer than a
 twice, and calls `wait()`, `wake_all()` and `ring()` without it.  `test/src/pthread_platform.h` is one over POSIX
 threads.  The atomics the stack's lock-free calls use are 32-bit, so any target with 32-bit atomics will do.
 
-```cpp
-for (;;) { stack.run_once(); }                     //  the network task
-
-network_stack::start_lookup_result started = stack.interfaces().start_lookup("example.com");      //  any task
-
-if (started)
-{
-    lookup &name = *started;
-
-    if (name.wait_until(stack.now() + milliseconds(5000), [&]() { return name.state() != lookup_state::WAITING; }))
-    {
-        const lookup_status status = name.status();
-    }
-}
-```
-
-`run_once()` reads each attached interface, runs the timers, then sleeps until the next is due, an interface has
-frames, or `IDLE_WAKE` passes.  It lets go of the lock after every `LOCKED_FRAMES` frames, so no task waits long
-behind it.  Any call, as it lets go of the lock, wakes the tasks waiting on the owners it completed something for, and
-rings the network task if it left the stack something due sooner than the task meant to look.
-
-An owner's `wait_until()` calls its check until it returns true, sleeping on the owner between tries, and returns false
-once the deadline passes.  The check runs without the lock, so it may call anything: a lookup's `state()`, a
-connection's `send()` and `receive()` or a socket's `receive()`, which take no lock, or a `status()`, which does.  A
-task waiting for a lookup, an echo, a datagram, or a connection to open, close, take more or give more need never take
-the lock until it is done.  `wait()` sleeps until something completes for the owner and takes the events, as
-`take_events()` does.  The stack's `wait_any()` wakes on any owner's completion, for a task waiting on several, or on an
-interface watched by id.
-
 ## The network loop
 
-`run_once()` is the network task's loop body, and the only way frames and time reach the stack.  It takes frames from
-each attached `network_interface`'s `receive()`: a driver whose frames arrive elsewhere, in an interrupt or a ring,
-queues them there and tells its activity listener, which rings the network task.
+One task runs the stack:
 
-For each frame it answers ARP and pings, reassembles fragments, and hands what is for a socket, a lookup, an echo or a
-DHCP client to it, or to a TCP connection or listener.  Then it runs every timer: ARP retries and expiry, datagrams
-held for ARP, address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's
-retransmissions, delayed ACKs, window probes and TIME-WAIT.
+```cpp
+for (;;) { stack.run_once(); }
+```
+
+`run_once()` is the only way frames and time reach the stack.  It reads each attached interface, runs the timers, then
+sleeps until the next is due, an interface has frames, or `IDLE_WAKE` passes.  It lets go of the lock after every
+`LOCKED_FRAMES` frames, so no task waits long behind it.  Any call, as it lets go of the lock, wakes the tasks waiting
+on the owners it completed something for, and rings the network task if it left the stack something due sooner than
+the task meant to look.
+
+It takes frames from each attached `network_interface`'s `receive()`: a driver whose frames arrive elsewhere, in an
+interrupt or a ring, queues them there and tells its activity listener, which rings the network task.  For each frame
+it answers ARP and pings, reassembles fragments, and hands what is for a socket, a lookup, an echo or a DHCP client to
+it, or to a TCP connection or listener.  Then it runs every timer: ARP retries and expiry, datagrams held for ARP,
+address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's retransmissions,
+delayed ACKs, window probes and TIME-WAIT.
 
 ## Completions
 
@@ -235,31 +212,34 @@ completion for one owner, signalled to it as one of these:
 
 There are three ways to hear of them.
 
-**Wait on the owner.**  An owner's `wait()` sleeps until something completes for it and takes the events, and its
-`wait_until()` sleeps until a check holds.  Each owner has a count of its own, `completions()`, and a platform queue,
-at its `signal_index()`, so a completion wakes only the tasks waiting on that owner:
+**Wait on the owner.**  An owner's `wait()` sleeps until something completes for it and takes the events, as
+`take_events()` does.  Each owner has a count of its own, `completions()`, and a platform queue, at its
+`signal_index()`, so a completion wakes only the tasks waiting on that owner:
 
 ```cpp
 const completion_events events = name.wait(stack.now() + milliseconds(5000));   //  empty at the deadline
 
 if (events.contains(completion_event::SETTLED))
 {
-    const lookup_status status = name.status();
+    report(name.status());
 }
 ```
 
-Another owner of the same slot can move the count, so a waiter may wake for nothing; `wait_until()` checks again.
-
-The status to look at can need no lock either.  The stack publishes the `state()` of an `echo` or `lookup`, the
-`progress()` of a `tcp_connection`, its state and ending, and of an `attached_interface`, before it signals the change, so a check
-that reads it never misses one:
+Another owner of the same slot can move the count, so a waiter may wake for nothing.  `wait_until()` instead calls a
+check until it returns true, sleeping on the owner between tries, and is false once the deadline passes.  The check
+runs without the lock, so it may call anything: a lookup's `state()`, a connection's `send()` and `receive()` or a
+socket's `receive()`, which take no lock, or a `status()`, which does.  The stack publishes the `state()` of an `echo`
+or `lookup`, the `progress()` of a `tcp_connection`, its state and ending, and of an `attached_interface`, before it
+signals the change, so a check that reads it never misses one, and a task waiting for a lookup, an echo, a datagram,
+or a connection to open, close, take more or give more never takes the lock until it is done:
 
 ```cpp
 const bool settled = name.wait_until(deadline, [&]() { return name.state() != lookup_state::WAITING; });
 ```
 
-**Wait on the count.**  The stack's `completions()` advances with every completion.  `wait_any()` sleeps on it, for a
-task waiting on several owners, though every completion wakes every such waiter.
+**Wait on the count.**  The stack's `completions()` advances with every completion.  Its `wait_any()` calls a check as
+`wait_until()` does, sleeping on the count, for a task waiting on several owners or on an interface watched by id.
+Every completion wakes every such waiter.
 
 **Poll.**  A program that never waits reads each owner's `take_events()` after each pass of the loop.
 
@@ -274,10 +254,12 @@ network_stack::group_result wired = stack.group({*eth0});
 network_stack::group_result wired_first = stack.group({*eth0, *wlan0});
 network_stack::group_result from_50 = stack.group({{*eth0, ipv4_address(192, 168, 1, 50)}});
 
-if (wired)
+if (!wired)
 {
-    network_stack::open_udp_result opened = wired->open_udp(udp_port(5000));
+    return;                                                                      //  DETACHED
 }
+
+network_stack::open_udp_result opened = wired->open_udp(udp_port(5000));
 ```
 
 What sends picks one member that is up and has its address in use: the one whose subnet holds the destination, the
@@ -316,9 +298,9 @@ if (started)
 }
 ```
 
-A lookup asks the DNS server of the first member of its group that is up and has one.  It ends by itself, `TIMED_OUT` after
-`dns_lookup::ATTEMPTS` queries.  `localhost`, a cached answer, a bad name and having no server settle it at once, and
-`localhost` is always `127.0.0.1`.
+A lookup asks the DNS server of the first member of its group that is up and has one.  It ends by itself, `TIMED_OUT`
+after `dns_lookup::ATTEMPTS` queries.  `localhost`, a cached answer, a bad name and having no server settle it at once,
+and `localhost` is always `127.0.0.1`.
 
 ### A UDP client
 
@@ -349,6 +331,11 @@ if (opened)
     //  ... and after ERROR_REPORTED:
 
     const udp_socket::error_result error = socket.take_error();
+
+    if (error)
+    {
+        warn(error->reporter_, error->type_, error->code_);
+    }
 }
 ```
 
@@ -394,7 +381,7 @@ if (pinged)
 
     //  ... after its SETTLED completion:
 
-    const echo_status status = ping.status();       //  REPLIED, UNREACHABLE, TIMED_OUT, ...: and when it was answered
+    report(ping.status());                          //  REPLIED, UNREACHABLE, TIMED_OUT, ...: and when it was answered
 
     ping.close();
 }
@@ -473,11 +460,11 @@ while (sent < data.length())
 }
 ```
 
-`send()` copies what fits into the connection's send buffer, 16 KB by default, and says how much, so it may take less than all.
-When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`, and `SETTLED` instead if
-the connection ends.  It is `CLOSING` after `shutdown()`, and `CLOSED` once the connection has ended.  The network task
-sends what is queued the next time it runs.  It waits for a full segment while data is unacknowledged, unless
-`no_delay_` is set, and paces what it sends by the peer's window and the congestion window.
+`send()` copies what fits into the connection's send buffer, 16 KB by default, and says how much, so it may take less
+than all.  When none fits it is `FULL`, and `SENDABLE` follows once there is room, or at a `shutdown()`, and `SETTLED`
+instead if the connection ends.  It is `CLOSING` after `shutdown()`, and `CLOSED` once the connection has ended.  The
+network task sends what is queued the next time it runs.  It waits for a full segment while data is unacknowledged,
+unless `no_delay_` is set, and paces what it sends by the peer's window and the congestion window.
 
 ### Receiving
 
@@ -528,9 +515,9 @@ connection.close();
 hands the connection to the stack, which finishes the close alone: it sends what is queued and the FIN, waits for them
 to be acknowledged, and, if this end finished first, keeps the connection in TIME-WAIT for 120 s.  Data that arrives
 after the owner has gone is lost, so the peer gets a RST, as it does if something received was never read.  It gets one
-too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect()` was given another.  `abort()`
-ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that may be
-waiting on it, as it is after a `shutdown()` in SYN-SENT, before the peer has answered, which ends it too.
+too if it keeps its window closed and takes nothing more for R2, 100 s unless `connect_tcp()` was given another.
+`abort()` ends the connection at once, with a RST if the peer expects more.  It is then `SETTLED`, for another task that
+may be waiting on it, as it is after a `shutdown()` in SYN-SENT, before the peer has answered, which ends it too.
 
 ### Errors
 
@@ -652,8 +639,8 @@ be tested by itself too.
 
 Each owner holds a `control_block_id`: a kind, a slot and a generation, so an old id never reaches the slot's next
 owner.  The control block in the slot (`icmp_echo`, `dns_lookup`, `udp_socket_block`, `tcp_connection_block`, or an
-interface's DHCP client and address claim) meets the `control_block` concept in `include/control_block.h`.  It never calls
-the stack back: each call returns a `step`, with the counters to add to and anything that completed, and the stack
+interface's DHCP client and address claim) meets the `control_block` concept in `include/control_block.h`.  It never
+calls the stack back: each call returns a `step`, with the counters to add to and anything that completed, and the stack
 signals that to the block's owner.
 
 A UDP socket is a `udp_socket_block`: a `ring_queue` of datagrams and a `latest_value` for its latest error, each
@@ -668,16 +655,17 @@ finishes.  One in TIME-WAIT moves to the `tcp_time_wait_table`, which keeps only
 ## Testing
 
 `make test` runs the tests on the host, `make asan` runs them with the address and undefined-behavior sanitizers, and
-`make tsan` with the thread sanitizer.  All three also run the compile checks in `test/compile_checks`, which prove
-that misuse, such as an ignored result or a port past 65535, doesn't compile, and check that the TCP examples above are
-the code `test/src/network_stack_tcp_test.cpp` runs.  Among the tests, two stacks pass a megabyte each way over a link that
-drops, duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them,
-for 100,000 rounds.  A stream over a simulated 100 ms link, with 256 KB buffers, checks how fast it goes and how fast
-losses are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a stack over POSIX
-threads (`pthread_platform`), with a network thread, a feeder, readers receiving on their sockets without the lock, and
-a task opening lookups and waiting for them.  Two stacks linked by their interfaces pass 400 KB each way, a writer and a
-reader at each end without the lock, and the byte and datagram rings and the triple buffer are raced on
-their own.  `make tsan` checks those races too.  Elsewhere the stack runs on `test_platform`, which fails a test
-whose stack takes its lock twice, on a clock the test sets: such a test feeds frames and runs the timers itself,
-through `network_stack_test_access`.  Every test that takes the stack's completions also checks that each owner's
-published state matches its status.
+`make tsan` with the thread sanitizer.  All three also run the compile checks in `test/compile_checks`, which prove that
+misuse, such as an ignored result or a port past 65535, doesn't compile, and check that the examples above, all but the
+platform, the loop and the limits, are the code `test/src/readme_examples_test.cpp` and
+`test/src/network_stack_tcp_test.cpp` run.  Among the tests, two stacks pass a megabyte each way over a link that drops,
+duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them, for
+100,000 rounds.  A stream over a simulated 100 ms link, with 256 KB buffers, checks how fast it goes and how fast losses
+are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a stack over POSIX threads
+(`pthread_platform`), with a network thread, a feeder, readers receiving on their sockets without the lock, and a task
+opening lookups and waiting for them.  Two stacks linked by their interfaces pass 400 KB each way, a writer and a reader
+at each end without the lock, and the byte and datagram rings and the triple buffer are raced on their own.  `make tsan`
+checks those races too.  Elsewhere the stack runs on `test_platform`, which fails a test whose stack takes its lock
+twice, on a clock the test sets: such a test feeds frames and runs the timers itself, through
+`network_stack_test_access`.  Every test that takes the stack's completions also checks that each owner's published
+state matches its status.

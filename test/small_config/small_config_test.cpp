@@ -4,7 +4,9 @@
 
 #include "cpputest_support.h"
 
+#include "neighbour_cache.h"
 #include "network_stack.h"
+#include "router_list.h"
 #include "stack_test_support.h"
 
 #include <optional>
@@ -26,6 +28,12 @@ namespace
     {
         CHECK_EQUAL(2U, network_stack_test_access::MAX_UDP_SOCKETS);
         CHECK_EQUAL(1U, network_stack::MAX_BINDINGS);
+        CHECK_EQUAL(2U, ipv6_configuration().addresses_.size());
+        CHECK_EQUAL(4U, neighbour_cache::ENTRIES);
+        CHECK_EQUAL(1U, neighbour_cache::OTHERS_ENTRIES);
+        CHECK_EQUAL(1U, router_list::ROUTERS);
+        CHECK_EQUAL(2U, router_list::PREFIXES);
+        CHECK_EQUAL(1U, router_list::DNS_SERVERS);
         CHECK_EQUAL(4096U, network_stack_limits::TCP_SEND_BUFFER);
         CHECK_EQUAL(4096U, network_stack_limits::TCP_RECEIVE_BUFFER);
         CHECK_EQUAL(1024U, network_stack_limits::MAX_TCP_READ);

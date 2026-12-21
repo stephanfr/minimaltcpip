@@ -24,9 +24,12 @@ namespace
     const stack_time START = stack_time(milliseconds(5000));
     const stack_time ENDS = START + tcp_time_wait_table::DURATION;
 
+    constexpr uint32_t LINK = 1;
+    constexpr uint32_t OTHER_LINK = 2;
+
     //  RCV.NXT is 1000.
 
-    const tcp_time_wait_entry ENTRY = {.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS};
+    const tcp_time_wait_entry ENTRY = {.link_ = LINK, .endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS};
 
     //  A segment from the peer, built into a datagram and parsed back out of it.
 
@@ -45,7 +48,7 @@ namespace
         }
 
     private:
-        ipv4_datagram datagram_;
+        ip_datagram datagram_;
         tcp_segment segment_;
     };
 
@@ -68,7 +71,7 @@ namespace
         {
             const Arriving arriving(From(sequence, control), payload);
 
-            return table.input(CONNECTION, arriving.segment(), now);
+            return table.input(LINK, CONNECTION, arriving.segment(), now);
         }
 
         void CheckAnswer(Answer expected, Answer answer)
@@ -86,30 +89,49 @@ namespace
         table.add(ENTRY);
 
         CHECK_EQUAL(1U, table.size());
-        CHECK_TRUE(table.find(CONNECTION).has_value());
-        CHECK_EQUAL(7000U, table.find(CONNECTION)->snd_nxt_.value());
-        CHECK_EQUAL(1000U, table.find(CONNECTION)->rcv_nxt_.value());
-        CHECK_FALSE(table.find(OTHER_CONNECTION).has_value());
+        CHECK_TRUE(table.find(LINK, CONNECTION).has_value());
+        CHECK_EQUAL(7000U, table.find(LINK, CONNECTION)->snd_nxt_.value());
+        CHECK_EQUAL(1000U, table.find(LINK, CONNECTION)->rcv_nxt_.value());
+        CHECK_FALSE(table.find(LINK, OTHER_CONNECTION).has_value());
         CHECK_TRUE(table.next_deadline() == ENDS);
 
         table.poll(ENDS - milliseconds(1));
-        CHECK_TRUE(table.find(CONNECTION).has_value());
+        CHECK_TRUE(table.find(LINK, CONNECTION).has_value());
 
         table.poll(ENDS);
-        CHECK_FALSE(table.find(CONNECTION).has_value());
+        CHECK_FALSE(table.find(LINK, CONNECTION).has_value());
         CHECK_EQUAL(0U, table.size());
         CHECK_TRUE(table.next_deadline() == NO_DEADLINE);
+    }
+
+    TEST(TcpTimeWaitTableTests, TheSameAddressesOnAnotherLinkAreAnotherConnection)
+    {
+        const Arriving reset(From(2000, {.rst_ = true}));
+
+        table.add(ENTRY);
+        CHECK_FALSE(table.find(OTHER_LINK, CONNECTION).has_value());
+
+        table.add({.link_ = OTHER_LINK, .endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(8000), .rcv_nxt_ = tcp_sequence(2000), .expires_ = ENDS});
+        CHECK_EQUAL(2U, table.size());
+        CHECK_EQUAL(7000U, table.find(LINK, CONNECTION)->snd_nxt_.value());
+        CHECK_EQUAL(8000U, table.find(OTHER_LINK, CONNECTION)->snd_nxt_.value());
+
+        CheckAnswer(Answer::NOTHING, table.input(OTHER_LINK, CONNECTION, reset.segment(), START));
+        CHECK_FALSE(table.find(OTHER_LINK, CONNECTION).has_value());
+
+        table.remove(OTHER_LINK, CONNECTION);
+        CHECK_TRUE(table.find(LINK, CONNECTION).has_value());
     }
 
     TEST(TcpTimeWaitTableTests, AConnectionAddedAgainReplacesItsEntry)
     {
         table.add(ENTRY);
-        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(1), .rcv_nxt_ = tcp_sequence(2), .expires_ = ENDS + milliseconds(1)});
-        table.add({.endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(8000), .rcv_nxt_ = tcp_sequence(2000), .expires_ = ENDS + milliseconds(5)});
+        table.add({.link_ = LINK, .endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(1), .rcv_nxt_ = tcp_sequence(2), .expires_ = ENDS + milliseconds(1)});
+        table.add({.link_ = LINK, .endpoints_ = CONNECTION, .snd_nxt_ = tcp_sequence(8000), .rcv_nxt_ = tcp_sequence(2000), .expires_ = ENDS + milliseconds(5)});
 
         CHECK_EQUAL(2U, table.size());
-        CHECK_EQUAL(8000U, table.find(CONNECTION)->snd_nxt_.value());
-        CHECK_EQUAL(2000U, table.find(CONNECTION)->rcv_nxt_.value());
+        CHECK_EQUAL(8000U, table.find(LINK, CONNECTION)->snd_nxt_.value());
+        CHECK_EQUAL(2000U, table.find(LINK, CONNECTION)->rcv_nxt_.value());
         CHECK_TRUE(table.next_deadline() == ENDS + milliseconds(1));
     }
 
@@ -125,7 +147,7 @@ namespace
 
         for (uint32_t i = 0; i < tcp_time_wait_table::ENTRIES; i++)
         {
-            table.add({.endpoints_ = endpoints(i), .snd_nxt_ = tcp_sequence(i), .rcv_nxt_ = tcp_sequence(i), .expires_ = ends(i)});
+            table.add({.link_ = LINK, .endpoints_ = endpoints(i), .snd_nxt_ = tcp_sequence(i), .rcv_nxt_ = tcp_sequence(i), .expires_ = ends(i)});
             soonest = (ends(i) < ends(soonest)) ? i : soonest;
         }
 
@@ -135,11 +157,11 @@ namespace
         table.add(ENTRY);
 
         CHECK_EQUAL(tcp_time_wait_table::ENTRIES, table.size());
-        CHECK_TRUE(table.find(CONNECTION).has_value());
+        CHECK_TRUE(table.find(LINK, CONNECTION).has_value());
 
         for (uint32_t i = 0; i < tcp_time_wait_table::ENTRIES; i++)
         {
-            CHECK_EQUAL(i != soonest, table.find(endpoints(i)).has_value());
+            CHECK_EQUAL(i != soonest, table.find(LINK, endpoints(i)).has_value());
         }
     }
 
@@ -150,7 +172,7 @@ namespace
         const stack_time later = START + milliseconds(30000);
 
         CheckAnswer(Answer::ACKNOWLEDGE, Input(999, {.ack_ = true, .fin_ = true}, byte_view(), later));
-        CHECK_TRUE(table.find(CONNECTION)->expires_ == later + tcp_time_wait_table::DURATION);
+        CHECK_TRUE(table.find(LINK, CONNECTION)->expires_ == later + tcp_time_wait_table::DURATION);
         CHECK_TRUE(table.next_deadline() == later + tcp_time_wait_table::DURATION);
     }
 
@@ -166,7 +188,7 @@ namespace
         CheckAnswer(Answer::ACKNOWLEDGE, Input(5000, {.ack_ = true, .syn_ = true}));
         CheckAnswer(Answer::NOTHING, Input(1000, {.ack_ = true}));
 
-        CHECK_TRUE(table.find(CONNECTION)->expires_ == ENDS);
+        CHECK_TRUE(table.find(LINK, CONNECTION)->expires_ == ENDS);
     }
 
     TEST(TcpTimeWaitTableTests, OnlyAResetAtRcvNxtEndsTheEntry)
@@ -175,10 +197,10 @@ namespace
 
         CheckAnswer(Answer::NOTHING, Input(1001, {.rst_ = true}));
         CheckAnswer(Answer::NOTHING, Input(999, {.ack_ = true, .rst_ = true}));
-        CHECK_TRUE(table.find(CONNECTION).has_value());
+        CHECK_TRUE(table.find(LINK, CONNECTION).has_value());
 
         CheckAnswer(Answer::NOTHING, Input(1000, {.rst_ = true}));
-        CHECK_FALSE(table.find(CONNECTION).has_value());
+        CHECK_FALSE(table.find(LINK, CONNECTION).has_value());
     }
 
     TEST(TcpTimeWaitTableTests, ASynPastRcvNxtReopensTheConnection)
@@ -189,11 +211,11 @@ namespace
 
         //  What opens it needs the old sequence numbers, and then removes it.
 
-        CHECK_TRUE(table.find(CONNECTION)->snd_nxt_ == ENTRY.snd_nxt_);
-        table.remove(OTHER_CONNECTION);
+        CHECK_TRUE(table.find(LINK, CONNECTION)->snd_nxt_ == ENTRY.snd_nxt_);
+        table.remove(LINK, OTHER_CONNECTION);
         CHECK_EQUAL(1U, table.size());
-        table.remove(CONNECTION);
-        CHECK_FALSE(table.find(CONNECTION).has_value());
+        table.remove(LINK, CONNECTION);
+        CHECK_FALSE(table.find(LINK, CONNECTION).has_value());
         CHECK_EQUAL(0U, table.size());
     }
 
@@ -201,9 +223,9 @@ namespace
     {
         const Arriving fin(From(1000, {.ack_ = true, .fin_ = true}));
 
-        table.add({.endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS});
+        table.add({.link_ = LINK, .endpoints_ = OTHER_CONNECTION, .snd_nxt_ = tcp_sequence(7000), .rcv_nxt_ = tcp_sequence(1000), .expires_ = ENDS});
 
-        CheckAnswer(Answer::NOTHING, table.input(CONNECTION, fin.segment(), START));
-        CHECK_TRUE(table.find(OTHER_CONNECTION)->expires_ == ENDS);
+        CheckAnswer(Answer::NOTHING, table.input(LINK, CONNECTION, fin.segment(), START));
+        CHECK_TRUE(table.find(LINK, OTHER_CONNECTION)->expires_ == ENDS);
     }
 } // namespace

@@ -9,9 +9,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <array>
 
 #include "arp_test_access.h"
+#include "output_fakes.h"
 #include "udp.h"
 
 namespace
@@ -20,7 +22,7 @@ namespace
 
     using Counter = stack_counters;
     using SendCode = ipv4_output::send_result_code;
-    using Destinations = ipv4_output::destinations;
+    using Destinations = ip_destinations;
 
     constexpr stack_time NOW = At(1000);
 
@@ -56,85 +58,6 @@ namespace
     constexpr control_block_id OWNER = {.kind_ = control_block_kind::ECHO, .slot_ = 1, .generation_ = 7};
     constexpr control_block_id OTHER_OWNER = {.kind_ = control_block_kind::UDP_SOCKET, .slot_ = 2, .generation_ = 9};
 
-    //  Records what is transmitted.  With the link down, it refuses every frame.
-
-    class RecordingInterface : public link_device
-    {
-    public:
-        static constexpr uint32_t CAPACITY = 32;
-
-        explicit RecordingInterface(const mac_address &address)
-            : address_(address)
-        {
-        }
-
-        mac_address address() const override
-        {
-            return address_;
-        }
-
-        minstd::optional<uint32_t> mtu() const override
-        {
-            return mtu_;
-        }
-
-        bool link_up() const override
-        {
-            return link_up_;
-        }
-
-        uint32_t link_ups() const override
-        {
-            return 1;
-        }
-
-        transmit_result transmit(const ethernet_frame &frame) override
-        {
-            if (!link_up_)
-            {
-                return minstd::unexpected(transmit_result_code::LINK_DOWN);
-            }
-
-            if (count_ == CAPACITY)
-            {
-                return minstd::unexpected(transmit_result_code::FULL);
-            }
-
-            frames_[count_++] = frame;
-
-            return {};
-        }
-
-        bool link_up_ = true;
-        minstd::optional<uint32_t> mtu_ = 1500;
-        minstd::array<ethernet_frame, CAPACITY> frames_;
-        uint32_t count_ = 0;
-
-    private:
-        mac_address address_;
-    };
-
-    class RecordingListener : public send_failure_listener
-    {
-    public:
-        static constexpr uint32_t CAPACITY = 8;
-
-        struct report
-        {
-            control_block_id owner_;
-            send_failure failure_ = send_failure::NOT_SENT;
-        };
-
-        void on_send_failed(control_block_id owner, send_failure failure) override
-        {
-            CHECK_TRUE(count_ < CAPACITY);
-            reports_[count_++] = {.owner_ = owner, .failure_ = failure};
-        }
-
-        minstd::array<report, CAPACITY> reports_;
-        uint32_t count_ = 0;
-    };
-
     //  Records each failure, and for the first sends one more datagram, from a new owner, to 'hop'.
 
     class ResendingListener : public send_failure_listener
@@ -159,7 +82,7 @@ namespace
                 resent_ = true;
 
                 ipv4_output &output = output_->get();
-                const ipv4_output::route_result way = output.route(hop_, Destinations::HOSTS_AND_BROADCASTS);
+                const ip_route_result way = output.route(hop_, Destinations::HOSTS_AND_BROADCASTS);
                 byte_buffer<8> payload;
 
                 payload.append_zeros(8);
@@ -190,7 +113,8 @@ namespace
         ipv4_links links;
         stack_statistics statistics;
         RecordingListener listener;
-        ipv4_output output{links, statistics, listener};
+        shared_output shared{statistics, listener};
+        ipv4_output output{links, shared};
 
         Ipv4OutputFixture()
         {
@@ -203,6 +127,11 @@ namespace
             return statistics.value(which);
         }
 
+        stack_time NextDeadline() const
+        {
+            return minstd::min(output.next_deadline(), shared.next_deadline());
+        }
+
         uint32_t Resolved(uint32_t link) const
         {
             uint32_t resolved = 0;
@@ -213,27 +142,27 @@ namespace
             return resolved;
         }
 
-        ipv4_output::route_result FindRoute(ipv4_address destination) const
+        ip_route_result FindRoute(ipv4_address destination) const
         {
             return output.route(destination, Destinations::HOSTS_AND_BROADCASTS);
         }
 
-        ipv4_output::route_entry Route(ipv4_address destination) const
+        ip_route Route(ipv4_address destination) const
         {
-            const ipv4_output::route_result way = FindRoute(destination);
+            const ip_route_result way = FindRoute(destination);
 
             CHECK_TRUE(way.has_value());
             return *way;
         }
 
-        void CheckRoute(const ipv4_output::route_result &way, uint32_t link, ipv4_address next_hop)
+        void CheckRoute(const ip_route_result &way, uint32_t link, ipv4_address next_hop)
         {
             CHECK_TRUE(way.has_value());
             CHECK_EQUAL(link, way->link());
             CHECK_TRUE(way->next_hop() == next_hop);
         }
 
-        ipv4_datagram Datagram(ipv4_address destination, size_t payload_length = 8)
+        ip_datagram Datagram(ipv4_address destination, size_t payload_length = 8)
         {
             byte_buffer<udp_datagram::MAX_PAYLOAD> payload;
 
@@ -457,10 +386,10 @@ namespace
     {
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
 
-        output.poll(NOW + route_cache::LIFETIME - 1ms);
+        shared.poll(NOW + route_cache::LIFETIME - 1ms);
         CheckRoute(FindRoute(REMOTE), NEAR, OTHER_GATEWAY);
 
-        output.poll(NOW + route_cache::LIFETIME);
+        shared.poll(NOW + route_cache::LIFETIME);
         CheckRoute(FindRoute(REMOTE), NEAR, NEAR_GATEWAY);
     }
 
@@ -539,8 +468,8 @@ namespace
     {
         Learn(NEAR_GATEWAY);
 
-        const ipv4_output::route_entry way = Route(REMOTE);
-        const ipv4_datagram datagram = Datagram(REMOTE, 1000);
+        const ip_route way = Route(REMOTE);
+        const ip_datagram datagram = Datagram(REMOTE, 1000);
         const uint32_t path_mtu = static_cast<uint32_t>(datagram.length()) - 1;
 
         CHECK_EQUAL(path_mtu, *output.learn_path_mtu(NEAR, REMOTE, {.next_hop_mtu_ = path_mtu, .refused_length_ = 1500}, NOW));
@@ -568,8 +497,8 @@ namespace
     {
         Learn(NEAR_PEER);
 
-        const ipv4_output::route_entry way = Route(NEAR_PEER);
-        const ipv4_datagram datagram = Datagram(NEAR_PEER, 100);
+        const ip_route way = Route(NEAR_PEER);
+        const ip_datagram datagram = Datagram(NEAR_PEER, 100);
 
         near_nic.mtu_ = static_cast<uint32_t>(datagram.length()) - 1;
         CHECK_TRUE(output.over_mtu(way, NEAR_PEER, datagram.length()));
@@ -640,7 +569,7 @@ namespace
 
         CheckSent(SendCode::SUCCESS, Send(NEAR_PEER));
 
-        for (uint32_t i = 1; i < ipv4_output::MAX_HELD_FRAMES; i++)
+        for (uint32_t i = 1; i < held_datagrams::MAX_HELD; i++)
         {
             CheckSent(SendCode::SUCCESS, Send(SILENT));
         }
@@ -665,11 +594,11 @@ namespace
         Learn(FIRST_NEWER);
         Learn(SILENT);
 
-        CHECK_EQUAL(ipv4_output::MAX_HELD_FRAMES, near_nic.count_);
+        CHECK_EQUAL(held_datagrams::MAX_HELD, near_nic.count_);
         CheckDatagram(near_nic.frames_[0], PEER_MAC, NEAR_PEER, 1);
-        CheckDatagram(near_nic.frames_[1], PEER_MAC, FIRST_NEWER, ipv4_output::MAX_HELD_FRAMES + 1);
-        CheckDatagram(near_nic.frames_[2], PEER_MAC, SILENT, ipv4_output::MAX_HELD_FRAMES);
-        CheckDatagram(near_nic.frames_[3], PEER_MAC, SILENT, ipv4_output::MAX_HELD_FRAMES + 2);
+        CheckDatagram(near_nic.frames_[1], PEER_MAC, FIRST_NEWER, held_datagrams::MAX_HELD + 1);
+        CheckDatagram(near_nic.frames_[2], PEER_MAC, SILENT, held_datagrams::MAX_HELD);
+        CheckDatagram(near_nic.frames_[3], PEER_MAC, SILENT, held_datagrams::MAX_HELD + 2);
     }
 
     TEST(Ipv4OutputHoldTests, EachHopKeepsItsLatestUntilThereAreMoreHopsThanPlaces)
@@ -677,32 +606,32 @@ namespace
         const auto hop = [](uint32_t index)
         { return ipv4_address(FIRST_NEWER.value() + index); };
 
-        for (uint32_t i = 0; i < ipv4_output::MAX_HELD_FRAMES; i++)
+        for (uint32_t i = 0; i < held_datagrams::MAX_HELD; i++)
         {
             CheckSent(SendCode::SUCCESS, Send(hop(i)));
         }
 
         //  A newer datagram takes the place of its own hop's, not of the oldest.
 
-        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES - 1)));
+        CheckSent(SendCode::SUCCESS, Send(hop(held_datagrams::MAX_HELD - 1)));
         near_nic.count_ = 0;
         Learn(hop(0));
         CHECK_EQUAL(1, near_nic.count_);
 
         //  The next one takes the place that left free.  One hop too many, and the oldest datagram goes.
 
-        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES)));
-        CheckSent(SendCode::SUCCESS, Send(hop(ipv4_output::MAX_HELD_FRAMES + 1)));
+        CheckSent(SendCode::SUCCESS, Send(hop(held_datagrams::MAX_HELD)));
+        CheckSent(SendCode::SUCCESS, Send(hop(held_datagrams::MAX_HELD + 1)));
         near_nic.count_ = 0;
         Learn(hop(1));
         CHECK_EQUAL(0, near_nic.count_);
-        Learn(hop(ipv4_output::MAX_HELD_FRAMES));
+        Learn(hop(held_datagrams::MAX_HELD));
         CHECK_EQUAL(1, near_nic.count_);
     }
 
     TEST(Ipv4OutputHoldTests, OnlyTheLatestReplyIsHeldAndApartFromOurOwn)
     {
-        for (uint32_t i = 0; i < ipv4_output::MAX_HELD_FRAMES; i++)
+        for (uint32_t i = 0; i < held_datagrams::MAX_HELD; i++)
         {
             CheckSent(SendCode::SUCCESS, Send(SILENT));
         }
@@ -719,10 +648,10 @@ namespace
 
         Learn(FIRST_NEWER);
         CHECK_EQUAL(1, near_nic.count_);
-        CheckDatagram(near_nic.frames_[0], PEER_MAC, FIRST_NEWER, ipv4_output::MAX_HELD_FRAMES + 2);
+        CheckDatagram(near_nic.frames_[0], PEER_MAC, FIRST_NEWER, held_datagrams::MAX_HELD + 2);
 
         Learn(SILENT);
-        CHECK_EQUAL(1 + ipv4_output::MAX_HELD_FRAMES, near_nic.count_);
+        CHECK_EQUAL(1 + held_datagrams::MAX_HELD, near_nic.count_);
     }
 
     //  The listener is told once the place is taken over, so what it sends takes another place, whose owner is told in
@@ -734,16 +663,17 @@ namespace
         { return ipv4_address(FIRST_NEWER.value() + index); };
         const auto owner = [](uint32_t index)
         { return control_block_id{.kind_ = control_block_kind::ECHO, .slot_ = index, .generation_ = 1}; };
-        constexpr uint32_t PLACES = ipv4_output::MAX_HELD_FRAMES;
+        constexpr uint32_t PLACES = held_datagrams::MAX_HELD;
 
         ResendingListener resender(hop(PLACES + 1));
-        ipv4_output resending{links, statistics, resender};
+        shared_output resending_shared{statistics, resender};
+        ipv4_output resending{links, resending_shared};
 
         resender.through(resending);
 
         const auto send = [&](uint32_t index)
         {
-            const ipv4_output::route_result way = resending.route(hop(index), Destinations::HOSTS_AND_BROADCASTS);
+            const ip_route_result way = resending.route(hop(index), Destinations::HOSTS_AND_BROADCASTS);
 
             CHECK_TRUE(way.has_value());
             CHECK_TRUE(resending.send(*way, Datagram(hop(index)), NOW, owner(index)).has_value());
@@ -887,19 +817,19 @@ namespace
         }
 
         CHECK_EQUAL(arp_cache_test_access::ENTRIES, Count(Counter::ARP_FAILURES));
-        CHECK_EQUAL(NOW + ipv4_output::HOLD_TIME, output.next_deadline());
+        CHECK_EQUAL(NOW + held_datagrams::HOLD_TIME, NextDeadline());
 
-        output.poll(NOW + ipv4_output::HOLD_TIME - 1ms);
+        shared.poll(NOW + held_datagrams::HOLD_TIME - 1ms);
         CHECK_EQUAL(0, listener.count_);
 
         //  Each expires by itself: a newer one to the same hop has its own time.
 
-        CheckSent(SendCode::SUCCESS, Send(SILENT, OTHER_OWNER, NOW + ipv4_output::HOLD_TIME - 1ms));
-        output.poll(NOW + ipv4_output::HOLD_TIME);
+        CheckSent(SendCode::SUCCESS, Send(SILENT, OTHER_OWNER, NOW + held_datagrams::HOLD_TIME - 1ms));
+        shared.poll(NOW + held_datagrams::HOLD_TIME);
         CHECK_EQUAL(1, listener.count_);
         CheckReported(0, OWNER, send_failure::UNRESOLVED);
 
-        output.poll(NOW + 2 * ipv4_output::HOLD_TIME - 1ms);
+        shared.poll(NOW + 2 * held_datagrams::HOLD_TIME - 1ms);
         CHECK_EQUAL(2, listener.count_);
         CheckReported(1, OTHER_OWNER, send_failure::UNRESOLVED);
     }
@@ -975,28 +905,28 @@ namespace
 
     TEST(Ipv4OutputDeadlineTests, TheNextDeadlineIsTheSoonestOfAll)
     {
-        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, NextDeadline());
 
         output.learn_route(NEAR, {.destination_ = REMOTE, .gateway_ = OTHER_GATEWAY}, NOW);
-        CHECK_EQUAL(NOW + route_cache::LIFETIME, output.next_deadline());
+        CHECK_EQUAL(NOW + route_cache::LIFETIME, NextDeadline());
 
         CHECK_TRUE(output.learn_path_mtu(NEAR, REMOTE, {.next_hop_mtu_ = 1000, .refused_length_ = 1500}, NOW - 5ms).has_value());
-        CHECK_EQUAL(NOW - 5ms + path_mtu_cache::LIFETIME, output.next_deadline());
+        CHECK_EQUAL(NOW - 5ms + path_mtu_cache::LIFETIME, NextDeadline());
 
         output.resolve_hop(Route(FAR_PEER), NOW + 10ms);
-        CHECK_EQUAL(NOW + 10ms + arp_cache::RETRY_INTERVAL, output.next_deadline());
+        CHECK_EQUAL(NOW + 10ms + arp_cache::RETRY_INTERVAL, NextDeadline());
 
         output.resolve_hop(Route(NEAR_PEER), NOW);
-        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, output.next_deadline());
+        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, NextDeadline());
     }
 
     TEST(Ipv4OutputDeadlineTests, AFreeLinksNeighboursAreNotADeadline)
     {
         output.resolve_hop(Route(FAR_PEER), NOW);
-        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, output.next_deadline());
+        CHECK_EQUAL(NOW + arp_cache::RETRY_INTERVAL, NextDeadline());
 
         links[FAR].device_.reset();
-        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, NextDeadline());
     }
 
     //  Link numbers
@@ -1035,7 +965,7 @@ namespace
         links[UNBOUND].device_ = minstd::reference_wrapper<link_device>(far_nic);
 
         CHECK_EQUAL(0U, Resolved(UNBOUND));
-        CHECK_EQUAL(NO_DEADLINE, output.next_deadline());
+        CHECK_EQUAL(NO_DEADLINE, NextDeadline());
     }
 
     TEST(Ipv4OutputLinkTests, ForgettingALinkPastTheTableChangesNothing)
@@ -1052,9 +982,9 @@ namespace
 
     TEST(Ipv4OutputLinkTests, ARouteToALinkUnboundSinceSendsNothing)
     {
-        const ipv4_output::route_entry known = Route(NEAR_PEER);
-        const ipv4_output::route_entry unknown = Route(SILENT);
-        const ipv4_output::route_entry another = Route(FIRST_NEWER);
+        const ip_route known = Route(NEAR_PEER);
+        const ip_route unknown = Route(SILENT);
+        const ip_route another = Route(FIRST_NEWER);
 
         Learn(NEAR_PEER);
         output.resolve_hop(unknown, NOW);
@@ -1077,7 +1007,7 @@ namespace
         //  Links of their own, outside the fixture, so that a read past them is one ASan sees.
 
         const ipv4_links own_links;
-        ipv4_output own_output{own_links, statistics, listener};
+        ipv4_output own_output{own_links, shared};
 
         CHECK_FALSE(own_output.broadcast_from(PAST_THE_TABLE).has_value());
         CHECK_FALSE(own_output.route_from(PAST_THE_TABLE, NEAR_PEER).has_value());

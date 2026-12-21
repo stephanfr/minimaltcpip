@@ -17,6 +17,9 @@ namespace
     const ipv4_address HOST(10, 0, 2, 15);
     const ipv4_address PEER(10, 0, 2, 2);
     const ipv4_endpoints HOST_TO_PEER = {.source_ = HOST, .destination_ = PEER};
+    const ipv6_address HOST6(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x15);
+    const ipv6_address PEER6(0x2001, 0xDB8, 1, 0, 0, 0, 0, 2);
+    const ip_endpoints HOST6_TO_PEER6 = {.source_ = HOST6, .destination_ = PEER6};
     const tcp_ports PORTS = {.source_ = tcp_port(49152), .destination_ = tcp_port(80)};
 
     stack_time At(int64_t milliseconds_since_start)
@@ -43,6 +46,19 @@ namespace
         CHECK_EQUAL(0x7420A974U, other_key.initial_sequence(HOST_TO_PEER, PORTS, At(0)).value());
     }
 
+    //  From the same implementation.  The key is the generator's next numbers, and three blocks take 16 bytes each as their
+    //      counter and nonce: the source, the destination, then the ports and zeros.  The first two give the next one's key.
+
+    TEST(TcpIsnGeneratorTests, MatchesAChainOfThreeBlocksForIpv6)
+    {
+        const tcp_isn_generator generator(test_key());
+        const tcp_isn_generator other_key(test_key(2));
+
+        CHECK_EQUAL(0xECF9DFE5U, generator.initial_sequence(HOST6_TO_PEER6, PORTS, At(0)).value());
+        CHECK_EQUAL(0xECFDB075U, generator.initial_sequence(HOST6_TO_PEER6, PORTS, At(1000)).value());
+        CHECK_EQUAL(0x2338CB3EU, other_key.initial_sequence(HOST6_TO_PEER6, PORTS, At(0)).value());
+    }
+
     TEST(TcpIsnGeneratorTests, TheSameKeyFourTupleAndTimeGiveTheSameNumber)
     {
         const tcp_isn_generator generator(test_key());
@@ -67,6 +83,25 @@ namespace
         CHECK_TRUE(generator.initial_sequence({.source_ = PEER, .destination_ = HOST},
                                               {.source_ = tcp_port(80), .destination_ = tcp_port(49152)}, At(0)) != base);
         CHECK_TRUE(tcp_isn_generator(test_key(2)).initial_sequence(HOST_TO_PEER, PORTS, At(0)) != base);
+    }
+
+    TEST(TcpIsnGeneratorTests, EachPartOfAnIpv6FourTupleChangesTheNumber)
+    {
+        const tcp_isn_generator generator(test_key());
+        const tcp_sequence base = generator.initial_sequence(HOST6_TO_PEER6, PORTS, At(0));
+
+        //  In an address's first bytes, which go into the counter, and in its last.
+
+        const ipv6_address other_network(0x2002, 0xDB8, 0, 0, 0, 0, 0, 0x15);
+        const ipv6_address other_host(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x16);
+
+        CHECK_TRUE(generator.initial_sequence({.source_ = other_network, .destination_ = PEER6}, PORTS, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence({.source_ = other_host, .destination_ = PEER6}, PORTS, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence({.source_ = HOST6, .destination_ = other_network}, PORTS, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence({.source_ = HOST6, .destination_ = other_host}, PORTS, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence({.source_ = PEER6, .destination_ = HOST6}, PORTS, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence(HOST6_TO_PEER6, {.source_ = tcp_port(49153), .destination_ = tcp_port(80)}, At(0)) != base);
+        CHECK_TRUE(generator.initial_sequence(HOST6_TO_PEER6, {.source_ = tcp_port(49152), .destination_ = tcp_port(81)}, At(0)) != base);
     }
 
     TEST(TcpIsnGeneratorTests, GrowsBy250AMillisecondAcrossTheWrap)

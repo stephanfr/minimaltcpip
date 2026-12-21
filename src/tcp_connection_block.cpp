@@ -12,7 +12,8 @@ namespace minimaltcpip
         : send_buffer_(buffers.send_),
           receive_buffer_(buffers.receive_.subregion(0, MAX_RECEIVE_BUFFER)),
           setup_(setup),
-          peer_segment_(minstd::min(setup.receive_mss_, DEFAULT_MSS)),
+          send_mss_(default_mss()),
+          peer_segment_(minstd::min(setup.receive_mss_, default_mss())),
           ssthresh_(largest_in_flight()),
           snd_una_(setup.initial_sequence_),
           snd_nxt_(setup.initial_sequence_),
@@ -867,20 +868,20 @@ namespace minimaltcpip
 
     step tcp_connection_block::on_icmp_error(const icmp_report &report)
     {
-        const bool unreachable = (report.type_ == icmp_message::DESTINATION_UNREACHABLE);
+        const bool not_served = (report.kind_ == icmp_error_kind::PROTOCOL_UNREACHABLE) || (report.kind_ == icmp_error_kind::PORT_UNREACHABLE);
 
-        if (unreachable && (report.code_ == icmp_message::CODE_FRAGMENTATION_NEEDED))
+        if (report.kind_ == icmp_error_kind::PACKET_TOO_BIG)
         {
             return {};
         }
 
-        if (unreachable && ((report.code_ == icmp_message::CODE_PROTOCOL_UNREACHABLE) || (report.code_ == icmp_message::CODE_PORT_UNREACHABLE)) &&
-            in_handshake())
+        if (not_served && in_handshake())
         {
             return end(tcp_ending::UNREACHABLE);
         }
 
-        error_ = tcp_error{.reason_ = tcp_error_reason::ICMP_ERROR, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_};
+        error_ = tcp_error{.reason_ = tcp_error_reason::ICMP_ERROR, .reporter_ = report.reporter_, .kind_ = report.kind_,
+                           .type_ = report.type_, .code_ = report.code_};
 
         return {.event_ = completion_event::ERROR_REPORTED};
     }
@@ -1203,9 +1204,9 @@ namespace minimaltcpip
         return end(tcp_ending::ADDRESS_LOST);
     }
 
-    tcp_time_wait_entry tcp_connection_block::time_wait_entry() const noexcept
+    tcp_time_wait_entry tcp_connection_block::time_wait_entry(uint32_t link) const noexcept
     {
-        return {.endpoints_ = endpoints(), .snd_nxt_ = snd_nxt_, .rcv_nxt_ = rcv_nxt_, .expires_ = time_wait_end_};
+        return {.link_ = link, .endpoints_ = endpoints(), .snd_nxt_ = snd_nxt_, .rcv_nxt_ = rcv_nxt_, .expires_ = time_wait_end_};
     }
 
     //  RFC 9293 3.10.7.4's table: some of it must lie in the window.  With the window closed, a segment at RCV.NXT is
@@ -1239,7 +1240,7 @@ namespace minimaltcpip
 
     void tcp_connection_block::learn_options(const tcp_segment &syn) noexcept
     {
-        const uint16_t offered = syn.mss().value_or(DEFAULT_MSS);
+        const uint16_t offered = syn.mss().value_or(default_mss());
         const uint16_t mss = minstd::max(offered, MIN_SEND_MSS);
 
         send_mss_ = minstd::min(mss, setup_.path_mss_);
@@ -1353,6 +1354,11 @@ namespace minimaltcpip
     {
         return {.local_ = {.ip_address_ = setup_.addresses_.source_, .port_ = setup_.ports_.source_},
                 .remote_ = {.ip_address_ = setup_.addresses_.destination_, .port_ = setup_.ports_.destination_}};
+    }
+
+    uint16_t tcp_connection_block::default_mss() const noexcept
+    {
+        return setup_.addresses_.source_.is_ipv6() ? DEFAULT_IPV6_MSS : DEFAULT_MSS;
     }
 
     bool tcp_connection_block::in_handshake() const noexcept

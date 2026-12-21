@@ -1,9 +1,9 @@
 # minimaltcpip
 
-A minimal IPv4 stack for bare-metal C++: Ethernet, ARP, IPv4 with reassembly, ICMP echo, UDP, TCP, a DHCP client per
-interface and a DNS resolver.  It depends on no operating system.  Its caller gives it memory, a random key, network
-interfaces and a `stack_platform`: the OS's mutex, wait queues and clock.  Any task may call it, and it takes its own
-lock.
+A minimal IPv4 and IPv6 stack for bare-metal C++: Ethernet, ARP, IPv4 and IPv6 with reassembly, Neighbour Discovery and
+SLAAC, ICMP echo, UDP, TCP, DHCP and DHCPv6 clients for each interface, and a DNS resolver.  It depends on no operating
+system.  Its caller gives it memory, a random key, network interfaces and a `stack_platform`: the OS's mutex, wait
+queues and clock.  Any task may call it, and it takes its own lock.
 
 - [Building](#building)
 - [The rules](#the-rules)
@@ -52,7 +52,7 @@ lock, so no call is given the time.  A wait's deadline is a `stack_time` counted
 `milliseconds`, so a time and an interval can't be swapped.
 
 **Memory is allocated once.**  `create()` takes two allocations from a `memory_resource`, and nothing after that: the
-stack, 70 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
+stack, 93 KB with the default [limits](#limits), and its TCP connections' buffers, by default a 16 KB send buffer and a
 16 KB receive buffer for each of its eight connections.  Their sizes are `create()`'s, so one build can give a board
 with little memory small ones and another large ones:
 `create(resource, key, platform, {.send_ = 65536, .receive_ = 65536})`.  A size no connection could use, a send buffer
@@ -68,7 +68,7 @@ before the stack.
 `attached_interface` is closed.  A `transmit()` is called with the stack's lock held, from any task.
 
 **Frames received are not kept.**  A frame an interface's `receive()` gives is let go once the stack has read it.  An
-`attached_interface`'s `neighbours()` is a copy of its ARP cache.
+`attached_interface`'s `neighbours()` is a copy of its ARP cache, and its `ipv6_neighbours()` of its neighbour cache.
 
 **What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
 socket's a reference to the datagram in its queue, so neither is copied to the task's stack.  Both are valid until the
@@ -80,8 +80,8 @@ task's stack.  The stack itself builds each frame it sends in its own memory.
 
 ## Starting a stack
 
-The key is 32 random bytes.  Everything the stack must keep hard to guess comes from it: DNS ids and ports, DHCP
-transaction ids, ephemeral ports.  Use a secure source, and new bytes at every start.  `from_bytes()` refuses all
+The key is 32 random bytes.  Everything the stack must keep hard to guess comes from it: DNS ids and ports, DHCP and
+DHCPv6 transaction ids, ephemeral ports.  Use a secure source, and new bytes at every start.  `from_bytes()` refuses all
 zeros, as from a source that failed.
 
 ```cpp
@@ -137,6 +137,48 @@ interface stays attached, with no address.  Closing the `attached_interface` ins
 and sends nothing.  A task that must wait for an interface another task may close can watch it by id, without the
 owner or the lock: `interface_progress_of(id)` reads detached once it is closed.
 
+IPv6 is off until `start_ipv6()`, and each family is started, changed and stopped without touching the other:
+
+```cpp
+(void)wlan0->start_ipv6({});                                                     //  link-local, then what routers say
+
+(void)eth0->start_ipv6({.address_ = *ipv6_address::from_prefix_string("2001:db8:1::50/64"),
+                        .gateway_ = *ipv6_address::from_string("fe80::1"),
+                        .dns_server_ = *ipv6_address::from_string("2001:db8:1::53")});
+```
+
+With no settings, an interface makes a link-local address, then follows what routers advertise: an address from each
+prefix that allows one (SLAAC, RFC 4862), and DHCPv6 (RFC 8415) when a router sets the managed flag, or only DNS
+servers from it when a router sets just the other-configuration flag.  A static address is used beside those, and a
+gateway beside the routers that advertise.  With `autoconfigure_ = false`, advertisements are ignored, so only what was
+given is used.  Each address is used only once Neighbour Discovery finds no other host has it, up to two seconds later,
+and `ADDRESS_CHANGED` comes each time one is made, comes into use or goes.  `start_ipv6()` is `MTU_TOO_SMALL` on a link
+that carries less than 1280 bytes, and `BAD_GATEWAY` for a gateway that is neither link-local nor in the static
+address's prefix.
+
+Addresses are made from a secret (RFC 7217), not from the MAC.  Give `identifier_secret_` the same bytes at every start,
+from something the board keeps, and an interface has the same addresses on a network after each start.  Without one
+they are new each time.  Whoever knows the secret can work them out.
+
+`ipv6()` says how far IPv6 reaches, and lists the addresses, where each came from and its state, the routers, the DNS
+server, the routers' flags and the DHCPv6 client's lease.  A router that sets the managed flag on a link where no lease
+comes means a DHCPv6 server that doesn't answer:
+
+```cpp
+const attached_interface::ipv6_status_result status = eth0->ipv6();
+
+if (status && (status->state_ == ipv6_state::GLOBAL))
+{
+    for (const ipv6_addresses::entry &address : status->addresses_)
+    {
+        show(address.prefix_, address.source_, address.state_);
+    }
+}
+```
+
+`stop_ipv6()` turns IPv6 off at once, sending a DHCPv6 RELEASE if there is a lease.  A link that comes up again starts
+IPv6 again by itself, and checks every address again.
+
 ## The platform
 
 `stack_platform`, in `stack_platform.h`, is what the stack needs from an OS: a mutex, wait queues, a doorbell for the
@@ -189,10 +231,12 @@ the task meant to look.
 
 It takes frames from each attached `network_interface`'s `receive()`: a driver whose frames arrive elsewhere, in an
 interrupt or a ring, queues them there and tells its activity listener, which rings the network task.  For each frame
-it answers ARP and pings, reassembles fragments, and hands what is for a socket, a lookup, an echo or a DHCP client to
-it, or to a TCP connection or listener.  Then it runs every timer: ARP retries and expiry, datagrams held for ARP,
-address checks, releases, DHCP and DNS retries, leases, the redirect and path MTU caches, and TCP's retransmissions,
-delayed ACKs, window probes and TIME-WAIT.
+it answers ARP, Neighbour Discovery and pings, learns from routers' advertisements, answers multicast listener queries,
+reassembles fragments, and hands what is for a socket, a lookup, an echo or a DHCP or DHCPv6 client to it, or to a TCP
+connection or listener.  Then it runs every timer: ARP and neighbour retries and expiry, datagrams held for either,
+address checks, router solicitations, routers' and prefixes' lifetimes, multicast listener reports, releases, DHCP,
+DHCPv6 and DNS retries, leases, the redirect and path MTU caches, and TCP's retransmissions, delayed ACKs, window probes
+and TIME-WAIT.
 
 ## Completions
 
@@ -204,7 +248,7 @@ completion for one owner, signalled to it as one of these:
 | `SETTLED` | a lookup or echo reached a final state, or a TCP connection ended |
 | `RECEIVED` | a socket has datagrams to read, or a TCP connection has bytes or the peer's FIN |
 | `ERROR_REPORTED` | an ICMP error about what a socket or connection sent, or a TCP segment sent `TCP_R1` times |
-| `ADDRESS_CHANGED` | an interface's address came into or went out of use |
+| `ADDRESS_CHANGED` | an interface's IPv4 address came into or went out of use, or an IPv6 address was made, came into use or went |
 | `RELEASED` | an interface's release was sent or given up, so it has no address, or it was closed |
 | `CONNECTED` | a TCP connection's handshake finished |
 | `SENDABLE` | after a `send()` found too little room, a TCP connection has more, or was shut down |
@@ -262,17 +306,22 @@ if (!wired)
 network_stack::open_udp_result opened = wired->open_udp(udp_port(5000));
 ```
 
-What sends picks one member that is up and has its address in use: the one whose subnet holds the destination, the
-most specific first and then in member order, else the first with a gateway.  A group selects; it doesn't spread
-traffic, and an open connection keeps the member it chose.  A lookup asks the DNS server of the first member that has
-one.  A socket or a listener receives only what comes in on its members, so sockets on groups with no member in common
-can share a port.
+What sends picks one member that is up and has an address of the destination's family in use: the one whose subnet holds
+the destination, the most specific first and then in member order, else the first with a gateway or, for IPv6, a router.
+A group selects; it doesn't spread traffic, and an open connection keeps the member it chose.  A lookup asks a DNS
+server through the member that has it.  A socket or a listener receives only what comes in on its members, so sockets on
+groups with no member in common can share a port.
 
-A member given an address is pinned: it is used only while its interface has that address in use, and a socket or a
-listener on it receives nothing while it doesn't.  A member detached later is left out of the group and of what was
-opened on it, and an interface attached again in its slot is not the member.  `group()` is `DETACHED` for a member
-detached already, and `TOO_MANY_MEMBERS` past `network_stack_limits::MAX_NETWORK_INTERFACES`.  A group is a value that
-owns nothing: what it opens keeps what it needs, so it may be dropped at once, but it must not outlive the stack.
+A link-local IPv6 address, under `fe80::/10`, is another host's on each link, so only a group with one member that has
+IPv6 on can send to one: with more it is `AMBIGUOUS_LINK`, even while the others are down.  Send to one on a group of
+that interface alone, as `wired` is.  A `reply()` and a TCP connection keep the link they began on.
+
+A member given an address, of either family, is pinned: it is used only while its interface has that address in use, and
+only for that family, and a socket or a listener on it receives nothing while it doesn't.  A member detached later is
+left out of the group and of what was opened on it, and an interface attached again in its slot is not the member.
+`group()` is `DETACHED` for a member detached already, and `TOO_MANY_MEMBERS` past
+`network_stack_limits::MAX_NETWORK_INTERFACES`.  A group is a value that owns nothing: what it opens keeps what it
+needs, so it may be dropped at once, but it must not outlive the stack.
 
 ## Lookups, sockets and echoes
 
@@ -291,16 +340,17 @@ if (started)
 
     if (status.state_ == lookup_state::RESOLVED)
     {
-        use(*status.address_);
+        use(status.addresses_.front());
     }
 
     name.close();
 }
 ```
 
-A lookup asks the DNS server of the first member of its group that is up and has one.  It ends by itself, `TIMED_OUT`
-after `dns_lookup::ATTEMPTS` queries.  `localhost`, a cached answer, a bad name and having no server settle it at once,
-and `localhost` is always `127.0.0.1`.
+A lookup asks a DNS server given to `configure()` or `start_ipv6()` before one learned from DHCP, DHCPv6 or a router,
+IPv4's before IPv6's, and asks it for an address of each family its group reaches past the link with: with IPv6 off, an
+A query alone.  It ends by itself, `TIMED_OUT` after `dns_lookup::ATTEMPTS` queries.  `localhost`, a cached answer, a
+bad name and having no server settle it at once, and `localhost` is always `127.0.0.1`.
 
 ### A UDP client
 
@@ -339,17 +389,17 @@ if (opened)
 }
 ```
 
-`send()` succeeds once the datagram is handed to the interface, or held while ARP finds the next hop.  It is
-`TOO_LONG` past `MAX_UDP_PAYLOAD` or the path's MTU, since every datagram goes out with "don't fragment" set.  A
-socket queues up to four datagrams and drops the rest.  `RECEIVED` follows a `receive()` that found or left the queue
-empty, not one that left others behind, so read until `EMPTY`.  The datagram it gives is valid until the next
-`receive()` or `close()`.
+`send()` succeeds once the datagram is handed to the interface, or held while ARP or Neighbour Discovery finds the next
+hop.  It is `TOO_LONG` past `MAX_UDP_PAYLOAD` or the path's MTU, since the stack sends no fragments.  A socket queues up
+to four datagrams and drops the rest.  `RECEIVED` follows a `receive()` that found or left the queue empty, not one that
+left others behind, so read until `EMPTY`.  The datagram it gives is valid until the next `receive()` or `close()`.
 
 `receive()` and `take_error()` don't take the stack's lock, so one task may receive while the network task adds to the
 queue: the queue is a ring with the stack adding and that task taking, and the latest error a triple buffer.  A socket
 has at most one receiving task, and neither call may race `close()`.  `send()`, `reply()` and `close()` take the lock.
 
-`take_error()` gives the latest ICMP error about what the socket sent, once.  After "fragmentation needed", its
+`take_error()` gives the latest ICMP or ICMPv6 error about what the socket sent, once.  Its `kind_` names the error for
+either family, and its `type_` and `code_` are as they came.  After "fragmentation needed", or "packet too big", its
 `path_mtu_` is the largest datagram the stack now sends to that host, for ten minutes.
 
 ### A UDP server
@@ -531,10 +581,11 @@ if (error && (error->reason_ == tcp_error_reason::ICMP_ERROR))
 ```
 
 An ICMP error about a segment the connection has in flight is reported, not acted on, except for two.  Protocol or port
-unreachable before the handshake finishes ends the connection, `UNREACHABLE`.  Fragmentation needed lowers the
-connection's segment size to the path's.  A segment sent `TCP_R1`, 3, times without an acknowledgment is reported too,
-as `RETRANSMITTING`.  The stack then forgets any redirect to that host and asks ARP for the next hop again.
-`take_error()` gives the latest error once. A connection gives up only at R2: `SETTLED`, ending `TIMED_OUT`.
+unreachable before the handshake finishes ends the connection, `UNREACHABLE`.  Fragmentation needed, or packet too big,
+lowers the connection's segment size to the path's.  A segment sent `TCP_R1`, 3, times without an acknowledgment is
+reported too, as `RETRANSMITTING`.  The stack then forgets any redirect to that host and asks ARP or Neighbour Discovery
+for the next hop again.  `take_error()` gives the latest error once.  A connection gives up only at R2: `SETTLED`,
+ending `TIMED_OUT`.
 
 ### Long links
 
@@ -583,12 +634,12 @@ Build the library with it as well as your code: `make CONFIG_DIR=` the directory
 are compiled into the library, so a build of yours that saw other ones would disagree with it about the size of
 everything, and `create()` refuses it, `LIMITS_DIFFER`.  `network_stack_limits.h` checks what a value must be with
 `static_assert`.  `test/small_config` holds the limits of a small board, one interface, two TCP connections with 4 KB
-buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` holds those for a
+buffers and so on, with which the stack takes 43 KB.  `test/long_link_config` holds those for a
 [long link](#long-links).
 
 | What | How many |
 |---|---|
-| Interfaces, each with one address | 4 |
+| Interfaces | 4, each with one IPv4 address and up to 4 IPv6 ones, the link-local one among them |
 | Echoes, lookups, UDP sockets at once | 8, 4, 4 |
 | Datagrams queued on a socket | 4 |
 | TCP connections, listeners | 8, accepted, connected and half-open together; 4 |
@@ -597,28 +648,37 @@ buffers and so on, with which the stack takes 39 KB.  `test/long_link_config` ho
 | Ranges a connection remembers its peer holds past a gap | 16 |
 | TCP connections in TIME-WAIT | 32, for 120 s, holding no buffers |
 | ARP entries per interface | 16, of which other hosts' requests can take 4; kept 5 minutes, or while in use and still answering |
-| Datagrams held for ARP, across all interfaces | 4 |
-| Datagrams being reassembled | 4, for up to 60 s |
-| Routes learned from redirects, path MTUs | 8 each, for 10 minutes |
-| DNS cache | 16 names, kept at most a day |
+| IPv6 neighbours per interface | 16, of which other hosts' solicitations can take 4; kept while they answer when asked |
+| Routers, prefixes and DNS servers that routers advertise, per interface | 2, 4 and 2, each for the lifetime it was given |
+| Datagrams held for ARP or Neighbour Discovery, across all interfaces | 4 |
+| Datagrams being reassembled | 4, of either family, for up to 60 s |
+| Routes learned from redirects, path MTUs | 8 each, of either family, for 10 minutes |
+| DNS cache | 16 names, with an address of each family, kept at most a day |
 | Ephemeral ports | 49152 to 65535 |
 
 What it doesn't do:
 
-- **No IPv6, multicast or forwarding.**  It takes only datagrams sent to one of its addresses or to a broadcast.
-- **No fragmenting.**  Every datagram goes out with "don't fragment" set, and one too long for the path is `TOO_LONG`.
-  Fragments received are reassembled.  A path MTU below 552 isn't believed, so a path that really carries less isn't
-  usable.
+- **No multicast sockets or forwarding.**  It takes only datagrams sent to one of its addresses or to a broadcast, and
+  joins only the groups IPv6 needs: every node's, and each of its addresses' solicited-node group.
+- **No fragmenting.**  Every IPv4 datagram goes out with "don't fragment" set, and nothing fragments IPv6 on the way,
+  so one too long for the path is `TOO_LONG`.  Fragments received are reassembled.  A path MTU below 552 for IPv4, or
+  1280 for IPv6, isn't believed, so a path that really carries less isn't usable.
+- **IPv6:** no temporary addresses (RFC 8981), router preferences or more-specific routes (RFC 4191), DNS search lists
+  (RFC 8106), flow labels, IPsec or path MTU probing (RFC 8899).  An address carries no zone: the group says which link.
+  TCP's progress doesn't count as an answer from a neighbour (RFC 4861 7.3.1), so one in use is asked now and then.
+- **DHCPv6:** one address, the first of the first IA_NA, and DNS servers.  No prefix delegation, temporary addresses,
+  reconfiguration by the server, rapid commit or authentication (RFC 8415).
 - **TCP** (RFC 9293), of what Appendix B lists: no keep-alives (MAY-5), no ECN (SHLD-8), no TTL or Diffserv set
   per connection (MUST-48, 49), no source routes (MUST-51 to 53), and IP options are ignored (MUST-50).  No
   timestamps (SHLD-4, RFC 7323), which matter near 1 Gbit/s, and no CUBIC (RFC 9438) or tail loss
   probes (RFC 8985).  No SYN cookies (RFC 4987): a SYN flood evicts half-open connections instead.  No TCP Fast Open.
-- **DNS:** no TCP, so an answer that needs it is `TRUNCATED` (RFC 7766 5).  One server per interface, retried every
+- **DNS:** no TCP, so an answer that needs it is `TRUNCATED` (RFC 7766 5).  A lookup asks one server, retried every
   2 s with no backoff (RFC 1123 6.1.3.3).
 - **UDP:** IP options aren't passed to or from a socket (RFC 1122 4.1.3.2), and a socket keeps only the latest ICMP
   error (RFC 1122 4.1.3.3).
-- **Routing:** one gateway per interface, with no dead gateway detection (RFC 1122 3.3.1.4).  A redirected route
-  that fails falls back to it.
+- **Routing:** for IPv4, one gateway per interface, with no dead gateway detection (RFC 1122 3.3.1.4).  For IPv6, the
+  routers that advertise and one given, a router that answers before one that doesn't (RFC 4861 6.3.6).  A redirected
+  route that fails falls back to them.
 - **IP options** are accepted and skipped, so an echo reply doesn't reverse a source route (RFC 1122 3.2.2.6).
 - **DHCP:** no option overload (RFC 2131 4.1), and the first DISCOVER goes out at once, with no random wait (RFC 2131
   4.4.1).
@@ -633,15 +693,19 @@ What it doesn't do:
 - **`frame_dispatcher`** finds the control block that owns the packet's port or echo identifier, or for TCP the
   connection with its addresses and ports, then the listener on its port.
 
-Everything the stack sends goes out through **`ipv4_output`**.  It chooses the route, checks the path's MTU, and holds
-a datagram while ARP resolves its next hop.  It reads the stack's `ipv4_links`, which only the stack changes, so it can
-be tested by itself too.
+Everything the stack sends goes out through **`ip_output`**, which passes it to `ipv4_output` or `ipv6_output` by its
+address.  That one chooses the route, checks the path's MTU, and holds a datagram while ARP or Neighbour Discovery
+resolves its next hop.  Each works from links that the stack sets up, so all three can be tested by themselves too.
 
 Each owner holds a `control_block_id`: a kind, a slot and a generation, so an old id never reaches the slot's next
 owner.  The control block in the slot (`icmp_echo`, `dns_lookup`, `udp_socket_block`, `tcp_connection_block`, or an
-interface's DHCP client and address claim) meets the `control_block` concept in `include/control_block.h`.  It never
-calls the stack back: each call returns a `step`, with the counters to add to and anything that completed, and the stack
-signals that to the block's owner.
+interface's DHCP and DHCPv6 clients and address claim) meets the `control_block` concept in `include/control_block.h`.
+It never calls the stack back: each call returns a `step`, with the counters to add to and anything that completed, and
+the stack signals that to the block's owner.
+
+IPv6 on an interface is an `ipv6_link`: its addresses (`ipv6_addresses`), made and checked as RFC 4862 says, its
+neighbours (`neighbour_cache`), what its routers advertise (`router_list`), and beside it the groups it reports
+(`mld_reporter`).  Each is single-threaded, and the stack polls it with the time.
 
 A UDP socket is a `udp_socket_block`: a `ring_queue` of datagrams and a `latest_value` for its latest error, each
 safe for the stack adding and the socket's receiver taking without a lock.
@@ -660,12 +724,13 @@ misuse, such as an ignored result or a port past 65535, doesn't compile, and che
 platform, the loop and the limits, are the code `test/src/readme_examples_test.cpp` and
 `test/src/network_stack_tcp_test.cpp` run.  Among the tests, two stacks pass a megabyte each way over a link that drops,
 duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them, for
-100,000 rounds.  A stream over a simulated 100 ms link, with 256 KB buffers, checks how fast it goes and how fast losses
-are repaired.  Threaded stress tests race the lock-free completion signals, alone and in a stack over POSIX threads
-(`pthread_platform`), with a network thread, a feeder, readers receiving on their sockets without the lock, and a task
-opening lookups and waiting for them.  Two stacks linked by their interfaces pass 400 KB each way, a writer and a reader
-at each end without the lock, and the byte and datagram rings and the triple buffer are raced on their own.  `make tsan`
-checks those races too.  Elsewhere the stack runs on `test_platform`, which fails a test whose stack takes its lock
-twice, on a clock the test sets: such a test feeds frames and runs the timers itself, through
-`network_stack_test_access`.  Every test that takes the stack's completions also checks that each owner's published
-state matches its status.
+100,000 rounds.  Another does the same over IPv6, with routers' advertisements, Neighbour Discovery, multicast listener
+queries and DHCPv6 among them, and TCP's tests run over each family.  A stream over a simulated 100 ms link, with 256 KB
+buffers, checks how fast it goes and how fast losses are repaired.  Threaded stress tests race the lock-free completion
+signals, alone and in a stack over POSIX threads (`pthread_platform`), with a network thread, a feeder, readers
+receiving on their sockets without the lock, and a task opening lookups and waiting for them.  Two stacks linked by
+their interfaces pass 400 KB each way, a writer and a reader at each end without the lock, and the byte and datagram
+rings and the triple buffer are raced on their own.  `make tsan` checks those races too.  Elsewhere the stack runs on
+`test_platform`, which fails a test whose stack takes its lock twice, on a clock the test sets: such a test feeds frames
+and runs the timers itself, through `network_stack_test_access`.  Every test that takes the stack's completions also
+checks that each owner's published state matches its status.

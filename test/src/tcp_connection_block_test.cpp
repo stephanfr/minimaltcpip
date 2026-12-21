@@ -6,7 +6,9 @@
 
 #include "control_block_test_support.h"
 #include "thread_test_support.h"
+#include "ip_packet.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "network_stack_limits.h"
 #include "tcp.h"
 #include "tcp_connection_block.h"
@@ -50,6 +52,8 @@ namespace
                                           .receive_mss_ = MSS,
                                           .path_mss_ = MSS};
 
+    const ip_endpoints IPV6_ADDRESSES = {.source_ = *ip_address::from_string("2001:db8::15"), .destination_ = *ip_address::from_string("2001:db8::2")};
+
     const stack_time START = stack_time(milliseconds(1000));
 
     //  Bytes whose value is their position modulo 251, so a byte out of place shows.
@@ -67,14 +71,24 @@ namespace
         return bytes;
     }
 
+    ip_packet packet_of(const ip_datagram &datagram)
+    {
+        if (const ipv6_header::parse_result ipv6 = ipv6_header::parse(datagram.bytes()))
+        {
+            return ipv6_packet::parse(*ipv6).value();
+        }
+
+        return ipv4_header::parse(datagram.bytes()).value();
+    }
+
     //  A segment as the stack gives it to a connection: built into a datagram, then parsed back out of it.
 
     class Arriving
     {
     public:
-        Arriving(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload = byte_view())
+        Arriving(const ip_endpoints &addresses, const tcp_segment_fields &fields, byte_view payload = byte_view())
             : datagram_(tcp_segment_for(addresses, 1, fields, payload)),
-              segment_(tcp_segment::parse(ipv4_header::parse(datagram_.bytes()).value()).value())
+              segment_(tcp_segment::parse(packet_of(datagram_)).value())
         {
         }
 
@@ -92,7 +106,7 @@ namespace
         }
 
     private:
-        ipv4_datagram datagram_;
+        ip_datagram datagram_;
         tcp_segment segment_;
     };
 
@@ -307,12 +321,12 @@ namespace
 
     //  Opens 'end' to a peer the test makes up, which offers 'window'.
 
-    void OpenToAPeer(End &end, uint16_t window)
+    void OpenToAPeer(End &end, uint16_t window, minstd::optional<uint16_t> mss = MSS)
     {
         end.block().connect(START, end.sender());
         end.Take();
         end.Receive({.sequence_ = tcp_sequence(300), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true, .syn_ = true},
-                     .window_ = window, .mss_ = MSS});
+                     .window_ = window, .mss_ = mss});
         end.Take();
     }
 
@@ -349,6 +363,21 @@ namespace
         End b{B_SETUP};
     };
 #pragma GCC diagnostic pop
+
+    TEST(TcpOpeningTests, AnIpv6ConnectionKeepsItsAddresses)
+    {
+        tcp_connection_setup setup = A_SETUP;
+
+        setup.addresses_ = IPV6_ADDRESSES;
+
+        End ipv6(setup);
+
+        ipv6.block().connect(START, ipv6.sender());
+
+        CHECK_TRUE(ipv6.Take().addresses_ == setup.addresses_);
+        CHECK_TRUE(ipv6.status().endpoints_.local_.ip_address_ == setup.addresses_.source_);
+        CHECK_TRUE(ipv6.status().endpoints_.remote_.ip_address_ == setup.addresses_.destination_);
+    }
 
     TEST(TcpOpeningTests, TheThreeWayHandshake)
     {
@@ -609,6 +638,32 @@ namespace
                                    START, passive.sender());
             CHECK_EQUAL(mss.expected_, passive.status().send_mss_);
         }
+    }
+
+    TEST(TcpOpeningTests, AnIpv6PeerThatOffersNoMssTakesWhatEveryLinkCarries)
+    {
+        tcp_connection_setup setup = A_SETUP;
+
+        setup.addresses_ = IPV6_ADDRESSES;
+
+        End ipv6(setup);
+
+        CHECK_EQUAL(1220, ipv6.status().send_mss_);
+        OpenToAPeer(ipv6, 1000, minstd::nullopt);
+        CHECK_EQUAL(1220, ipv6.status().send_mss_);
+
+        //  And is taken to send segments of that size: shorter ones aren't full, however many come.
+
+        uint32_t taken = 0;
+
+        for (const uint32_t length : {700U, 690U, 680U, 1220U})
+        {
+            CHECK_TRUE(ipv6.Quiet());
+            ipv6.ReceiveStream({.sequence_ = tcp_sequence(301 + taken), .acknowledgment_ = tcp_sequence(101), .control_ = {.ack_ = true}, .window_ = 1000}, taken, length);
+            taken += length;
+        }
+
+        CheckSegment(ipv6.Take(), 101, {.ack_ = true}, 301 + taken);
     }
 
     TEST(TcpOpeningTests, AClosedConnectionRefusesWhatArrives)
@@ -1495,7 +1550,9 @@ namespace
 
         //  A sent 10 bytes and a FIN after its SYN; B sent only its FIN.
 
-        const tcp_time_wait_entry entry = a.block().time_wait_entry();
+        const tcp_time_wait_entry entry = a.block().time_wait_entry(2);
+
+        CHECK_EQUAL(2U, entry.link_);
 
         CHECK_TRUE(entry.endpoints_ == a.status().endpoints_);
         CHECK_EQUAL(112U, entry.snd_nxt_.value());
@@ -3661,8 +3718,8 @@ namespace
 
         icmp_report Report(uint8_t type, uint8_t code) const
         {
-            return {.destination_ = {.ip_address_ = PEER, .port_ = udp_port(80)}, .reporter_ = ROUTER, .type_ = type, .code_ = code,
-                    .tcp_sequence_ = tcp_sequence(101), .now_ = START};
+            return {.destination_ = {.ip_address_ = PEER, .port_ = udp_port(80)}, .reporter_ = ROUTER, .kind_ = icmp_message::error_kind(type, code),
+                    .type_ = type, .code_ = code, .tcp_sequence_ = tcp_sequence(101), .now_ = START};
         }
 
         static constexpr uint8_t UNREACHABLE = icmp_message::DESTINATION_UNREACHABLE;
@@ -3706,6 +3763,7 @@ namespace
 
             CHECK_TRUE(error.value().reason_ == tcp_error_reason::ICMP_ERROR);
             CHECK_TRUE(error.value().reporter_ == ROUTER);
+            CHECK_TRUE(error.value().kind_ == report.kind_);
             CHECK_EQUAL(report.type_, error.value().type_);
             CHECK_EQUAL(report.code_, error.value().code_);
             CheckCode(Code::EMPTY, a.block().take_error().result_code());
@@ -3745,6 +3803,23 @@ namespace
             CheckState(a, State::SYN_SENT);
             CHECK_EQUAL(report.code_, a.block().take_error().value().code_);
         }
+    }
+
+    TEST(TcpIcmpErrorTests, TheKindDecidesAndNotTheTypeOrCode)
+    {
+        icmp_report too_big = Report(UNREACHABLE, 1);
+        icmp_report port = Report(1, 4);                //  ICMPv6's numbers for port unreachable
+
+        too_big.kind_ = icmp_error_kind::PACKET_TOO_BIG;
+        port.kind_ = icmp_error_kind::PORT_UNREACHABLE;
+
+        a.block().connect(START, a.sender());
+
+        check_step(a.block().on_icmp_error(too_big), delivery::ACCEPTED, minstd::nullopt);
+        CheckState(a, State::SYN_SENT);
+
+        check_step(a.block().on_icmp_error(port), delivery::ACCEPTED, completion_event::SETTLED);
+        CheckState(a, State::CLOSED, Ending::UNREACHABLE);
     }
 
     TEST(TcpIcmpErrorTests, FragmentationNeededIsLeftToTheStack)
@@ -4083,12 +4158,12 @@ namespace
             return {};
         }
 
-        send_result send_echo_request(ipv4_address, const icmp_echo_fields &, size_t) override
+        send_result send_echo_request(const ip_address &, const icmp_echo_fields &, size_t) override
         {
             return {};
         }
 
-        send_result send_tcp(const ipv4_endpoints &, const tcp_segment_fields &fields, const byte_pieces &payload) override
+        send_result send_tcp(const ip_endpoints &, const tcp_segment_fields &fields, const byte_pieces &payload) override
         {
             const tcp_sequence end = fields.sequence_ + static_cast<uint32_t>(payload.length());
 

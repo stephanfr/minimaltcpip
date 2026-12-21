@@ -90,4 +90,16 @@ namespace minimaltcpip
 
         return output;
     }
+
+    chacha20_output chacha20_block(const minstd::array<uint8_t, 32> &key, const chacha20_data &data) noexcept
+    {
+        chacha20_input input{.key_ = key, .counter_ = data.view().le32(0)};
+
+        for (size_t i = 0; i < input.nonce_.size(); i++)
+        {
+            input.nonce_[i] = data.view()[sizeof(input.counter_) + i];
+        }
+
+        return chacha20_block(input);
+    }
 } // namespace minimaltcpip

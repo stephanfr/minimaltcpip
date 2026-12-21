@@ -26,15 +26,15 @@ namespace
 
     //  A segment's bytes, as a test writes them, with the checksum made right for PEER_TO_HOST.
 
-    using segment_bytes = byte_editor<ipv4_datagram::MAX_CONTENTS>;
+    using segment_bytes = byte_editor<ip_datagram::MAX_CONTENTS>;
 
-    ipv4_datagram Sealed(segment_bytes &segment)
+    ip_datagram Sealed(segment_bytes &segment)
     {
         segment.set_be16(16, 0);
-        segment.set_be16(16, checksum_finish(checksum_add(ipv4_pseudo_header_sum(PEER_TO_HOST, ipv4_header::PROTOCOL_TCP, segment.length()),
+        segment.set_be16(16, checksum_finish(checksum_add(ip_pseudo_header_sum(PEER_TO_HOST, ipv4_header::PROTOCOL_TCP, segment.length()),
                                                           segment.bytes())));
 
-        return ipv4_datagram(ipv4_header::PROTOCOL_TCP, PEER_TO_HOST, 1, {.header_ = segment.bytes()});
+        return ip_datagram(ipv4_header::PROTOCOL_TCP, PEER_TO_HOST, 1, {.header_ = segment.bytes()});
     }
 
     //  The header of a SYN from PORTS, with 'options' after it, padded to whole words.
@@ -56,7 +56,7 @@ namespace
         return segment;
     }
 
-    tcp_segment::parse_result Parse(const ipv4_datagram &datagram)
+    tcp_segment::parse_result Parse(const ip_datagram &datagram)
     {
         return tcp_segment::parse(ipv4_header::parse(datagram.bytes()).value());
     }
@@ -120,7 +120,7 @@ namespace
                                            .control_ = {.urg_ = true, .ack_ = true, .psh_ = true, .fin_ = true},
                                            .window_ = 65535,
                                            .urgent_pointer_ = 3};
-        const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 9, fields, byte_view(DATA));
+        const ip_datagram datagram = tcp_segment_for(PEER_TO_HOST, 9, fields, byte_view(DATA));
         const tcp_segment::parse_result segment = Parse(datagram);
 
         CHECK_TRUE(segment.has_value());
@@ -145,7 +145,7 @@ namespace
                                            .window_ = 0x090A,
                                            .urgent_pointer_ = 0x0B0C,
                                            .mss_ = 0x05B4};
-        const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, {});
+        const ip_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, {});
         const byte_view header = datagram.bytes().subview(ipv4_header::SIZE);
         const uint8_t expected[] = {0x9C, 0x40, 0x00, 0x50, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
                                     0x60, 0x12, 0x09, 0x0A, 0x00, 0x00, 0x0B, 0x0C, 0x02, 0x04, 0x05, 0xB4};
@@ -170,7 +170,7 @@ namespace
 
         for (const auto &bit : bits)
         {
-            const ipv4_datagram segment = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = bit.control_}, {});
+            const ip_datagram segment = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = bit.control_}, {});
 
             CHECK_EQUAL(bit.bits_, segment.bytes()[ipv4_header::SIZE + 13]);
         }
@@ -199,8 +199,8 @@ namespace
 
     TEST(TcpSegmentTests, TheMssOptionGoesOnlyOnASyn)
     {
-        const ipv4_datagram syn = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460}, byte_view(DATA));
-        const ipv4_datagram ack = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}, .mss_ = 1460}, byte_view(DATA));
+        const ip_datagram syn = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460}, byte_view(DATA));
+        const ip_datagram ack = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}, .mss_ = 1460}, byte_view(DATA));
 
         CHECK_EQUAL(ipv4_header::SIZE + tcp_segment::HEADER_SIZE + 4 + DATA.size(), syn.length());
         CHECK_EQUAL(1460, *Parse(syn)->mss());
@@ -213,7 +213,7 @@ namespace
     TEST(TcpSegmentTests, ScalingAndSackAreOfferedOnlyOnASyn)
     {
         const tcp_segment_fields syn = {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460, .window_shift_ = 3, .sack_permitted_ = true};
-        const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, syn, byte_view(DATA));
+        const ip_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, syn, byte_view(DATA));
         const byte_view options = datagram.bytes().subview(ipv4_header::SIZE + tcp_segment::HEADER_SIZE, 12);
         const uint8_t expected[] = {2, 4, 0x05, 0xB4, 1, 1, 4, 2, 1, 3, 3, 3};
         const tcp_segment::parse_result parsed = Parse(datagram);
@@ -228,7 +228,7 @@ namespace
 
         ack.control_ = {.ack_ = true};
 
-        const ipv4_datagram plain = tcp_segment_for(PEER_TO_HOST, 1, ack, {});
+        const ip_datagram plain = tcp_segment_for(PEER_TO_HOST, 1, ack, {});
 
         CHECK_EQUAL(tcp_segment::HEADER_SIZE, ack.header_length());
         CHECK_EQUAL(ipv4_header::SIZE + tcp_segment::HEADER_SIZE, plain.length());
@@ -243,7 +243,7 @@ namespace
         for (uint32_t blocks = 0; blocks <= 5; blocks++)
         {
             const size_t held = (blocks < tcp_sack_blocks::capacity()) ? blocks : tcp_sack_blocks::capacity();
-            const ipv4_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_view(DATA));
+            const ip_datagram datagram = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_view(DATA));
             const tcp_sack_blocks sack = Parse(datagram)->sack();
 
             CHECK_EQUAL(held, sack.size());
@@ -265,14 +265,14 @@ namespace
 
     TEST(TcpSegmentTests, APayloadPastWhatFitsIsCutOff)
     {
-        static minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> data{};
+        static minstd::array<uint8_t, ip_datagram::MAX_CONTENTS> data{};
 
-        const ipv4_datagram plain = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(data));
-        const ipv4_datagram syn = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460}, byte_view(data));
+        const ip_datagram plain = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(data));
+        const ip_datagram syn = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.syn_ = true}, .mss_ = 1460}, byte_view(data));
 
-        CHECK_EQUAL(ipv4_datagram::CAPACITY, plain.length());
+        CHECK_EQUAL(ip_datagram::CAPACITY, plain.length());
         CHECK_EQUAL(tcp_segment::MAX_PAYLOAD, Parse(plain)->payload().length());
-        CHECK_EQUAL(ipv4_datagram::CAPACITY, syn.length());
+        CHECK_EQUAL(ip_datagram::CAPACITY, syn.length());
         CHECK_EQUAL(tcp_segment::MAX_PAYLOAD - 4, Parse(syn)->payload().length());
     }
 
@@ -338,7 +338,7 @@ namespace
 
     TEST(TcpSegmentTests, NamesWhyASegmentIsRefused)
     {
-        const ipv4_datagram udp(ipv4_header::PROTOCOL_UDP, PEER_TO_HOST, 1, {.data_ = byte_view(DATA)});
+        const ip_datagram udp(ipv4_header::PROTOCOL_UDP, PEER_TO_HOST, 1, {.data_ = byte_view(DATA)});
 
         CHECK_PARSE_ERROR(parse_code::NOT_TCP, Parse(udp));
 
@@ -359,15 +359,15 @@ namespace
 
         //  A changed bit anywhere, the addresses the checksum covers included.
 
-        const ipv4_datagram good = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(DATA));
-        byte_editor<ipv4_datagram::CAPACITY> damaged(good.bytes());
+        const ip_datagram good = tcp_segment_for(PEER_TO_HOST, 1, {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(DATA));
+        byte_editor<ip_datagram::CAPACITY> damaged(good.bytes());
 
         damaged.flip(damaged.length() - 1, 0x01);
         CHECK_PARSE_ERROR(parse_code::BAD_CHECKSUM, tcp_segment::parse(ipv4_header::parse(damaged.bytes()).value()));
 
-        const ipv4_datagram elsewhere = tcp_segment_for({.source_ = PEER, .destination_ = ipv4_address(10, 0, 2, 16)}, 1,
-                                                        {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(DATA));
-        byte_editor<ipv4_datagram::CAPACITY> readdressed(elsewhere.bytes());
+        const ip_datagram elsewhere = tcp_segment_for({.source_ = PEER, .destination_ = ipv4_address(10, 0, 2, 16)}, 1,
+                                                      {.ports_ = PORTS, .control_ = {.ack_ = true}}, byte_view(DATA));
+        byte_editor<ip_datagram::CAPACITY> readdressed(elsewhere.bytes());
 
         readdressed.set_be32(16, HOST.value());
         readdressed.set_be16(10, 0);
@@ -386,11 +386,11 @@ namespace
     {
         const tcp_segment_fields fields = {.ports_ = PORTS, .control_ = {.ack_ = true}};
         const byte_view data(DATA);
-        const ipv4_datagram whole = tcp_segment_for(PEER_TO_HOST, 1, fields, data);
+        const ip_datagram whole = tcp_segment_for(PEER_TO_HOST, 1, fields, data);
 
         for (size_t split = 0; split <= data.length(); split++)
         {
-            const ipv4_datagram pieced = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_pieces(data.first(split), data.subview(split)));
+            const ip_datagram pieced = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_pieces(data.first(split), data.subview(split)));
 
             CHECK_TRUE(pieced.bytes() == whole.bytes());
         }

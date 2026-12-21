@@ -9,7 +9,7 @@
 #include <result>
 
 #include "expiring_entries.h"
-#include "ipv4_address.h"
+#include "ip_address.h"
 #include "network_stack_limits.h"
 #include "stack_time.h"
 
@@ -28,11 +28,11 @@ namespace minimaltcpip
         struct alignas(16) entry
         {
             uint32_t link_ = 0;
-            ipv4_address destination_;
-            ipv4_address gateway_ip_address_;
+            ip_address destination_;
+            ip_address gateway_ip_address_;
             stack_time expires_;
 
-            bool is_for(uint32_t link, ipv4_address destination) const noexcept
+            bool is_for(uint32_t link, ip_address destination) const noexcept
             {
                 return (link_ == link) && (destination_ == destination);
             }
@@ -42,17 +42,20 @@ namespace minimaltcpip
         static constexpr uint32_t ENTRIES = network_stack_limits::ROUTE_CACHE_ENTRIES;
         static constexpr milliseconds LIFETIME = network_stack_limits::ROUTE_LIFETIME;
 
-        using gateway_result = minstd::value_result<minstd::simple_success_or_failure, ipv4_address>;
+        using gateway_result = minstd::value_result<minstd::simple_success_or_failure, ip_address>;
 
-        gateway_result gateway_for(uint32_t link, ipv4_address destination) const noexcept;
+        gateway_result gateway_for(uint32_t link, ip_address destination) const noexcept;
 
         //  Replaces any gateway held for the destination, and starts its lifetime again.
 
-        void learn(uint32_t link, ipv4_address destination, ipv4_address gateway, stack_time now) noexcept;
+        void learn(uint32_t link, ip_address destination, ip_address gateway, stack_time now) noexcept;
 
-        void forget(uint32_t link) noexcept;
-        void forget_gateway(uint32_t link, ipv4_address gateway) noexcept;
-        void forget_destination(uint32_t link, ipv4_address destination) noexcept;
+        //  The link's, of this family.
+
+        void forget(uint32_t link, ip_family family) noexcept;
+
+        void forget_gateway(uint32_t link, ip_address gateway) noexcept;
+        void forget_destination(uint32_t link, ip_address destination) noexcept;
 
         void poll(stack_time now) noexcept;
         stack_time next_deadline() const noexcept;

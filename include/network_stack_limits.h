@@ -34,9 +34,10 @@ namespace minimaltcpip
         using milliseconds = minstd::chrono::milliseconds;
         using seconds = minstd::chrono::seconds;
 
-        //  Interfaces, each with one address
+        //  Interfaces, each with one IPv4 address
 
         static constexpr uint32_t MAX_NETWORK_INTERFACES = 4;
+        static constexpr uint32_t IPV6_ADDRESSES = 4;                   //  of each interface, the link-local one included
 
         //  Pings, lookups and sockets
 
@@ -56,10 +57,18 @@ namespace minimaltcpip
         static constexpr milliseconds ARP_LIFETIME{300000};
         static constexpr uint32_t MAX_HELD_FRAMES = 4;                  //  waiting for ARP, across every interface, besides one reply
 
+        //  Neighbour Discovery, per interface
+
+        static constexpr uint32_t IPV6_NEIGHBOURS = 16;
+        static constexpr uint32_t IPV6_OTHERS_NEIGHBOURS = 4;           //  of those, the most other hosts can take from ours
+        static constexpr uint32_t IPV6_ROUTERS = 2;                     //  that advertise themselves
+        static constexpr uint32_t IPV6_PREFIXES = 4;                    //  on the link
+        static constexpr uint32_t IPV6_DNS_SERVERS = 2;                 //  that routers advertise
+
         //  IPv4 and ICMP
 
         static constexpr uint8_t  IPV4_DEFAULT_TTL = 64;
-        static constexpr uint32_t IPV4_REASSEMBLY_DATAGRAMS = 4;        //  reassembled at once
+        static constexpr uint32_t IPV4_REASSEMBLY_DATAGRAMS = 4;        //  reassembled at once, of either family
         static constexpr milliseconds IPV4_REASSEMBLY_TIMEOUT{60000};
         static constexpr uint32_t ROUTE_CACHE_ENTRIES = 8;              //  routes learned from ICMP redirects
         static constexpr milliseconds ROUTE_LIFETIME{600000};
@@ -94,7 +103,9 @@ namespace minimaltcpip
 
         static constexpr uint32_t DNS_CACHE_ENTRIES = 16;
         static constexpr seconds DNS_MAX_TTL{86400};                    //  longer TTLs are cut to this
+        static constexpr seconds DNS_MAX_NEGATIVE_TTL{300};             //  that a name has no address is kept no longer (RFC 2308 5)
         static constexpr milliseconds DNS_RETRY_INTERVAL{2000};
+        static constexpr milliseconds DNS_RESOLUTION_DELAY{50};         //  the wait for one family's answer once the other's came (RFC 8305 3)
         static constexpr uint32_t DNS_ATTEMPTS = 3;
 
         //  DHCP
@@ -128,6 +139,7 @@ namespace minimaltcpip::network_stack_limits
 
     inline constexpr uint32_t MAX_NETWORK_INTERFACES = limits::MAX_NETWORK_INTERFACES;
     inline constexpr uint32_t MAX_NETWORK_INTERFACE_BINDINGS = MAX_NETWORK_INTERFACES;
+    inline constexpr uint32_t IPV6_ADDRESSES = limits::IPV6_ADDRESSES;
 
     inline constexpr uint32_t MAX_ECHOES = limits::MAX_ECHOES;
     inline constexpr milliseconds MAX_ECHO_TIMEOUT = limits::MAX_ECHO_TIMEOUT;
@@ -142,6 +154,12 @@ namespace minimaltcpip::network_stack_limits
     inline constexpr uint32_t ARP_MAX_REQUESTS = limits::ARP_MAX_REQUESTS;
     inline constexpr milliseconds ARP_LIFETIME = limits::ARP_LIFETIME;
     inline constexpr uint32_t MAX_HELD_FRAMES = limits::MAX_HELD_FRAMES;
+
+    inline constexpr uint32_t IPV6_NEIGHBOURS = limits::IPV6_NEIGHBOURS;
+    inline constexpr uint32_t IPV6_OTHERS_NEIGHBOURS = limits::IPV6_OTHERS_NEIGHBOURS;
+    inline constexpr uint32_t IPV6_ROUTERS = limits::IPV6_ROUTERS;
+    inline constexpr uint32_t IPV6_PREFIXES = limits::IPV6_PREFIXES;
+    inline constexpr uint32_t IPV6_DNS_SERVERS = limits::IPV6_DNS_SERVERS;
 
     inline constexpr uint8_t  IPV4_DEFAULT_TTL = limits::IPV4_DEFAULT_TTL;
     inline constexpr uint32_t IPV4_REASSEMBLY_DATAGRAMS = limits::IPV4_REASSEMBLY_DATAGRAMS;
@@ -173,7 +191,9 @@ namespace minimaltcpip::network_stack_limits
 
     inline constexpr uint32_t DNS_CACHE_ENTRIES = limits::DNS_CACHE_ENTRIES;
     inline constexpr seconds DNS_MAX_TTL = limits::DNS_MAX_TTL;
+    inline constexpr seconds DNS_MAX_NEGATIVE_TTL = limits::DNS_MAX_NEGATIVE_TTL;
     inline constexpr milliseconds DNS_RETRY_INTERVAL = limits::DNS_RETRY_INTERVAL;
+    inline constexpr milliseconds DNS_RESOLUTION_DELAY = limits::DNS_RESOLUTION_DELAY;
     inline constexpr uint32_t DNS_ATTEMPTS = limits::DNS_ATTEMPTS;
 
     inline constexpr uint32_t DHCP_MAX_REQUESTS = limits::DHCP_MAX_REQUESTS;
@@ -204,21 +224,27 @@ namespace minimaltcpip::network_stack_limits
     }
 
     inline constexpr uint32_t SIGNATURE = signature_of(
-        MAX_NETWORK_INTERFACES, MAX_ECHOES, MAX_ECHO_TIMEOUT.count(), MAX_LOOKUPS, MAX_UDP_SOCKETS, UDP_QUEUE_DEPTH, FIRST_EPHEMERAL_PORT,
+        MAX_NETWORK_INTERFACES, IPV6_ADDRESSES, MAX_ECHOES, MAX_ECHO_TIMEOUT.count(), MAX_LOOKUPS, MAX_UDP_SOCKETS, UDP_QUEUE_DEPTH, FIRST_EPHEMERAL_PORT,
         ARP_CACHE_ENTRIES, ARP_OTHERS_ENTRIES, ARP_RETRY_INTERVAL.count(), ARP_MAX_REQUESTS, ARP_LIFETIME.count(), MAX_HELD_FRAMES,
+        IPV6_NEIGHBOURS, IPV6_OTHERS_NEIGHBOURS, IPV6_ROUTERS, IPV6_PREFIXES, IPV6_DNS_SERVERS,
         IPV4_DEFAULT_TTL, IPV4_REASSEMBLY_DATAGRAMS, IPV4_REASSEMBLY_TIMEOUT.count(), ROUTE_CACHE_ENTRIES, ROUTE_LIFETIME.count(),
         PATH_MTU_CACHE_ENTRIES, PATH_MTU_LIFETIME.count(), ICMP_ERROR_INTERVAL.count(), MAX_TCP_CONNECTIONS, MAX_TCP_LISTENERS, MAX_TCP_READ,
         TCP_SEND_BUFFER, TCP_RECEIVE_BUFFER, TCP_CHALLENGE_ACK_INTERVAL.count(), TCP_TIME_WAIT.count(), TCP_TIME_WAIT_ENTRIES,
         TCP_FIN_WAIT_2_TIMEOUT.count(), TCP_MIN_RTO.count(), TCP_MAX_RTO.count(), TCP_R1, TCP_R2.count(), TCP_SYN_R2.count(),
         TCP_DELAYED_ACK.count(), TCP_SWS_OVERRIDE.count(), TCP_OUT_OF_ORDER_RANGES, TCP_SACK_RANGES, DNS_CACHE_ENTRIES, DNS_MAX_TTL.count(),
-        DNS_RETRY_INTERVAL.count(), DNS_ATTEMPTS, DHCP_MAX_REQUESTS, DHCP_MAX_REBOOT_REQUESTS, FRAME_TRACE_BYTES);
+        DNS_MAX_NEGATIVE_TTL.count(), DNS_RETRY_INTERVAL.count(), DNS_RESOLUTION_DELAY.count(), DNS_ATTEMPTS, DHCP_MAX_REQUESTS,
+        DHCP_MAX_REBOOT_REQUESTS, FRAME_TRACE_BYTES);
 
     static_assert(MAX_NETWORK_INTERFACES >= 1);
+    static_assert(IPV6_ADDRESSES >= 2, "a link-local address, and one to reach past the link");
     static_assert((MAX_ECHOES >= 1) && ((MAX_ECHOES & (MAX_ECHOES - 1)) == 0), "an echo's slot must survive its identifier wrapping");
     static_assert((MAX_LOOKUPS >= 1) && (MAX_UDP_SOCKETS >= 1) && (UDP_QUEUE_DEPTH >= 1));
     static_assert(FIRST_EPHEMERAL_PORT >= 1024, "below 1024 are the well-known ports");
     static_assert((ARP_OTHERS_ENTRIES >= 1) && (ARP_OTHERS_ENTRIES < ARP_CACHE_ENTRIES));
+    static_assert((IPV6_OTHERS_NEIGHBOURS >= 1) && (IPV6_OTHERS_NEIGHBOURS < IPV6_NEIGHBOURS));
+    static_assert((IPV6_ROUTERS >= 1) && (IPV6_PREFIXES >= 1) && (IPV6_DNS_SERVERS >= 1));
     static_assert((ARP_MAX_REQUESTS >= 1) && (DNS_ATTEMPTS >= 1) && (DHCP_MAX_REQUESTS >= 1));
+    static_assert(DNS_RESOLUTION_DELAY < DNS_RETRY_INTERVAL, "an address found is used before its query would be sent again");
     static_assert(ARP_LIFETIME > ARP_MAX_REQUESTS * ARP_RETRY_INTERVAL, "a host in use is asked again before its entry expires");
     static_assert((IPV4_REASSEMBLY_TIMEOUT >= seconds(60)) && (IPV4_REASSEMBLY_TIMEOUT <= seconds(120)), "RFC 1122 3.3.2: 60 to 120 s");
     static_assert((MAX_TCP_CONNECTIONS >= 1) && (MAX_TCP_CONNECTIONS <= 32), "the network task keeps a bit per connection");

@@ -4,97 +4,12 @@
 
 #include "ipv4_address.h"
 
+#include "text_cursor.h"
+
 namespace minimaltcpip
 {
     namespace
     {
-        //  Reads text left to right; past the end it sees NULs.
-
-        class text_cursor
-        {
-        public:
-            explicit text_cursor(minstd::string_view text) noexcept
-                : text_(text)
-            {
-            }
-
-            char peek() const noexcept
-            {
-                return text_[position_];
-            }
-
-            bool take(char expected) noexcept
-            {
-                if ((position_ < text_.length()) && (text_[position_] == expected))
-                {
-                    position_++;
-                    return true;
-                }
-
-                return false;
-            }
-
-            bool at_end() const noexcept
-            {
-                return position_ >= text_.length();
-            }
-
-            //  A decimal of 0-'maximum', at most three digits, with no leading zero.
-
-            minstd::value_result<minstd::simple_success_or_failure, uint32_t> decimal(uint32_t maximum) noexcept
-            {
-                const bool starts_with_zero = (peek() == '0');
-                uint32_t value = 0;
-                uint32_t digits = 0;
-
-                while ((peek() >= '0') && (peek() <= '9'))
-                {
-                    if (++digits > 3)
-                    {
-                        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-                    }
-
-                    value = value * 10 + static_cast<uint32_t>(peek() - '0');
-                    position_++;
-                }
-
-                if ((digits == 0) || (starts_with_zero && (digits > 1)) || (value > maximum))
-                {
-                    return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-                }
-
-                return value;
-            }
-
-            ipv4_address::parse_result dotted() noexcept
-            {
-                uint32_t value = 0;
-
-                for (uint32_t part = 0; part < 4; part++)
-                {
-                    if ((part > 0) && !take('.'))
-                    {
-                        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-                    }
-
-                    const auto byte = decimal(255);
-
-                    if (!byte)
-                    {
-                        return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
-                    }
-
-                    value = (value << 8) | *byte;
-                }
-
-                return ipv4_address(value);
-            }
-
-        private:
-            minstd::string_view text_;
-            size_t position_ = 0;
-        };
-
         void append_decimal(ipv4_address::string_type &text, uint32_t value)
         {
             if (value >= 100)

@@ -12,12 +12,13 @@ namespace minimaltcpip
     {
     public:
         static constexpr uint32_t MAX_ECHOES = network_stack::MAX_ECHOES;
-        static constexpr uint32_t MAX_HELD_FRAMES = ipv4_output::MAX_HELD_FRAMES;
+        static constexpr uint32_t MAX_HELD_FRAMES = held_datagrams::MAX_HELD;
         static constexpr uint32_t MAX_UDP_SOCKETS = network_stack::MAX_UDP_SOCKETS;
         static constexpr uint32_t UDP_QUEUE_DEPTH = udp_socket_block::QUEUE_DEPTH;
         static constexpr uint16_t FIRST_EPHEMERAL_PORT = network_stack::FIRST_EPHEMERAL_PORT;
         static constexpr uint32_t MAX_LOOKUPS = network_stack::MAX_LOOKUPS;
         static constexpr milliseconds DNS_RETRY_INTERVAL = dns_lookup::RETRY_INTERVAL;
+        static constexpr milliseconds DNS_RESOLUTION_DELAY = dns_lookup::RESOLUTION_DELAY;
         static constexpr uint32_t DNS_ATTEMPTS = dns_lookup::ATTEMPTS;
         static constexpr uint32_t MAX_TCP_CONNECTIONS = network_stack::MAX_TCP_CONNECTIONS;
         static constexpr uint32_t MAX_TCP_LISTENERS = network_stack::MAX_TCP_LISTENERS;
@@ -55,12 +56,10 @@ namespace minimaltcpip
 
         //  As a connection would send it, before there are any.
 
-        static control_block_sender::send_result send_tcp(network_stack &stack, const ipv4_endpoints &addresses, const tcp_segment_fields &fields,
-                                                          byte_view payload, stack_time now)
+        static control_block_sender::send_result send_tcp(network_stack &stack, uint32_t link, const ip_endpoints &addresses,
+                                                          const tcp_segment_fields &fields, byte_view payload, stack_time now)
         {
-            network_stack::owner_sender sender(stack, control_block_id(), now);
-
-            return sender.send_tcp(addresses, fields, payload);
+            return stack.send_tcp_by(link, addresses, fields, payload, control_block_id(), now);
         }
 
         static uint32_t owners(const network_stack &stack)
@@ -159,7 +158,7 @@ namespace minimaltcpip
 
                 if (status)
                 {
-                    agree(which, network_stack::INTERFACE_ATTACHED | static_cast<uint32_t>(*status));
+                    agree(which, network_stack::packed(*status, stack.ipv6_state_of(index)));
                 }
             }
 
@@ -182,15 +181,7 @@ namespace minimaltcpip
 
         static bool holds_datagrams(const network_stack &stack)
         {
-            for (const ipv4_output::held_datagram &held : stack.output_.held_)
-            {
-                if (held.used_)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return !stack.output_.shared_.held_.is_empty();
         }
 
         static size_t time_wait_size(const network_stack &stack)
@@ -198,9 +189,9 @@ namespace minimaltcpip
             return stack.time_wait_.size();
         }
 
-        static tcp_time_wait_table::find_result time_wait_entry(const network_stack &stack, const tcp_endpoints &endpoints)
+        static tcp_time_wait_table::find_result time_wait_entry(const network_stack &stack, uint32_t link, const tcp_endpoints &endpoints)
         {
-            return stack.time_wait_.find(endpoints);
+            return stack.time_wait_.find(link, endpoints);
         }
 
         //  Lets go of its stack without closing: the stack still counts it.
@@ -211,11 +202,11 @@ namespace minimaltcpip
             owner.id_ = control_block_id();
         }
 
-        //  Insure that each live control block is found by its own key, and nothing but those and the reserved port is bound.
+        //  Insure that each live control block is found by its own key, and nothing but those and the reserved ports is bound.
 
         static bool dispatcher_agrees(const network_stack &stack)
         {
-            size_t expected = 1;
+            size_t expected = 2;
             bool agrees = true;
 
             auto expect = [&](const dispatch_key &key, control_block_id owner)
@@ -230,7 +221,7 @@ namespace minimaltcpip
 
             auto expect_on_group = [&](dispatch_key key, control_block_id owner)
             {
-                key.interfaces_ = stack.resolve(stack.groups_[stack.signal_index(owner)]).interfaces_;
+                key.interfaces_ = stack.interfaces_of(stack.groups_[stack.signal_index(owner)]);
 
                 if (key.interfaces_ == interface_set())
                 {
@@ -242,7 +233,19 @@ namespace minimaltcpip
             };
 
             stack.echoes_.for_each([&](control_block_id which, const icmp_echo &echo)
-                                   { expect(dispatch_key::for_echo(echo.identifier()), which); });
+                                   {
+                                       const ip_address destination = echo.status().destination_;
+                                       const dispatch_key key = dispatch_key::for_echo(echo.identifier(), interface_set::every(), destination.family());
+
+                                       //  One to a link-local address goes with its link.
+
+                                       if (destination.is_ipv6() && destination.as_ipv6()->is_link_local() && !stack.dispatcher_.find(key))
+                                       {
+                                           expected++;
+                                           return;
+                                       }
+
+                                       expect(key, which); });
 
             stack.lookups_.for_each([&](control_block_id which, const dns_lookup &lookup)
                                     {
@@ -260,7 +263,7 @@ namespace minimaltcpip
 
                                             if (status.state_ != tcp_state::CLOSED)
                                             {
-                                                expect(dispatch_key::for_tcp(status.endpoints_), which);
+                                                expect(dispatch_key::for_tcp(status.endpoints_, interface_set::only(record.link_)), which);
                                             } });
 
             stack.listeners_.for_each([&](control_block_id which, const network_stack::tcp_listener_record &listener)
@@ -271,6 +274,11 @@ namespace minimaltcpip
                 if (stack.links_[i].bound() && (stack.bindings_[i].dhcp_.state() != dhcp_client::client_state::STOPPED))
                 {
                     expect(dispatch_key::for_udp(DHCP_CLIENT_PORT, interface_set::only(i)), stack.binding_id(i));
+                }
+
+                if (stack.links_[i].bound() && (stack.bindings_[i].dhcpv6_.state() != dhcpv6_client::client_state::STOPPED))
+                {
+                    expect(dispatch_key::for_udp(DHCPV6_CLIENT_PORT, interface_set::only(i)), stack.binding_id(i));
                 }
             }
 

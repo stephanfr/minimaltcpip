@@ -42,6 +42,7 @@ namespace
         {
             return echo.on_icmp_error({.destination_ = {.ip_address_ = destination, .port_ = udp_port(0)},
                                        .reporter_ = ROUTER,
+                                       .kind_ = icmp_error_kind::OTHER_UNREACHABLE,
                                        .type_ = icmp_message::DESTINATION_UNREACHABLE,
                                        .code_ = 1,
                                        .sequence_ = sequence,
@@ -127,6 +128,24 @@ namespace
         CHECK_EQUAL(At(0), echo.status().answered_);
     }
 
+    TEST(IcmpEchoTests, OneToAnIpv6HostTakesAReplyOnlyFromIt)
+    {
+        const ip_address host = *ip_address::from_string("::ffff:10.0.2.2");
+        icmp_echo ipv6{host, REQUEST, LENGTH, TIMEOUT, START};
+
+        CHECK_TRUE(ipv6.start(sender).has_value());
+        CHECK_TRUE(sender.echoes_[0].destination_ == host);
+
+        //  DESTINATION is the IPv4 address in it.
+
+        (void)ipv6.on_input({.source_ = DESTINATION, .sequence_ = SEQUENCE, .payload_length_ = LENGTH, .now_ = START}, sender);
+        CHECK_EQUAL(static_cast<int>(State::WAITING), static_cast<int>(ipv6.status().state_));
+
+        (void)ipv6.on_input({.source_ = host, .sequence_ = SEQUENCE, .payload_length_ = LENGTH, .now_ = START}, sender);
+        CHECK_EQUAL(static_cast<int>(State::REPLIED), static_cast<int>(ipv6.status().state_));
+        CHECK_TRUE(ipv6.status().responder_ == host);
+    }
+
     TEST(IcmpEchoTests, AnErrorAboutItSettlesIt)
     {
         CHECK_TRUE(echo.start(sender).has_value());
@@ -138,6 +157,7 @@ namespace
         check_step(Error(), delivery::ACCEPTED, completion_event::SETTLED);
         CheckState(State::UNREACHABLE);
         CHECK_TRUE(echo.status().responder_ == ROUTER);
+        CHECK_TRUE(echo.status().error_kind_ == icmp_error_kind::OTHER_UNREACHABLE);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, echo.status().error_type_);
         CHECK_EQUAL(1, echo.status().error_code_);
         CHECK_EQUAL(START + 5ms, echo.status().answered_);

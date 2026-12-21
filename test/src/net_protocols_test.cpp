@@ -314,7 +314,7 @@ namespace
     static_assert(viewable<const byte_buffer<4> &> && !viewable<byte_buffer<4>>);
     static_assert(has_bytes<const ethernet_frame &> && !has_bytes<ethernet_frame>);
     static_assert(has_payload<const ethernet_frame &> && !has_payload<ethernet_frame>);
-    static_assert(has_bytes<const ipv4_datagram &> && !has_bytes<ipv4_datagram>);
+    static_assert(has_bytes<const ip_datagram &> && !has_bytes<ip_datagram>);
     static_assert(has_bytes<const mac_address &> && !has_bytes<mac_address>);
     static_assert(has_text<const dns_name &> && !has_text<dns_name>);
     static_assert(parsable_as_ipv4<const ethernet_frame &> && !parsable_as_ipv4<ethernet_frame>);
@@ -810,14 +810,14 @@ namespace
 
     ethernet_frame IPv4Frame(uint8_t protocol, byte_view contents, ipv4_address destination = PEER)
     {
-        return ipv4_datagram(protocol, {.source_ = HOST, .destination_ = destination}, 0x1234, {.data_ = contents}).to_frame(HOST_TO_PEER);
+        return ip_datagram(protocol, {.source_ = HOST, .destination_ = destination}, 0x1234, {.data_ = contents}).to_frame(HOST_TO_PEER);
     }
 
     //  The same, carrying 'length' zeros.
 
     ethernet_frame IPv4Frame(uint8_t protocol, size_t length)
     {
-        static const minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> zeros = {};
+        static const minstd::array<uint8_t, ip_datagram::MAX_CONTENTS> zeros = {};
 
         return IPv4Frame(protocol, byte_view(zeros).first(length));
     }
@@ -849,7 +849,7 @@ namespace
 
     TEST(IPv4HeaderTests, AnEmptyDatagramIsJustTheHeader)
     {
-        const ipv4_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1, {});
+        const ip_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1, {});
 
         CHECK_EQUAL(ipv4_header::SIZE, datagram.length());
 
@@ -862,7 +862,7 @@ namespace
 
     TEST(IPv4HeaderTests, ContentsFollowTheHeaderAndTheLongestAreCutOff)
     {
-        static minstd::array<uint8_t, ipv4_datagram::MAX_CONTENTS> data;
+        static minstd::array<uint8_t, ip_datagram::MAX_CONTENTS> data;
         const minstd::array<uint8_t, 4> transport = {0xC1, 0xC2, 0xC3, 0xC4};
 
         for (size_t i = 0; i < data.size(); i++)
@@ -870,19 +870,19 @@ namespace
             data[i] = static_cast<uint8_t>(i * 3);
         }
 
-        const ipv4_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1,
-                                     {.header_ = byte_view(transport), .data_ = byte_view(data)});
+        const ip_datagram datagram(ipv4_header::PROTOCOL_UDP, {.source_ = HOST, .destination_ = PEER}, 1,
+                                   {.header_ = byte_view(transport), .data_ = byte_view(data)});
         const byte_view carried = datagram.bytes().subview(ipv4_header::SIZE);
 
-        CHECK_EQUAL(ipv4_datagram::CAPACITY, datagram.length());
+        CHECK_EQUAL(ip_datagram::CAPACITY, datagram.length());
         CHECK_TRUE(carried.first(sizeof(transport)) == byte_view(transport));
-        CHECK_TRUE(carried.subview(sizeof(transport)) == byte_view(data).first(ipv4_datagram::MAX_CONTENTS - sizeof(transport)));
+        CHECK_TRUE(carried.subview(sizeof(transport)) == byte_view(data).first(ip_datagram::MAX_CONTENTS - sizeof(transport)));
 
         const ethernet_frame frame = datagram.to_frame(HOST_TO_PEER);
         const ipv4_header::parse_result header = ipv4_header::parse(frame);
 
         CHECK_TRUE(header.has_value());
-        CHECK_EQUAL(ipv4_datagram::CAPACITY, header->total_length());
+        CHECK_EQUAL(ip_datagram::CAPACITY, header->total_length());
     }
 
     TEST(IPv4HeaderTests, RejectsEachMalformation)
@@ -986,9 +986,9 @@ namespace
             payload[i] = static_cast<uint8_t>(0xA0 + i);
         }
 
-        const ipv4_datagram datagram = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
-                                                              {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E01, .sequence_ = 7},
-                                                              byte_view(payload));
+        const ip_datagram datagram = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
+                                                            {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E01, .sequence_ = 7},
+                                                            byte_view(payload));
 
         CHECK_EQUAL(ipv4_header::SIZE + icmp_message::HEADER_SIZE + sizeof(payload), datagram.length());
 
@@ -1006,8 +1006,8 @@ namespace
     TEST(IcmpTests, RejectsShortCorruptOrOtherMessages)
     {
         const minstd::array<uint8_t, 4> data = {1, 2, 3, 4};
-        const ipv4_datagram echo = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
-                                                          {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 1, .sequence_ = 2}, byte_view(data));
+        const ip_datagram echo = icmp_echo_datagram_for({.source_ = HOST, .destination_ = PEER}, 1,
+                                                        {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 1, .sequence_ = 2}, byte_view(data));
         const byte_view message = echo.bytes().subview(ipv4_header::SIZE);
 
         const ethernet_frame udp = IPv4Frame(ipv4_header::PROTOCOL_UDP, message);
@@ -1027,6 +1027,36 @@ namespace
         CHECK_PARSE_ERROR(icmp_message::parse_result_code::BAD_CHECKSUM, icmp_message::parse(ipv4_header::parse(corrupted).value()));
     }
 
+    TEST(IcmpTests, EveryTypeAndCodeHasItsErrorKind)
+    {
+        const auto expected = [](uint32_t type, uint32_t code)
+        {
+            switch (type)
+            {
+            case 3:
+                return (code == 2)   ? icmp_error_kind::PROTOCOL_UNREACHABLE
+                       : (code == 3) ? icmp_error_kind::PORT_UNREACHABLE
+                       : (code == 4) ? icmp_error_kind::PACKET_TOO_BIG
+                                     : icmp_error_kind::OTHER_UNREACHABLE;
+            case 11:
+                return icmp_error_kind::TIME_EXCEEDED;
+            case 12:
+                return icmp_error_kind::PARAMETER_PROBLEM;
+            default:
+                return icmp_error_kind::NONE;
+            }
+        };
+
+        for (uint32_t type = 0; type <= UINT8_MAX; type++)
+        {
+            for (uint32_t code = 0; code <= UINT8_MAX; code++)
+            {
+                CHECK_EQUAL(static_cast<int>(expected(type, code)),
+                            static_cast<int>(icmp_message::error_kind(static_cast<uint8_t>(type), static_cast<uint8_t>(code))));
+            }
+        }
+    }
+
     //  An error message from PEER quoting 'quoted', in 'frame', which it points into.
 
     icmp_message ErrorQuoting(ethernet_frame &frame, byte_view quoted)
@@ -1037,8 +1067,8 @@ namespace
         header.append_zeros(icmp_message::HEADER_SIZE - 1);
         header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
 
-        frame = ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = PEER, .destination_ = HOST}, 2,
-                              {.header_ = header.view(), .data_ = quoted})
+        frame = ip_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = PEER, .destination_ = HOST}, 2,
+                            {.header_ = header.view(), .data_ = quoted})
                     .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
 
         return icmp_message::parse(ipv4_header::parse(frame).value()).value();
@@ -1047,8 +1077,8 @@ namespace
     TEST(IcmpTests, QuoteNamesTheEchoThatFailed)
     {
         ethernet_frame error;
-        const ipv4_datagram original = icmp_echo_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
-                                                              {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E03, .sequence_ = 42}, {});
+        const ip_datagram original = icmp_echo_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                            {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 0x5E03, .sequence_ = 42}, {});
 
         minstd::array<uint8_t, ipv4_header::SIZE + icmp_message::HEADER_SIZE> quoted{};
 
@@ -1059,8 +1089,8 @@ namespace
 
         CHECK_TRUE(quote.has_value());
         CHECK_TRUE(quote->echo_request());
-        CHECK_EQUAL(HOST.value(), quote->source().value());
-        CHECK_EQUAL(ipv4_address(192, 0, 2, 1).value(), quote->destination().value());
+        CHECK_TRUE(quote->source() == HOST);
+        CHECK_TRUE(quote->destination() == ipv4_address(192, 0, 2, 1));
         CHECK_EQUAL(0x5E03, quote->identifier());
         CHECK_EQUAL(42, quote->sequence());
         CHECK_EQUAL(original.length(), quote->total_length());
@@ -1075,7 +1105,7 @@ namespace
         CHECK_FALSE(udp_quote->echo_request());
 
         quoted[0] = 0x65;
-        CHECK_PARSE_ERROR(icmp_quote::parse_result_code::NOT_IPV4, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
+        CHECK_PARSE_ERROR(icmp_quote::parse_result_code::WRONG_VERSION, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
         quoted[0] = 0x44;
         CHECK_PARSE_ERROR(icmp_quote::parse_result_code::BAD_HEADER_LENGTH, icmp_quote::parse(ErrorQuoting(error, byte_view(quoted))));
     }
@@ -1083,11 +1113,11 @@ namespace
     TEST(IcmpTests, QuoteNamesTheTcpSegmentThatFailed)
     {
         ethernet_frame error;
-        const ipv4_datagram original = tcp_segment_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
-                                                       {.ports_ = {.source_ = tcp_port(49152), .destination_ = tcp_port(443)},
-                                                        .sequence_ = tcp_sequence(0xDEADBEEF),
-                                                        .control_ = {.syn_ = true}},
-                                                       {});
+        const ip_datagram original = tcp_segment_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                     {.ports_ = {.source_ = tcp_port(49152), .destination_ = tcp_port(443)},
+                                                      .sequence_ = tcp_sequence(0xDEADBEEF),
+                                                      .control_ = {.syn_ = true}},
+                                                     {});
 
         //  Only the 8 bytes a router must quote.
 
@@ -1104,8 +1134,8 @@ namespace
 
         //  And none of it for UDP.
 
-        const ipv4_datagram datagram = udp_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
-                                                        {.source_ = udp_port(49152), .destination_ = udp_port(53)}, {});
+        const ip_datagram datagram = udp_datagram_for({.source_ = HOST, .destination_ = ipv4_address(192, 0, 2, 1)}, 9,
+                                                      {.source_ = udp_port(49152), .destination_ = udp_port(53)}, {});
         const icmp_quote::parse_result udp_quote = icmp_quote::parse(ErrorQuoting(error, datagram.bytes().first(ipv4_header::SIZE + 8)));
 
         CHECK_TRUE(udp_quote.has_value());

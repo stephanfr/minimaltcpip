@@ -24,6 +24,7 @@
 #include "control_block_sender.h"
 #include "control_block_table.h"
 #include "dhcp.h"
+#include "dhcpv6.h"
 #include "dns.h"
 #include "dns_lookup.h"
 #include "ethernet.h"
@@ -32,14 +33,26 @@
 #include "icmp.h"
 #include "icmp_echo.h"
 #include "interface_configuration.h"
+#include "ip_address.h"
+#include "ip_datagram.h"
+#include "ip_endpoints.h"
+#include "ip_output.h"
+#include "ip_packet.h"
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "ipv4_link.h"
-#include "ipv4_output.h"
-#include "ipv4_reassembly.h"
+#include "ipv6_addresses.h"
+#include "ipv6_configuration.h"
+#include "ipv6_interface.h"
+#include "ipv6_link.h"
+#include "ip_reassembly.h"
 #include "link_device.h"
+#include "mld_messages.h"
+#include "mld_reporter.h"
+#include "neighbour_messages.h"
 #include "network_interface.h"
 #include "network_stack_limits.h"
+#include "router_list.h"
 #include "secure_random.h"
 #include "stack_counters.h"
 #include "stack_key.h"
@@ -55,21 +68,21 @@
 
 namespace minimaltcpip
 {
-	//  The IPv4 stack over the configured interfaces: Ethernet, ARP, IPv4, ICMP echo, UDP, TCP, a DHCP client per
-	//      interface and a DNS resolver.  Any task may call it, or an owner it gave out: each call that needs the stack's
-	//      lock takes it from the stack_platform, and none is ever made holding it.  One task, the network task, calls
-	//      run_once() in a loop.  The time is the platform's clock, read under the lock.
+	//  The stack over the configured interfaces: Ethernet, ICMP echo, UDP, TCP and a DNS resolver; for IPv4, ARP and a
+	//      DHCP client per interface; and for IPv6, Neighbour Discovery, addresses made from what routers advertise, and
+	//      multicast listener reports.  DNS is over IPv4 alone so far.  Any task may call it, or an owner it gave
+	//      out: each call that needs the stack's lock takes it from the stack_platform, and none is ever made holding it.
+	//      One task, the network task, calls run_once() in a loop.  The time is the platform's clock, read under the lock.
 	//
 	//      frame_classifier decides what to do with a frame, and execute() does it.  A packet for a control block (an
 	//      echo, a lookup, a socket, a TCP connection or listener, or an interface's DHCP client) reaches it through
 	//      frame_dispatcher.  The control block returns what it did as a step, which the stack counts and, if something
-	//      completed, signals to its owner.  Everything the stack sends goes out through ipv4_output.
+	//      completed, signals to its owner.  Everything the stack sends goes out through ip_output.
 	//
-	//      A link that has come up again may be on another network, so its address, static or leased, goes out of use
-	//      until ARP has checked it again.  Every call that can send with it notices that first, so the order of calls
-	//      doesn't matter.
+	//      A link that has come up again may be on another network, so its addresses go out of use until they have been
+	//      checked again.  Every call that can send with one notices that first, so the order of calls doesn't matter.
 	//
-	//      It holds its tables and queues inline, some 70 KB with the default limits, and its TCP connections' buffers in
+	//      It holds its tables and queues inline, some 90 KB with the default limits, and its TCP connections' buffers in
 	//      an allocation of their own.  create() allocates both at once, and is the only way to make one, so none can be
 	//      on a task stack or without a key.
 
@@ -103,13 +116,18 @@ namespace minimaltcpip
 			interface_configuration        requested_;			   //  static, in use once claim_ has checked it
 			address_claim                  claim_;
 			dhcp_client                    dhcp_;
-			uint32_t                       link_ups_ = 0;		   //  the interface's count when last seen
+			uint32_t                       link_ups_ = 0;		   //  the interface's count when IPv4 last saw it
 			uint32_t                       generation_ = 0;		   //  advances each time an interface is attached or detached
 			minstd::optional<stack_time>   release_by_;			   //  while a release waits for ARP
+
+			ipv6_settings                  ipv6_;				   //  the secret always there once it is on
+			mld_reporter                   reporter_;
+			dhcpv6_client                  dhcpv6_;				   //  runs while IPv6 follows routers
+			uint32_t                       ipv6_link_ups_ = 0;	   //  IPv6's own, so starting one family can't hide a link-up from the other
 		};
 
-		using route_result = ipv4_output::route_result;
-		using send_result_code = ipv4_output::send_result_code;
+		using route_result = ip_route_result;
+		using send_result_code = control_block_sender::send_result_code;
 		using index_result = minstd::value_result<minstd::simple_success_or_failure, uint32_t>;
 		using binding_index_result = minstd::value_result<minimaltcpip::interface_result_code, uint32_t>;
 
@@ -126,12 +144,15 @@ namespace minimaltcpip
 
 		struct tcp_connection_record
 		{
-			tcp_connection_record( const tcp_connection_setup&        setup,
+			tcp_connection_record( uint32_t                           link,
+                                   const tcp_connection_setup&        setup,
                                    tcp_buffer_regions                 buffers ) noexcept
-				: block_(setup, buffers)
+				: link_(link),
+				  block_(setup, buffers)
 			{
 			}
 
+			uint32_t                       link_;				   //  the one it stays on
 			tcp_connection_block           block_;
 			tcp_keeper                     keeper_ = tcp_keeper::OWNER;
 			control_block_id               listener_;
@@ -181,7 +202,56 @@ namespace minimaltcpip
 			stack_time            now_;
 		};
 
-		//  What a control block sends with.  It hears of a datagram that is held for ARP and then dropped.
+		//  What a link's IPv6 addresses, router list and listener reports send goes out on that link.
+
+		class ipv6_sender : public ipv6_addresses_sender, public router_list_sender, public mld_reporter_sender
+		{
+		public:
+			ipv6_sender( ipv6_output&        output,
+                         uint32_t            link,
+                         stack_time          now )
+				: output_(output),
+				  link_(link),
+				  now_(now)
+			{
+			}
+
+			minstd::simple_result send_neighbour_solicitation( const neighbour_solicitation&        solicitation,
+                                                               const ipv6_address&                  destination ) override;
+
+			void                  send_neighbour_advertisement( const neighbour_advertisement&        advertisement,
+                                                                const ipv6_address&                   destination ) override;
+
+			minstd::simple_result send_router_solicitation() override;
+
+			minstd::simple_result send_listener_report( const ip_datagram&        report ) override;
+
+		private:
+			ipv6_output&          output_;
+			uint32_t              link_;
+			stack_time            now_;
+		};
+
+		//  What a link's DHCPv6 client sends goes from its link-local address to the servers' group.
+
+		class dhcpv6_link_sender : public dhcpv6_sender
+		{
+		public:
+			dhcpv6_link_sender( network_stack&        stack,
+                                uint32_t              link )
+				: stack_(stack),
+				  link_(link)
+			{
+			}
+
+			minstd::simple_result send_dhcpv6( byte_view        message ) override;
+
+		private:
+			network_stack&        stack_;
+			uint32_t              link_;
+		};
+
+		//  What a control block sends with.  It hears of a datagram that is held for its next hop and then dropped.
 
 		class owner_sender : public control_block_sender
 		{
@@ -199,11 +269,11 @@ namespace minimaltcpip
                                   const udp_endpoint&        destination,
                                   byte_view                  payload ) override;
 
-			send_result send_echo_request( ipv4_address                   destination,
+			send_result send_echo_request( const ip_address&              destination,
                                            const icmp_echo_fields&        fields,
                                            size_t                         payload_length ) override;
 
-			send_result send_tcp( const ipv4_endpoints&          addresses,
+			send_result send_tcp( const ip_endpoints&            addresses,
                                   const tcp_segment_fields&      fields,
                                   const byte_pieces&             payload ) override;
 
@@ -292,12 +362,12 @@ namespace minimaltcpip
 		static_assert(RECEIVE_BATCH % LOCKED_FRAMES == 0);
 		static_assert(network_stack_limits::MAX_NETWORK_INTERFACES <= 32, "run_once() notes them in a 32-bit set");
 
-		static constexpr milliseconds        HOLD_TIME = ipv4_output::HOLD_TIME;
+		static constexpr milliseconds        HOLD_TIME = held_datagrams::HOLD_TIME;
 		static constexpr milliseconds        MAX_RELEASE_WAIT = arp_cache::RETRY_INTERVAL * arp_cache::MAX_REQUESTS;
-		static constexpr size_t              MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;
+		static constexpr size_t              MAX_ECHO_PAYLOAD = icmp_message::MAX_ECHO_DATA;		   //  to IPv4; to IPv6, icmpv6::MAX_ECHO_DATA
 		static constexpr milliseconds        MAX_ECHO_TIMEOUT = network_stack_limits::MAX_ECHO_TIMEOUT;
 
-		static constexpr size_t        MAX_UDP_PAYLOAD = udp_datagram::MAX_PAYLOAD;
+		static constexpr size_t        MAX_UDP_PAYLOAD = udp_datagram::MAX_PAYLOAD;		   //  to IPv4; udp_datagram::max_payload() is each family's
 
 		static constexpr milliseconds        ICMP_ERROR_INTERVAL = network_stack_limits::ICMP_ERROR_INTERVAL;
 
@@ -334,6 +404,7 @@ namespace minimaltcpip
 		using lookup_status = minimaltcpip::lookup_status;
 
 		using address_state = minimaltcpip::address_state;
+		using ipv6_state = minimaltcpip::ipv6_state;
 		using interface_progress = minimaltcpip::interface_progress;
 		using dhcp_status = minimaltcpip::dhcp_status;
 
@@ -362,6 +433,7 @@ namespace minimaltcpip
 		};
 
 		using interface_result_code = minimaltcpip::interface_result_code;
+		using start_ipv6_result_code = minimaltcpip::start_ipv6_result_code;
 		using configure_result_code = minimaltcpip::configure_result_code;
 
 		enum class start_echo_result_code : uint32_t
@@ -372,6 +444,7 @@ namespace minimaltcpip
 			BAD_TIMEOUT,			//  not between 1 ms and MAX_ECHO_TIMEOUT
 			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks
 			NO_ROUTE,
+			AMBIGUOUS_LINK,			//  a link-local address, on a group with several members it could be on
 			NOT_SENT,				//  the interface refused it
 		};
 
@@ -396,9 +469,10 @@ namespace minimaltcpip
 			SUCCESS = 0,
 			BAD_PORT,
 			BAD_TIMEOUT,			//  give_up_after_ isn't positive
-			BAD_LOCAL_ADDRESS,		//  every member the route could use is pinned to an address not in use
+			BAD_LOCAL_ADDRESS,		//  every member is pinned, to an address not in use or of the other family
 			BAD_DESTINATION,		//  one no host can have, a broadcast, or one of our addresses or networks (MUST-46)
 			NO_ROUTE,
+			AMBIGUOUS_LINK,			//  a link-local address, on a group with several members it could be on
 			NO_FREE_CONNECTION,
 		};
 
@@ -448,8 +522,8 @@ namespace minimaltcpip
 
 		network_stack&               operator=( const network_stack& ) = delete;
 
-		//  Attaches an interface with no address: configure() or start_dhcp() gives it one.  run_once() reads it, and its
-		//      activity rings the network task.
+		//  Attaches an interface with no address: configure() or start_dhcp() gives it one for IPv4, and start_ipv6() turns
+		//      IPv6 on.  run_once() reads it, and its activity rings the network task.
 
 		attach_result                attach( network_interface&        interface );
 
@@ -502,6 +576,10 @@ namespace minimaltcpip
 		static minstd::string_view   to_string( create_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( address_state        state ) noexcept;
+
+		static minstd::string_view   to_string( ipv6_state        state ) noexcept;
+
+		static minstd::string_view   to_string( start_ipv6_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( attach_result_code        code ) noexcept;
 
@@ -576,8 +654,10 @@ namespace minimaltcpip
 		stack_statistics        statistics_;
 
 		ipv4_links                                         links_;
+		ipv6_links                                         ipv6_links_;
+		ipv6_configurations                                ipv6_configurations_{};		   //  what the links' addresses come to: follow_ipv6() keeps it so
 		minstd::array<binding_record, MAX_BINDINGS>        bindings_;
-		ipv4_output                                        output_;
+		ip_output                                          output_;
 
 		control_block_table<icmp_echo, control_block_kind::ECHO, MAX_ECHOES>                    echoes_;
 		control_block_table<dns_lookup, control_block_kind::LOOKUP, MAX_LOOKUPS>                lookups_;
@@ -587,7 +667,7 @@ namespace minimaltcpip
 		control_block_table<tcp_listener_record, control_block_kind::TCP_LISTENER, MAX_TCP_LISTENERS>        listeners_;
 
 		dns_cache               dns_cache_;
-		ipv4_reassembler        reassembler_;
+		ip_reassembler        reassembler_;
 		frame_dispatcher        dispatcher_;
 
 		completion_signals<MAX_OWNERS>                                     signals_;
@@ -624,7 +704,17 @@ namespace minimaltcpip
 			complete({.which_ = binding_id(index), .event_ = completion_event::ADDRESS_CHANGED});
 		}
 
-		//  The same route, counted as IP_NO_ROUTE if there is none.
+		//  Where a link-local address could be: the members with IPv6 on, up or not, less those pinned to an IPv4 address.
+
+		interface_set                links_of( const group_members&        group ) const;
+
+		//  The way a group sends to 'destination'.
+
+		route_result                 route( const group_members&        group,
+                                            const ip_address&           destination,
+                                            ip_destinations             allowed ) const;
+
+		//  The way it is given, counted as IP_NO_ROUTE if there is none.
 
 		route_result                 counted( const route_result&        way ) noexcept
 		{
@@ -644,7 +734,11 @@ namespace minimaltcpip
 		static constexpr uint32_t    TCP_ENDING_SHIFT = 4;
 		static constexpr uint32_t    INTERFACE_ATTACHED = 1U << 2;
 
+		static constexpr uint32_t    IPV6_STATE_SHIFT = 3;
+
 		static_assert(static_cast<uint32_t>(address_state::CONFLICT) < INTERFACE_ATTACHED);
+		static_assert((1U << IPV6_STATE_SHIFT) > INTERFACE_ATTACHED);
+		static_assert((static_cast<uint32_t>(ipv6_state::CONFLICT) << IPV6_STATE_SHIFT) <= completion_signals<MAX_OWNERS>::MAX_STATE);
 
 		static_assert(static_cast<uint32_t>(tcp_state::TIME_WAIT) < (1U << TCP_ENDING_SHIFT));
 		static_assert((static_cast<uint32_t>(tcp_ending::UNREACHABLE) << TCP_ENDING_SHIFT) <= completion_signals<MAX_OWNERS>::MAX_STATE);
@@ -657,9 +751,17 @@ namespace minimaltcpip
 			return static_cast<uint32_t>(status.state_) | (static_cast<uint32_t>(status.ending_) << TCP_ENDING_SHIFT);
 		}
 
+		static constexpr uint32_t    packed( address_state        address,
+                                             ipv6_state           ipv6 ) noexcept
+		{
+			return INTERFACE_ATTACHED | static_cast<uint32_t>(address) | (static_cast<uint32_t>(ipv6) << IPV6_STATE_SHIFT);
+		}
+
 		static constexpr interface_progress unpacked_interface( uint32_t        state ) noexcept
 		{
-			return {.attached_ = (state & INTERFACE_ATTACHED) != 0, .address_ = static_cast<address_state>(state & (INTERFACE_ATTACHED - 1))};
+			return {.attached_ = (state & INTERFACE_ATTACHED) != 0,
+			        .address_ = static_cast<address_state>(state & (INTERFACE_ATTACHED - 1)),
+			        .ipv6_ = static_cast<ipv6_state>(state >> IPV6_STATE_SHIFT)};
 		}
 
 		static constexpr tcp_progress unpacked_progress( uint32_t        state ) noexcept
@@ -718,8 +820,9 @@ namespace minimaltcpip
                                                     const ethernet_frame&        frame,
                                                     stack_time                   now );
 
-		//  Timers: ARP retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and leases, TCP
-		//      retransmissions and TIME-WAIT.  Closing a TCP connection or listener makes them due at once.
+		//  Timers: ARP and neighbour retries and expiry, held datagrams, address checks, releases, DHCP and DNS retries and
+		//      leases, router solicitations, listener reports, TCP retransmissions and TIME-WAIT.  Closing a TCP connection
+		//      or listener makes them due at once.
 
 		void                         run_timers( stack_time        now );
 
@@ -764,14 +867,13 @@ namespace minimaltcpip
 		//  DETACHED for an id that no longer names an attached interface.
 
 		binding_index_result         find( control_block_id        binding ) const;
-		index_result                 binding_with( ipv4_address    address ) const;
 
-		//  Stops what runs on the binding and drops its address, sending nothing; the interface stays attached.  Whether
-		//      it had an address in use.
+		//  Stops what runs on the binding for IPv4 and drops its address, sending nothing; the interface stays attached.
+		//      Whether it had an address in use.
 
 		bool                         clear_address( uint32_t        index );
 
-		//  Clears the address and detaches the interface.
+		//  Clears its addresses and detaches the interface.
 
 		void                         forget_binding( uint32_t        index );
 
@@ -785,8 +887,8 @@ namespace minimaltcpip
 
 		udp_port                     ephemeral_port();
 
-		//  Frees an owner's control block and whatever it holds in the dispatcher.  A datagram still held for ARP keeps
-		//      the id, which no longer names anything.
+		//  Frees an owner's control block and whatever it holds in the dispatcher.  A datagram still held for its next hop
+		//      keeps the id, which no longer names anything.
 
 		void                         close( control_block_id        owner );
 
@@ -806,14 +908,14 @@ namespace minimaltcpip
 
 		udp_socket::error_result     take_udp_error( control_block_id        socket ) noexcept;
 
-		tcp_port                     tcp_ephemeral_port( const ipv4_address&        local,
+		tcp_port                     tcp_ephemeral_port( uint32_t                   link,
+                                                        const ip_address&          local,
                                                         const tcp_endpoint&        remote );
 
-		//  A connection in a free slot, its key bound, which has sent nothing yet.
+		//  A connection in a free slot, its key bound, which has sent nothing yet.  'way' leads to its peer.
 
 		control_block_id             open_connection( const tcp_endpoints&        endpoints,
-                                                     uint32_t                    link_mtu,
-                                                     uint32_t                    path_mtu,
+                                                     const ip_route&             way,
                                                      milliseconds                give_up_after,
                                                      bool                        no_delay,
                                                      stack_time                  now );
@@ -832,10 +934,20 @@ namespace minimaltcpip
                                                   const classification&        decided,
                                                   stack_time                   now );
 
-		//  Gives every connection the path MTU now in use to its peer, not only the one whose segment was too big (RFC
-		//      1191 6.1).
+		//  Out of the link the connection is on, so a change of route can't change it.
 
-		void                         path_mtu_fell( stack_time                   now );
+		control_block_sender::send_result send_tcp_by( uint32_t                         link,
+                                                      const ip_endpoints&              addresses,
+                                                      const tcp_segment_fields&        fields,
+                                                      const byte_pieces&               payload,
+                                                      control_block_id                 owner,
+                                                      stack_time                       now );
+
+		//  Gives every connection on the link the path MTU now in use to its peer, not only the one whose segment was too
+		//      big (RFC 1191 6.1).
+
+		void                         path_mtu_fell( uint32_t        link,
+                                                    stack_time      now );
 
 		//  RFC 9293 3.10.7.2: a SYN opens a connection, an ACK is answered with a RST, and anything else is dropped.
 
@@ -883,14 +995,16 @@ namespace minimaltcpip
 		//  A segment for a connection in TIME-WAIT.  False when the table doesn't hold it, or gave up a SYN for a
 		//      listener to take.
 
-		bool                         time_wait_input( const classification&        decided,
+		bool                         time_wait_input( uint32_t                     binding,
+                                                      const classification&        decided,
                                                       stack_time                   now );
 
 		void                         close_connection( control_block_id        connection );
 
-		//  Ends the connections from 'address' without a word (RFC 9293 3.10.4 has no peer to tell).
+		//  Ends the link's connections from 'address' without a word (RFC 9293 3.10.4 has no peer to tell).
 
-		void                         lose_tcp_address( ipv4_address        address );
+		void                         lose_tcp_address( uint32_t                 link,
+                                                       const ip_address&        address );
 
 		//  Without the lock: what the connection's sending and receiving tasks call.
 
@@ -943,6 +1057,63 @@ namespace minimaltcpip
 		attached_interface::begin_release_result  begin_release_for( control_block_id        binding,
                                                                      stack_time              now );
 
+		attached_interface::start_ipv6_result     start_ipv6_for( control_block_id         binding,
+                                                              const ipv6_settings&     settings,
+                                                              stack_time               now );
+
+		attached_interface::stop_ipv6_result      stop_ipv6_for( control_block_id        binding );
+
+		attached_interface::ipv6_status_result    ipv6_status_for( control_block_id        binding ) const;
+
+		attached_interface::ipv6_neighbours_result ipv6_neighbours_for( control_block_id        binding ) const;
+
+		ipv6_state                   ipv6_state_of( uint32_t        index ) const;
+
+		//  As its settings say, from nothing.  It must be off.
+
+		void                         begin_ipv6( uint32_t        index,
+                                                 stack_time      now );
+
+		//  Forgets everything IPv6 has on the link, sending nothing.  Whether it was on.
+
+		bool                         clear_ipv6( uint32_t        index );
+
+		//  The link came up again, perhaps on another network: it starts again as it did.
+
+		void                         recheck_ipv6( uint32_t        index,
+                                                   stack_time      now );
+
+		//  Its addresses from now on.  What TCP connections had one that is gone end with it.
+
+		void                         use_ipv6( uint32_t                         index,
+                                               const ipv6_configuration&        latest );
+
+		//  After any call that can change the link's addresses: tells the classifier, TCP, the listener reports and the
+		//      interface's owner.
+
+		void                         follow_ipv6( uint32_t        index,
+                                                  stack_time      now );
+
+		void                         poll_ipv6( uint32_t        index,
+                                                stack_time      now );
+
+		//  The DHCPv6 client, started afresh with its port bound, or stopped with it unbound.
+
+		void                         start_dhcpv6( uint32_t        index );
+
+		void                         stop_dhcpv6( uint32_t        index );
+
+		//  Asks the client for as much as the routers' flags say, once the link-local address is usable.
+
+		void                         follow_routers( uint32_t        index,
+                                                     stack_time      now );
+
+		//  A lease goes into the link's addresses, the only one from DHCPv6 there.
+
+		void                         apply_dhcpv6( uint32_t                    index,
+                                                   dhcpv6_client::event        event,
+                                                   stack_time                  now );
+
 		//  Whether a release must wait for ARP: there is a lease, a route to its server over a link that is up, and the
 		//      next hop's hardware address isn't known yet.
 
@@ -957,29 +1128,85 @@ namespace minimaltcpip
 		void                         finish_release( uint32_t        binding,
                                                      stack_time      now );
 
-		//  Where a lookup started now would get its answer.
+		//  The server a lookup started now would ask, and what from: a server configured before one learned from DHCP or
+		//      a router, IPv4's before IPv6's, and the group's members in order.
 
-		minstd::optional<dns_source> find_dns_source( const ipv4_output::route_candidates&        candidates ) const;
+		minstd::optional<dns_source> find_dns_source( const group_members&        group ) const;
 
-		//  A group's members as they stand: the links a route may take, the interfaces it receives on, and whether a
-		//      member was left out of the links as its pinned address isn't in use.
+		minstd::optional<ip_address> dns_server_of( uint32_t        index,
+                                                    ip_family       family,
+                                                    bool            configured ) const;
+
+		//  Whether a member that is up has an address of the family that isn't link-local, as getaddrinfo()'s
+		//      AI_ADDRCONFIG asks, so that IPv6 that reaches only its link adds no AAAA query to every lookup.
+
+		bool                         reaches_past_link( const group_members&        group,
+                                                        ip_family                   family ) const;
+
+		//  The one member a lookup's queries leave by: its server's interface, pinned to the address they are sent from.
+
+		static group_members         lookup_member( const dns_source&        source );
+
+		//  visit(index, pin) for each member still attached, in order, 'pin' being the address it is pinned to, if it is.
+
+		template <typename Visit>
+		void                         for_each_member( const group_members&        group,
+                                                      Visit&&                     visit ) const
+		{
+			const minstd::optional<ip_address> no_pin;
+
+			for (uint32_t i = 0; i < MAX_BINDINGS; i++)
+			{
+				if (group.every_)
+				{
+					visit(i, no_pin);
+				}
+				else if (const minstd::optional<group_member> &member = group.members_[i])
+				{
+					if (const binding_index_result index = find(member->interface_))
+					{
+						visit(*index, member->address_);
+					}
+				}
+			}
+		}
+
+		//  Those it receives on, whatever each is pinned to.
+
+		interface_set                interfaces_of( const group_members&        group ) const;
+
+		//  The members that can send to a family as they stand, and whether any was left out for what it is pinned to: an
+		//      address of the other family, or one not in use.
 
 		struct resolved_group
 		{
-			ipv4_output::route_candidates        candidates_;
-			interface_set                        interfaces_;
+			ip_route_candidates                  candidates_;
 			bool                                 pin_missed_ = false;
 		};
 
-		resolved_group               resolve( const group_members&        group ) const;
+		resolved_group               resolve( const group_members&        group,
+                                              ip_family                   family ) const;
 
-		//  Whether a socket or listener takes what reaches it on the interface: one of its members, at its pinned address.
+		//  What the group's first usable member on the interface is pinned to, if it is.
 
-		bool                         admits( control_block_id        owner,
-                                             uint32_t                index ) const;
+		minstd::optional<ip_address> pin_on( uint32_t                    index,
+                                             const group_members&        group,
+                                             ip_family                   family ) const;
+
+		//  In use on the interface.
+
+		bool                         has_address( uint32_t                 index,
+                                                  const ip_address&        address ) const noexcept;
+
+		//  Whether a socket, listener or lookup takes what reaches it on the interface: one of its members there is pinned to no
+		//      address, or to one in use that this was sent to, or that heard it sent to everyone.
+
+		bool                         admits( control_block_id         owner,
+                                             uint32_t                 index,
+                                             const ip_address&        asked ) const;
 
 		start_echo_result            start_echo( const group_members&       group,
-                                                 ipv4_address               destination,
+                                                 const ip_address&          destination,
                                                  const echo_request&        request,
                                                  milliseconds               timeout,
                                                  stack_time                 now );
@@ -1010,8 +1237,11 @@ namespace minimaltcpip
                                                  const immediate_reply&        reply,
                                                  stack_time                    now );
 
-		//  Only to a next hop whose hardware address is known, as for an ICMP error: a forged source must not cost an
-		//      ARP exchange.
+		void                         send_echo_reply( uint32_t                      binding,
+                                                      const immediate_reply&        reply,
+                                                      stack_time                    now );
+
+		//  Only to a next hop whose hardware address is known, as for an ICMP error.
 
 		void                         send_tcp_reset( uint32_t                      binding,
                                                      const immediate_reply&        reset,
@@ -1022,19 +1252,29 @@ namespace minimaltcpip
                                                   stack_time               now );
 
 		void                         observe_redirect( uint32_t                   binding,
-                                                       const ipv4_header&         packet,
+                                                       const ip_packet&           packet,
                                                        const icmp_message&        message,
                                                        stack_time                 now );
 
+		//  An IPv6 redirect included.
+
+		void                         observe_neighbour( uint32_t                       index,
+                                                        const neighbour_message&       message,
+                                                        stack_time                     now );
+
+		void                         observe_router( uint32_t                         index,
+                                                     const router_advertisement&      advertisement,
+                                                     stack_time                       now );
+
 		void                         reassemble( uint32_t                  binding,
-                                                 const ipv4_header&        fragment,
+                                                 const ip_fragment&        fragment,
                                                  stack_time                now );
 
 		void                         dispatch( uint32_t                     binding,
                                                const classification&        decided,
                                                stack_time                   now );
 
-		//  From an ICMP error: the path MTU now in use for the datagram's destination, if the error was fragmentation needed.
+		//  From an ICMP error: the path MTU now in use for the datagram's destination, if the error was PACKET_TOO_BIG.
 
 		minstd::optional<uint32_t>   learn_path_mtu( uint32_t                     binding,
                                                      const classification&        decided,
@@ -1085,10 +1325,10 @@ namespace minimaltcpip
                                                    const udp_endpoint&        destination,
                                                    byte_view                  payload ) const;
 
-		//  From the way's address, checked against the MTU first.
+		//  Checked against the MTU first.
 
-		control_block_sender::send_result send_udp_by( const ipv4_output::route_entry&   way,
-                                                       udp_port                          source_port,
+		control_block_sender::send_result send_udp_by( const ip_route&                   way,
+                                                       const udp_endpoint&               source,
                                                        const udp_endpoint&               destination,
                                                        byte_view                         payload,
                                                        control_block_id                  owner,
@@ -1099,17 +1339,26 @@ namespace minimaltcpip
 		step                         deliver_dhcp( uint32_t                binding,
                                                    const udp_input&        input );
 
+		step                         deliver_dhcpv6( uint32_t                binding,
+                                                     const udp_input&        input );
+
 		//  Nothing for an owner that is gone, or NO_OWNER.
 
 		void                         on_send_failed( control_block_id        owner,
                                                      send_failure            failure ) override;
 
-		//  What was learned or held under the binding's address, which is changing.
+		//  What was learned or held under the binding's IPv4 address, which is changing.
 
-		void                         forget_link_state( uint32_t        binding );
+		void                         forget_ipv4_state( uint32_t        binding );
 
-		//  An error about the datagram 'quote' begins, unless RFC 1122 3.2.2 forbids one, it is rate-limited, or the next
-		//      hop isn't known: a forged source must not cost an ARP exchange.
+		//  The endpoints of the datagram 'quote' begins, if RFC 1122 3.2.2 or RFC 4443 2.4 (e) lets us send its source this error.
+
+		minstd::optional<ip_endpoints> answerable( uint32_t                        binding,
+                                                   byte_view                       quote,
+                                                   const icmp_error_fields&        error ) const;
+
+		//  Nothing unless it is answerable(), nor when it is rate-limited or the next hop isn't known: a forged source must
+		//      not cost an exchange to find one.
 
 		void                         send_icmp_error( uint32_t                        binding,
                                                       byte_view                       quote,

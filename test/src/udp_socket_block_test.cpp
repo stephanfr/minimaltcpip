@@ -62,6 +62,20 @@ namespace
         CHECK_EQUAL(static_cast<int>(ReceiveCode::EMPTY), static_cast<int>(socket.take_error().result_code()));
     }
 
+    TEST(UdpSocketBlockTests, GivesTheAddressesOfAnIpv6Datagram)
+    {
+        const ip_address peer = *ip_address::from_string("2001:db8::2");
+        const ip_address ours = *ip_address::from_string("2001:db8::15");
+
+        (void)socket.on_input({.destination_ = ours, .source_ = {.ip_address_ = peer, .port_ = udp_port(53)}}, sender);
+
+        const udp_socket_block::receive_result received = socket.receive();
+
+        CHECK_TRUE(received.has_value());
+        CHECK_TRUE(received->source_.ip_address_ == peer);
+        CHECK_TRUE(received->destination_ == ours);
+    }
+
     TEST(UdpSocketBlockTests, QueuesUpToItsDepthThenCountsTheDrops)
     {
         check_step(Input(0), delivery::ACCEPTED, completion_event::RECEIVED);
@@ -148,6 +162,7 @@ namespace
         {
             check_step(socket.on_icmp_error({.destination_ = {.ip_address_ = PEER, .port_ = udp_port(7)},
                                              .reporter_ = ROUTER,
+                                             .kind_ = icmp_message::error_kind(icmp_message::DESTINATION_UNREACHABLE, code),
                                              .type_ = icmp_message::DESTINATION_UNREACHABLE,
                                              .code_ = code}),
                        delivery::ACCEPTED, completion_event::ERROR_REPORTED);
@@ -159,6 +174,7 @@ namespace
         CHECK_TRUE(error->destination_.ip_address_ == PEER);
         CHECK_EQUAL(udp_port(7), error->destination_.port_);
         CHECK_TRUE(error->reporter_ == ROUTER);
+        CHECK_TRUE(error->kind_ == icmp_error_kind::PORT_UNREACHABLE);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, error->type_);
         CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, error->code_);
 

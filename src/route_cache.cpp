@@ -6,7 +6,7 @@
 
 namespace minimaltcpip
 {
-    route_cache::gateway_result route_cache::gateway_for(uint32_t link, ipv4_address destination) const noexcept
+    route_cache::gateway_result route_cache::gateway_for(uint32_t link, ip_address destination) const noexcept
     {
         const auto route = entries_.find([&](const entry &held)
                                          { return held.is_for(link, destination); });
@@ -19,26 +19,26 @@ namespace minimaltcpip
         return route->gateway_ip_address_;
     }
 
-    void route_cache::learn(uint32_t link, ipv4_address destination, ipv4_address gateway, stack_time now) noexcept
+    void route_cache::learn(uint32_t link, ip_address destination, ip_address gateway, stack_time now) noexcept
     {
         entries_.replace([&](const entry &held)
                          { return held.is_for(link, destination); },
                          {.link_ = link, .destination_ = destination, .gateway_ip_address_ = gateway, .expires_ = now + LIFETIME});
     }
 
-    void route_cache::forget(uint32_t link) noexcept
+    void route_cache::forget(uint32_t link, ip_family family) noexcept
     {
         entries_.forget([&](const entry &held)
-                        { return held.link_ == link; });
+                        { return (held.link_ == link) && (held.destination_.family() == family); });
     }
 
-    void route_cache::forget_destination(uint32_t link, ipv4_address destination) noexcept
+    void route_cache::forget_destination(uint32_t link, ip_address destination) noexcept
     {
         entries_.forget([&](const entry &held)
                         { return held.is_for(link, destination); });
     }
 
-    void route_cache::forget_gateway(uint32_t link, ipv4_address gateway) noexcept
+    void route_cache::forget_gateway(uint32_t link, ip_address gateway) noexcept
     {
         entries_.forget([&](const entry &held)
                         { return (held.link_ == link) && (held.gateway_ip_address_ == gateway); });

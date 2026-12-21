@@ -52,7 +52,6 @@ namespace
         const dispatch_key udp = dispatch_key::for_udp(PORT, interface_set::only(2));
         const dispatch_key echo = dispatch_key::for_echo(PORT.value());
 
-        CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, udp.ethertype_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_UDP, udp.protocol_);
         CHECK_EQUAL(PORT.value(), udp.local_);
         CHECK_TRUE(udp.interfaces_ == interface_set::only(2));
@@ -207,6 +206,27 @@ namespace
         CHECK_EQUAL(1, dispatcher.size());
     }
 
+    TEST(FrameDispatcherTests, UnbindingAKeyRemovesOnlyTheEntryBoundWithIt)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT), control_block_id());
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0)), BINDING);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(0)), BINDING);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_udp(PORT, interface_set::only(1)), SOCKET);
+
+        dispatcher.unbind(dispatch_key::for_udp(PORT, interface_set::only(0).with(1)));
+        dispatcher.unbind(dispatch_key::for_udp(udp_port(PORT.value() + 1), interface_set::only(0)));
+        CHECK_EQUAL(4, dispatcher.size());
+
+        dispatcher.unbind(dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0)));
+        CheckOwner(control_block_id(), dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0)));
+        CheckOwner(BINDING, dispatch_key::for_udp(PORT, interface_set::only(0)));
+        CheckOwner(SOCKET, dispatch_key::for_udp(PORT, interface_set::only(1)));
+
+        dispatcher.unbind(dispatch_key::for_udp(RESERVED_PORT));
+        CHECK_FALSE(dispatcher.find(dispatch_key::for_udp(RESERVED_PORT, interface_set::only(0))).has_value());
+        CHECK_EQUAL(2, dispatcher.size());
+    }
+
     TEST(FrameDispatcherTests, InUseMatchesWhatBindWouldRefuseOnTheKeysInterfaces)
     {
         CHECK_FALSE(dispatcher.in_use(dispatch_key::for_udp(PORT)));
@@ -247,7 +267,6 @@ namespace
         const dispatch_key connection = dispatch_key::for_tcp(CONNECTION, interface_set::only(1));
         const dispatch_key listener = dispatch_key::for_tcp_listener(tcp_port(80));
 
-        CHECK_EQUAL(ethernet_header::ETHERTYPE_IPV4, connection.ethertype_);
         CHECK_EQUAL(ipv4_header::PROTOCOL_TCP, connection.protocol_);
         CHECK_EQUAL(80, connection.local_);
         CHECK_TRUE(connection.interfaces_ == interface_set::only(1));
@@ -278,6 +297,35 @@ namespace
 
         dispatcher.unbind(LOOKUP);
         CHECK_FALSE(dispatcher.find(dispatch_key::for_tcp(OTHER_CONNECTION, interface_set::only(0))).has_value());
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
+    }
+
+    TEST(FrameDispatcherTests, TheSameAddressesOnAnotherInterfaceAreAnotherConnection)
+    {
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)), SOCKET);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CheckOwner(LOOKUP, dispatch_key::for_tcp(CONNECTION, interface_set::only(1)));
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION, interface_set::only(1)), BINDING);
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
+        CheckOwner(BINDING, dispatch_key::for_tcp(CONNECTION, interface_set::only(1)));
+
+        CheckBind(BindCode::IN_USE, dispatch_key::for_tcp(CONNECTION, interface_set::only(1)), LOOKUP);
+    }
+
+    TEST(FrameDispatcherTests, AListenersPortTakesBothFamiliesAndConnectionsAreToldApart)
+    {
+        const tcp_endpoints ipv6 = {.local_ = {.ip_address_ = *ip_address::from_string("::ffff:10.0.2.15"), .port_ = CONNECTION.local_.port_},
+                                    .remote_ = {.ip_address_ = *ip_address::from_string("::ffff:10.0.2.2"), .port_ = CONNECTION.remote_.port_}};
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp_listener(tcp_port(80)), LOOKUP);
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(CONNECTION), SOCKET);
+
+        CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
+        CheckOwner(LOOKUP, dispatch_key::for_tcp(ipv6, interface_set::only(0)));
+
+        CheckBind(BindCode::SUCCESS, dispatch_key::for_tcp(ipv6), BINDING);
+        CheckOwner(BINDING, dispatch_key::for_tcp(ipv6, interface_set::only(0)));
         CheckOwner(SOCKET, dispatch_key::for_tcp(CONNECTION, interface_set::only(0)));
     }
 

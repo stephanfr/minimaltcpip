@@ -6,29 +6,33 @@
 
 namespace minimaltcpip
 {
+    namespace
+    {
+        auto is_for(uint32_t link, const tcp_endpoints &endpoints) noexcept
+        {
+            return [link, &endpoints](const tcp_time_wait_entry &held)
+            { return (held.link_ == link) && (held.endpoints_ == endpoints); };
+        }
+    } // namespace
+
     void tcp_time_wait_table::add(const tcp_time_wait_entry &entry) noexcept
     {
-        entries_.replace([&](const tcp_time_wait_entry &held)
-                         { return held.endpoints_ == entry.endpoints_; },
-                         entry);
+        entries_.replace(is_for(entry.link_, entry.endpoints_), entry);
     }
 
-    void tcp_time_wait_table::remove(const tcp_endpoints &endpoints) noexcept
+    void tcp_time_wait_table::remove(uint32_t link, const tcp_endpoints &endpoints) noexcept
     {
-        entries_.forget([&](const tcp_time_wait_entry &held)
-                        { return held.endpoints_ == endpoints; });
+        entries_.forget(is_for(link, endpoints));
     }
 
-    tcp_time_wait_table::find_result tcp_time_wait_table::find(const tcp_endpoints &endpoints) const noexcept
+    tcp_time_wait_table::find_result tcp_time_wait_table::find(uint32_t link, const tcp_endpoints &endpoints) const noexcept
     {
-        return entries_.find([&](const tcp_time_wait_entry &held)
-                             { return held.endpoints_ == endpoints; });
+        return entries_.find(is_for(link, endpoints));
     }
 
-    tcp_time_wait_answer tcp_time_wait_table::input(const tcp_endpoints &endpoints, const tcp_segment &segment, stack_time now) noexcept
+    tcp_time_wait_answer tcp_time_wait_table::input(uint32_t link, const tcp_endpoints &endpoints, const tcp_segment &segment, stack_time now) noexcept
     {
-        const auto entry = entries_.find([&](const tcp_time_wait_entry &held)
-                                         { return held.endpoints_ == endpoints; });
+        const auto entry = entries_.find(is_for(link, endpoints));
 
         if (!entry)
         {
@@ -41,7 +45,7 @@ namespace minimaltcpip
         {
             if (segment.sequence() == entry->rcv_nxt_)
             {
-                remove(endpoints);
+                remove(link, endpoints);
             }
 
             return tcp_time_wait_answer::NOTHING;

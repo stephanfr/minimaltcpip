@@ -13,6 +13,9 @@
 
 #include "control_block.h"
 #include "control_block_sender.h"
+#include "icmp_error_kind.h"
+#include "ip_address.h"
+#include "ip_endpoints.h"
 #include "ipv4.h"
 #include "network_stack_limits.h"
 #include "stack_time.h"
@@ -67,7 +70,7 @@ namespace minimaltcpip
 
     struct tcp_connection_setup
     {
-        ipv4_endpoints          addresses_;
+        ip_endpoints            addresses_;
         tcp_ports               ports_;
         tcp_sequence            initial_sequence_;
         uint16_t                receive_mss_ = 0;           //  the largest segment this end takes, which its SYN offers
@@ -102,8 +105,9 @@ namespace minimaltcpip
     struct tcp_error
     {
         tcp_error_reason        reason_ = tcp_error_reason::RETRANSMITTING;
-        ipv4_address            reporter_;                  //  the rest for an ICMP error only
-        uint8_t                 type_ = 0;
+        ip_address              reporter_;                  //  the rest for an ICMP error only
+        icmp_error_kind         kind_ = icmp_error_kind::NONE;
+        uint8_t                 type_ = 0;                  //  this and the code as received, to show
         uint8_t                 code_ = 0;
     };
 
@@ -138,6 +142,7 @@ namespace minimaltcpip
     {
     private:
         static constexpr uint16_t DEFAULT_MSS = 536;        //  when the peer's SYN offers none (RFC 9293 3.7.1)
+        static constexpr uint16_t DEFAULT_IPV6_MSS = 1220;
         static constexpr uint16_t MIN_SEND_MSS = 64;        //  a peer that offers less would get a segment every few bytes
         static constexpr milliseconds CHALLENGE_ACK_INTERVAL = network_stack_limits::TCP_CHALLENGE_ACK_INTERVAL;
         static constexpr milliseconds TIME_WAIT_DURATION = network_stack_limits::TCP_TIME_WAIT;
@@ -201,7 +206,7 @@ namespace minimaltcpip
         bool in_flight(tcp_sequence sequence) const noexcept;
 
         //  ERROR_REPORTED for an error it should hear of (MUST-56, SHLD-25), or SETTLED, UNREACHABLE, for a host or port
-        //      unreachable before it is synchronized (SHLD-26).  Nothing for fragmentation needed: the stack lowers the
+        //      unreachable before it is synchronized (SHLD-26).  Nothing for PACKET_TOO_BIG: the stack lowers the
         //      MSS.  Only for an error whose quote is in_flight().
 
         step on_icmp_error(const icmp_report &report);
@@ -268,9 +273,9 @@ namespace minimaltcpip
 
         step lose_address() noexcept;
 
-        //  What TIME-WAIT needs once the connection is gone.  Meaningful only in TIME-WAIT.
+        //  What TIME-WAIT needs once the connection, which was on 'link', is gone.  Meaningful only in TIME-WAIT.
 
-        tcp_time_wait_entry time_wait_entry() const noexcept;
+        tcp_time_wait_entry time_wait_entry(uint32_t link) const noexcept;
 
     private:
         tcp_send_buffer                         send_buffer_;               //  first: what follows is sized from them
@@ -282,7 +287,7 @@ namespace minimaltcpip
         bool                                    fin_queued_ = false;
         bool                                    fin_sent_ = false;
         bool                                    fin_received_ = false;
-        uint16_t                                send_mss_ = DEFAULT_MSS;
+        uint16_t                                send_mss_;
         stack_time                              time_wait_end_ = NO_DEADLINE;
 
         milliseconds                            rto_ = INITIAL_RTO;
@@ -389,6 +394,7 @@ namespace minimaltcpip
         step time_wait(stack_time now) noexcept;
 
         tcp_endpoints endpoints() const noexcept;
+        uint16_t default_mss() const noexcept;
         bool in_handshake() const noexcept;
         bool sending() const noexcept;
         bool receiving() const noexcept;

@@ -13,6 +13,7 @@
 #include "ethernet.h"
 #include "ipv4_address.h"
 #include "mac_address.h"
+#include "neighbour_use.h"
 #include "network_stack_limits.h"
 #include "stack_time.h"
 
@@ -118,10 +119,7 @@ namespace minimaltcpip
         ipv4_address    target_ip_address_;
     };
 
-    //  One interface's neighbours.
-    //
-    //      Other hosts can make us keep entries, by asking for our address or by needing replies.  Those can fill free
-    //      places, but take at most OTHERS_ENTRIES of the places that the hosts we send to need.
+    //  One interface's IPv4 neighbours.  When full, least_needed() chooses what goes.
 
     class arp_cache
     {
@@ -139,11 +137,7 @@ namespace minimaltcpip
             RESOLVED,
         };
 
-        enum class entry_use : uint32_t
-        {
-            OTHERS = 0,
-            OURS,                                           //  used for something of our own, until it expires
-        };
+        using entry_use = neighbour_use;
 
         struct entry
         {

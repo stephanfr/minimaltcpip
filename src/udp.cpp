@@ -8,7 +8,7 @@
 
 namespace minimaltcpip
 {
-    udp_datagram::parse_result udp_datagram::parse(const ipv4_header &packet) noexcept
+    udp_datagram::parse_result udp_datagram::parse(const ip_packet &packet) noexcept
     {
         const byte_view data = packet.payload();
 
@@ -29,10 +29,11 @@ namespace minimaltcpip
             return minstd::unexpected(parse_result_code::BAD_LENGTH);
         }
 
-        //  A zero checksum means the sender computed none.
+        //  A zero checksum means the sender computed none, which IPv6 doesn't allow (RFC 8200 8.1).
 
-        if ((data.be16(6) != 0) && (ipv4_transport_checksum({.source_ = packet.source(), .destination_ = packet.destination()},
-                                                            ipv4_header::PROTOCOL_UDP, data.first(udp_length)) != 0))
+        const bool unchecked = (data.be16(6) == 0) && (packet.endpoints().family() == ip_family::IPV4);
+
+        if (!unchecked && (ip_transport_checksum(packet.endpoints(), ipv4_header::PROTOCOL_UDP, data.first(udp_length)) != 0))
         {
             return minstd::unexpected(parse_result_code::BAD_CHECKSUM);
         }
@@ -65,9 +66,9 @@ namespace minimaltcpip
         return "unknown";
     }
 
-    ipv4_datagram udp_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const udp_ports &ports, byte_view payload) noexcept
+    ip_datagram udp_datagram_for(const ip_endpoints &endpoints, uint16_t identification, const udp_ports &ports, byte_view payload) noexcept
     {
-        payload = payload.first(udp_datagram::MAX_PAYLOAD);
+        payload = payload.first(udp_datagram::max_payload(endpoints.family()));
 
         const size_t udp_length = udp_datagram::HEADER_SIZE + payload.length();
         byte_buffer<udp_datagram::HEADER_SIZE> header;
@@ -77,12 +78,12 @@ namespace minimaltcpip
         header.append_be16(static_cast<uint16_t>(udp_length));
         header.append_be16(0);
 
-        const uint16_t checksum = ipv4_transport_checksum(endpoints, ipv4_header::PROTOCOL_UDP, header.view(), payload);
+        const uint16_t checksum = ip_transport_checksum(endpoints, ipv4_header::PROTOCOL_UDP, header.view(), payload);
 
         //  A computed 0 goes out as all ones: 0 would say there is no checksum.
 
         header.put_be16(6, (checksum == 0) ? 0xFFFF : checksum);
 
-        return ipv4_datagram(ipv4_header::PROTOCOL_UDP, endpoints, identification, {.header_ = header.view(), .data_ = payload});
+        return ip_datagram(ipv4_header::PROTOCOL_UDP, endpoints, identification, {.header_ = header.view(), .data_ = payload});
     }
 } // namespace minimaltcpip

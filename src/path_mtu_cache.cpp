@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 
+#include "ipv6.h"
+
 namespace minimaltcpip
 {
     namespace
@@ -29,7 +31,7 @@ namespace minimaltcpip
         }
     } // namespace
 
-    path_mtu_cache::mtu_result path_mtu_cache::mtu_for(uint32_t link, ipv4_address destination) const noexcept
+    path_mtu_cache::mtu_result path_mtu_cache::mtu_for(uint32_t link, ip_address destination) const noexcept
     {
         const auto path = entries_.find([&](const entry &held)
                                         { return held.is_for(link, destination); });
@@ -42,9 +44,16 @@ namespace minimaltcpip
         return path->mtu_;
     }
 
-    void path_mtu_cache::learn(uint32_t link, ipv4_address destination, const report &reported, stack_time now) noexcept
+    void path_mtu_cache::learn(uint32_t link, ip_address destination, const report &reported, stack_time now) noexcept
     {
-        const bool believable = (reported.next_hop_mtu_ != 0) && (reported.next_hop_mtu_ < reported.refused_length_);
+        const uint32_t least = destination.is_ipv4() ? 1 : ipv6_header::MINIMUM_MTU;
+        const bool believable = (reported.next_hop_mtu_ >= least) && (reported.next_hop_mtu_ < reported.refused_length_);
+
+        if (!believable && destination.is_ipv6())
+        {
+            return;
+        }
+
         const uint32_t proposed = believable ? reported.next_hop_mtu_ : plateau_below(reported.refused_length_);
         const uint32_t mtu = minstd::max(proposed, MIN_MTU);
 
@@ -60,10 +69,10 @@ namespace minimaltcpip
                          {.link_ = link, .destination_ = destination, .mtu_ = mtu, .expires_ = now + LIFETIME});
     }
 
-    void path_mtu_cache::forget(uint32_t link) noexcept
+    void path_mtu_cache::forget(uint32_t link, ip_family family) noexcept
     {
         entries_.forget([&](const entry &held)
-                        { return held.link_ == link; });
+                        { return (held.link_ == link) && (held.destination_.family() == family); });
     }
 
     void path_mtu_cache::poll(stack_time now) noexcept

@@ -95,6 +95,20 @@ namespace minimaltcpip
             }
         }
 
+        //  visit(entry)
+
+        template <typename VISIT>
+        void for_each(VISIT &&visit) const
+        {
+            for (const minstd::optional<T> &entry : entries_)
+            {
+                if (entry)
+                {
+                    visit(*entry);
+                }
+            }
+        }
+
         void poll(stack_time now) noexcept
         {
             forget([now](const T &entry)

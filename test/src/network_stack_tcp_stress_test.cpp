@@ -5,6 +5,7 @@
 #include "cpputest_support.h"
 
 #include "fed_interface.h"
+#include "ip_family_support.h"
 #include "network_stack_test_access.h"
 #include "pthread_platform.h"
 #include "stack_test_support.h"
@@ -18,8 +19,6 @@ namespace
 {
     using namespace minimaltcpip;
 
-    const ipv4_address CLIENT(10, 0, 3, 15);
-    const ipv4_address SERVER(10, 0, 3, 2);
     const mac_address CLIENT_MAC(0x02, 0x54, 0x4E, 0x00, 0x01, 0x01);
     const mac_address SERVER_MAC(0x02, 0x54, 0x4E, 0x00, 0x01, 0x02);
     const tcp_port PORT(8080);
@@ -43,7 +42,7 @@ namespace
     class End
     {
     public:
-        End(const stack_key &key, mac_address address, ipv4_address ip_address)
+        End(const stack_key &key, const mac_address &address, const ip_address &ip_address)
             : owner_(create_test_stack(key, platform_)),
               nic_(address),
               ip_address_(ip_address)
@@ -57,12 +56,12 @@ namespace
 
         void Attach()
         {
-            interface_.emplace(attach_static(Stack(), nic_, {.ip_address_ = ip_address_, .prefix_length_ = 24}));
+            interface_.emplace(attach_host(Stack(), nic_, ip_address_));
         }
 
         bool Configured()
         {
-            return interface_->configuration().has_value();
+            return has_address(*interface_, ip_address_.family());
         }
 
         stack_time NextDeadline()
@@ -89,7 +88,7 @@ namespace
         pthread_platform platform_;
         network_stack::create_result owner_;
         fed_interface nic_;
-        ipv4_address ip_address_;
+        ip_address ip_address_;
         minstd::optional<attached_interface> interface_;
     };
 
@@ -231,16 +230,21 @@ namespace
         size_t received_ = 0;
     };
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(StackTcpConcurrencyTests)
-    {};
-#pragma GCC diagnostic pop
-
-    TEST(StackTcpConcurrencyTests, WritersAndReadersOnTheirOwnThreadsLoseNoByteAndNoWakeUp)
+    struct StackTcpConcurrencyTests : public Utest
     {
-        End client(test_key(1), CLIENT_MAC, CLIENT);
-        End server(test_key(101), SERVER_MAC, SERVER);
+        const ip_family family_;
+
+        explicit StackTcpConcurrencyTests(ip_family family)
+            : family_(family)
+        {
+        }
+    };
+
+    TEST_EACH_FAMILY(StackTcpConcurrencyTests, WritersAndReadersOnTheirOwnThreadsLoseNoByteAndNoWakeUp)
+    {
+        const ip_address server_address = host_address(family_, 2);
+        End client(test_key(1), CLIENT_MAC, host_address(family_, 15));
+        End server(test_key(101), SERVER_MAC, server_address);
         Failures failures;
         Failures lost_wakes;
         Flag stop;
@@ -295,7 +299,7 @@ namespace
         CHECK_TRUE(listening.has_value());
         listener.emplace(minstd::move(*listening));
 
-        network_stack::connect_tcp_result connected = client.Stack().interfaces().connect_tcp({.ip_address_ = SERVER, .port_ = PORT}, {});
+        network_stack::connect_tcp_result connected = client.Stack().interfaces().connect_tcp({.ip_address_ = server_address, .port_ = PORT}, {});
 
         CHECK_TRUE(connected.has_value());
         connecting.emplace(minstd::move(*connected));

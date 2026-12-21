@@ -121,39 +121,17 @@ namespace minimaltcpip
         return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
     }
 
-    //  A free or expired entry, if there is one.  Else the one used longest ago, of other hosts' entries if they have more
-    //      than their share, counting the new one, and of ours if not.
-
     arp_cache::entry &arp_cache::allocate(stack_time now, entry_use use) noexcept
     {
-        uint32_t others = (use == entry_use::OTHERS) ? 1 : 0;
-
         for (entry &slot : entries_)
         {
             if ((slot.state_ == entry_state::FREE) || ((slot.state_ == entry_state::RESOLVED) && (now >= slot.deadline_)))
             {
                 return slot;
             }
-
-            others += (slot.use_ == entry_use::OTHERS) ? 1 : 0;
         }
 
-        const entry_use from = (others > OTHERS_ENTRIES) ? entry_use::OTHERS : entry_use::OURS;
-
-        uint32_t victim = 0;
-
-        for (uint32_t i = 1; i < ENTRIES; i++)
-        {
-            const bool can_go = (entries_[i].use_ == from);
-            const bool victim_can_go = (entries_[victim].use_ == from);
-
-            if ((can_go && !victim_can_go) || ((can_go == victim_can_go) && (entries_[i].used_ < entries_[victim].used_)))
-            {
-                victim = i;
-            }
-        }
-
-        return entries_[victim];
+        return least_needed(entries_, use, OTHERS_ENTRIES);
     }
 
     bool arp_cache::wants_refresh(const entry &slot) noexcept

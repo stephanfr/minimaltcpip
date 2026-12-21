@@ -4,11 +4,38 @@
 
 #include "frame_classifier.h"
 
+#include "icmpv6.h"
+
 namespace minimaltcpip
 {
     namespace
     {
         constexpr size_t ICMP_QUOTED_DATA = 8;      //  of the offending datagram, after its header (RFC 792)
+
+        bool is_ipv6_group(const mac_address &address) noexcept
+        {
+            return (address[0] == 0x33) && (address[1] == 0x33);        //  RFC 2464 7
+        }
+
+        bool carries_neighbour_discovery(const minstd::optional<ipv6_upper_layer> &carried) noexcept
+        {
+            return carried && (carried->protocol_ == ipv6_header::PROTOCOL_ICMPV6) && (carried->bytes_[0] >= icmpv6::ROUTER_SOLICITATION) &&
+                   (carried->bytes_[0] <= icmpv6::REDIRECT);
+        }
+
+        //  About a packet for us whose source is no other host's: whether it is the one message that may come from there.
+        //      From no address, that is a check whether an address is free, and from one of ours, another host's claim
+        //      to it (RFC 4862 5.4.2 and 5.4.4).
+
+        bool is_about_our_address(const ipv6_header &header) noexcept
+        {
+            const ipv6_address &source = header.source();
+            const minstd::optional<ipv6_upper_layer> carried = header.upper_layer();
+            const uint8_t type = source.is_unspecified() ? icmpv6::NEIGHBOUR_SOLICITATION : icmpv6::NEIGHBOUR_ADVERTISEMENT;
+
+            return (source.is_unspecified() || source.is_assignable_host()) && carries_neighbour_discovery(carried) && (carried->bytes_[0] == type) &&
+                   !carried->fragmented_;
+        }
     } // namespace
 
 
@@ -16,23 +43,23 @@ namespace minimaltcpip
     //  Factories for creating individual, mostly immutable replies follow:
     //
 
-    immediate_reply immediate_reply::echo_reply(const ipv4_header &packet, const icmp_message &request) noexcept
+    immediate_reply immediate_reply::echo_reply(const ip_packet &packet, const icmp_message &request) noexcept
     {
         immediate_reply reply(reply_kind::ECHO_REPLY);
 
         reply.addresses_ = {.source_ = packet.destination(), .destination_ = packet.source()};
-        reply.echo_ = {.type_ = icmp_message::ECHO_REPLY, .identifier_ = request.identifier(), .sequence_ = request.sequence()};
+        reply.echo_ = {.type_ = (request.family() == ip_family::IPV4) ? icmp_message::ECHO_REPLY : icmpv6::ECHO_REPLY, .identifier_ = request.identifier(), .sequence_ = request.sequence()};
         reply.data_ = request.payload();
 
         return reply;
     }
 
-    immediate_reply immediate_reply::icmp_error(const icmp_error_fields &error, const ipv4_header &packet) noexcept
+    immediate_reply immediate_reply::icmp_error(const icmp_error_fields &error, byte_view quote) noexcept
     {
         immediate_reply reply(reply_kind::ICMP_ERROR);
 
         reply.error_ = error;
-        reply.data_ = packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA);
+        reply.data_ = quote;
 
         return reply;
     }
@@ -49,7 +76,7 @@ namespace minimaltcpip
 
     //  It takes the segment's acknowledgment number if it has one, else acknowledges all of it.
 
-    immediate_reply immediate_reply::tcp_reset(const ipv4_header &packet, const tcp_segment &segment) noexcept
+    immediate_reply immediate_reply::tcp_reset(const ip_packet &packet, const tcp_segment &segment) noexcept
     {
         immediate_reply reply(reply_kind::TCP_RESET);
         const tcp_ports ports = {.source_ = segment.destination_port(), .destination_ = segment.source_port()};
@@ -86,11 +113,11 @@ namespace minimaltcpip
         return decided;
     }
 
-    classification classification::reassemble(const counter_set &counts, const ipv4_header &fragment) noexcept
+    classification classification::reassemble(const counter_set &counts, const ip_fragment &fragment) noexcept
     {
         classification decided(disposition::REASSEMBLE, counts);
 
-        decided.parsed_.ip_ = fragment;
+        decided.parsed_.fragment_ = fragment;
 
         return decided;
     }
@@ -104,7 +131,7 @@ namespace minimaltcpip
         return decided;
     }
 
-    classification classification::observe_redirect(const counter_set &counts, const ipv4_header &packet, const icmp_message &redirect) noexcept
+    classification classification::observe_redirect(const counter_set &counts, const ip_packet &packet, const icmp_message &redirect) noexcept
     {
         classification decided(disposition::OBSERVE_REDIRECT, counts);
 
@@ -114,7 +141,25 @@ namespace minimaltcpip
         return decided;
     }
 
-    classification classification::dispatch_udp(const counter_set &counts, uint32_t binding, const ipv4_header &packet,
+    classification classification::observe_neighbour(const counter_set &counts, const neighbour_message &message) noexcept
+    {
+        classification decided(disposition::OBSERVE_NEIGHBOUR, counts);
+
+        decided.parsed_.neighbour_ = message;
+
+        return decided;
+    }
+
+    classification classification::observe_listener_query(const counter_set &counts, const mld_query &query) noexcept
+    {
+        classification decided(disposition::OBSERVE_LISTENER_QUERY, counts);
+
+        decided.parsed_.listener_query_ = query;
+
+        return decided;
+    }
+
+    classification classification::dispatch_udp(const counter_set &counts, uint32_t binding, const ip_packet &packet,
                                                 const udp_datagram &datagram, const immediate_reply &if_unclaimed) noexcept
     {
         classification decided(disposition::DISPATCH, counts);
@@ -127,19 +172,19 @@ namespace minimaltcpip
         return decided;
     }
 
-    classification classification::dispatch_echo(const counter_set &counts, uint32_t binding, const ipv4_header &packet,
+    classification classification::dispatch_echo(const counter_set &counts, uint32_t binding, const ip_packet &packet,
                                                  const icmp_message &echo_reply) noexcept
     {
         classification decided(disposition::DISPATCH, counts);
 
-        decided.key_ = dispatch_key::for_echo(echo_reply.identifier(), interface_set::only(binding));
+        decided.key_ = dispatch_key::for_echo(echo_reply.identifier(), interface_set::only(binding), echo_reply.family());
         decided.parsed_.ip_ = packet;
         decided.parsed_.icmp_ = echo_reply;
 
         return decided;
     }
 
-    classification classification::dispatch_tcp(const counter_set &counts, uint32_t binding, const ipv4_header &packet, const tcp_segment &segment,
+    classification classification::dispatch_tcp(const counter_set &counts, uint32_t binding, const ip_packet &packet, const tcp_segment &segment,
                                                 const minstd::optional<immediate_reply> &if_unclaimed) noexcept
     {
         classification decided(disposition::DISPATCH, counts);
@@ -154,7 +199,7 @@ namespace minimaltcpip
         return decided;
     }
 
-    classification classification::dispatch_error(const counter_set &counts, const dispatch_key &key, const ipv4_header &packet,
+    classification classification::dispatch_error(const counter_set &counts, const dispatch_key &key, const ip_packet &packet,
                                                   const icmp_message &error, const icmp_quote &quote) noexcept
     {
         classification decided(disposition::DISPATCH, counts);
@@ -175,9 +220,18 @@ namespace minimaltcpip
 
         counts.add(stack_counters::FRAMES_RECEIVED);
 
-        if (!header || ((header->destination() != context.hardware_) && (header->destination() != ETHERNET_BROADCAST)))
+        const bool ipv6 = header && (header->ethertype() == ethernet_header::ETHERTYPE_IPV6) && context.our_ipv6().is_on();
+        const bool to_us = header && ((header->destination() == context.hardware_) || (header->destination() == ETHERNET_BROADCAST) ||
+                                      (ipv6 && is_ipv6_group(header->destination())));
+
+        if (!to_us)
         {
             return classification::drop(counts.add(stack_counters::FRAMES_NOT_FOR_US));
+        }
+
+        if (ipv6)
+        {
+            return classify_ipv6(context, frame, is_group_address(header->destination()), counts);
         }
 
         switch (header->ethertype())
@@ -234,13 +288,88 @@ namespace minimaltcpip
         return classify_datagram(context, *header, counts);
     }
 
-    classification frame_classifier::classify_datagram(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
+    classification frame_classifier::classify_ipv6(const classify_context &context, const ethernet_frame &frame, bool to_group,
+                                                   counter_set counts) noexcept
     {
+        const ipv6_header::parse_result header = ipv6_header::parse(frame);
+
+        counts.add(stack_counters::IP_RECEIVED);
+
+        if (!header)
+        {
+            return classification::drop(counts.add(stack_counters::IP_MALFORMED));
+        }
+
+        //  As for IPv4, a frame to a link-layer group must carry a packet to one, not to our address.
+
+        if (!context.our_ipv6().receives(header->destination()) || (to_group && !header->destination().is_multicast()))
+        {
+            return classification::drop(counts.add(stack_counters::IP_NOT_FOR_US));
+        }
+
+        //  Only now, as other hosts send packets from no address to groups we aren't in.
+
+        if (!is_valid_source(context.ipv6_configurations_, header->source()) && !is_about_our_address(*header))
+        {
+            return classification::drop(counts.add(stack_counters::IP_MALFORMED));
+        }
+
+        return classify_ipv6_headers(context, *header, counts);
+    }
+
+    classification frame_classifier::classify_ipv6_packet(const classify_context &context, const ipv6_header &header, counter_set counts) noexcept
+    {
+        if (carries_neighbour_discovery(header.upper_layer()))
+        {
+            return classification::drop(counts.add(stack_counters::ICMP_RECEIVED).add(stack_counters::ICMP_MALFORMED));
+        }
+
+        return classify_ipv6_headers(context, header, counts);
+    }
+
+    classification frame_classifier::classify_ipv6_headers(const classify_context &context, const ipv6_header &header, counter_set counts) noexcept
+    {
+        const ipv6_packet::parse_result packet = ipv6_packet::parse(header);
+
+        if (packet)
+        {
+            return packet->fragment() ? classification::reassemble(counts, *packet) : classify_datagram(context, *packet, counts);
+        }
+
+        if (packet.result_code() == ipv6_packet::parse_result_code::NOTHING_CARRIED)
+        {
+            return classification::drop(counts);
+        }
+
+        const minstd::optional<ipv6_parameter_problem> problem = packet.error_info();
+        const bool unknown_protocol = problem && (problem->code_ == ipv6_problem_code::NEXT_HEADER);
+
+        counts.add(unknown_protocol ? stack_counters::IP_UNKNOWN_PROTOCOLS : stack_counters::IP_MALFORMED);
+
+        if (!problem)
+        {
+            return classification::drop(counts);
+        }
+
+        return classification::reply(counts, immediate_reply::icmp_error({.type_ = icmpv6::PARAMETER_PROBLEM,
+                                                                          .code_ = static_cast<uint8_t>(problem->code_),
+                                                                          .parameter_ = problem->pointer_},
+                                                                         header.bytes()));
+    }
+
+    classification frame_classifier::classify_datagram(const classify_context &context, const ip_packet &packet, counter_set counts) noexcept
+    {
+        //  Each family's own, so ICMPv6 over IPv4 is an unknown protocol.
+
+        const bool ipv6 = (packet.endpoints().family() == ip_family::IPV6);
+
+        if (packet.protocol() == (ipv6 ? ipv6_header::PROTOCOL_ICMPV6 : ipv4_header::PROTOCOL_ICMP))
+        {
+            return classify_icmp(context, packet, counts);
+        }
+
         switch (packet.protocol())
         {
-        case ipv4_header::PROTOCOL_ICMP:
-            return classify_icmp(context, packet, counts);
-
         case ipv4_header::PROTOCOL_UDP:
             return classify_udp(context, packet, counts);
 
@@ -248,12 +377,11 @@ namespace minimaltcpip
             return classify_tcp(context, packet, counts);
 
         default:
-            return classification::reply(counts.add(stack_counters::IP_UNKNOWN_PROTOCOLS),
-                                         unreachable(packet, icmp_message::CODE_PROTOCOL_UNREACHABLE));
+            return classification::reply(counts.add(stack_counters::IP_UNKNOWN_PROTOCOLS), protocol_unreachable(packet));
         }
     }
 
-    classification frame_classifier::classify_icmp(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
+    classification frame_classifier::classify_icmp(const classify_context &context, const ip_packet &packet, counter_set counts) noexcept
     {
         const icmp_message::parse_result message = icmp_message::parse(packet);
 
@@ -262,6 +390,11 @@ namespace minimaltcpip
         if (!message)
         {
             return classification::drop(counts.add(stack_counters::ICMP_MALFORMED));
+        }
+
+        if (message->family() == ip_family::IPV6)
+        {
+            return classify_icmpv6(context, packet, *message, counts);
         }
 
         switch (message->type())
@@ -285,21 +418,63 @@ namespace minimaltcpip
         }
     }
 
-    classification frame_classifier::classify_echo_request(const classify_context &context, const ipv4_header &packet,
+    classification frame_classifier::classify_icmpv6(const classify_context &context, const ip_packet &packet, const icmp_message &message,
+                                                     counter_set counts) noexcept
+    {
+        switch (message.type())
+        {
+        case icmpv6::ECHO_REQUEST:
+            return classify_echo_request(context, packet, message, counts);
+
+        case icmpv6::ECHO_REPLY:
+            return classification::dispatch_echo(counts, context.binding_, packet, message);
+
+        case icmpv6::DESTINATION_UNREACHABLE:
+        case icmpv6::PACKET_TOO_BIG:
+        case icmpv6::TIME_EXCEEDED:
+        case icmpv6::PARAMETER_PROBLEM:
+            return classify_icmp_error(context, packet, message, counts);
+
+        case icmpv6::LISTENER_QUERY:
+            if (const mld_query::parse_result query = mld_query::parse(packet, message))
+            {
+                return classification::observe_listener_query(counts, *query);
+            }
+
+            return classification::drop(counts.add(stack_counters::ICMP_MALFORMED));
+
+        default:
+            break;
+        }
+
+        const neighbour_message::parse_result neighbour = neighbour_message::parse(packet, message);
+
+        if (neighbour)
+        {
+            return classification::observe_neighbour(counts, *neighbour);
+        }
+
+        return classification::drop((neighbour.error() == neighbour_message::parse_result_code::OTHER_TYPE) ? counts
+                                                                                                           : counts.add(stack_counters::ICMP_MALFORMED));
+    }
+
+    classification frame_classifier::classify_echo_request(const classify_context &context, const ip_packet &packet,
                                                            const icmp_message &request, counter_set counts) noexcept
     {
-        const size_t reply_length = ipv4_header::SIZE + icmp_message::HEADER_SIZE + request.payload().length();
+        const ip_family family = packet.endpoints().family();
+        const size_t length = icmp_message::HEADER_SIZE + request.payload().length();
+        const uint32_t mtu = (family == ip_family::IPV4) ? context.mtu_ : context.ipv6_mtu_;
 
-        //  Not to a broadcast: a whole subnet answering one ping is an amplifier.
+        //  Not to a broadcast or a group: a whole subnet answering one ping is an amplifier.
 
-        if ((packet.destination() != context.ours().ip_address_) || (request.payload().length() > icmp_message::MAX_ECHO_DATA))
+        if (!context.is_our_address(packet.destination()) || (length > ip_datagram::max_contents(family)))
         {
             return classification::drop(counts);
         }
 
         //  A reply carries all of the request's data (RFC 1122 3.2.2.6), or isn't sent.
 
-        if (reply_length > context.mtu_)
+        if (length + ip_datagram::header_size(family) > mtu)
         {
             return classification::drop(counts.add(stack_counters::IP_OVER_MTU));
         }
@@ -309,14 +484,14 @@ namespace minimaltcpip
 
     //  The key comes from the quote, which is what we sent, and not from the error's own addresses.
 
-    classification frame_classifier::classify_icmp_error(const classify_context &context, const ipv4_header &packet,
+    classification frame_classifier::classify_icmp_error(const classify_context &context, const ip_packet &packet,
                                                          const icmp_message &error, counter_set counts) noexcept
     {
         const icmp_quote::parse_result quote = icmp_quote::parse(error);
 
         counts.add(stack_counters::ICMP_ERRORS_RECEIVED);
 
-        if (!quote || (quote->source() != context.ours().ip_address_))
+        if (!quote || !context.is_our_address(quote->source()))
         {
             return classification::drop(counts);
         }
@@ -328,7 +503,7 @@ namespace minimaltcpip
 
         if (quote->echo_request())
         {
-            return classification::dispatch_error(counts, dispatch_key::for_echo(quote->identifier(), interface_set::only(context.binding_)), packet, error, *quote);
+            return classification::dispatch_error(counts, dispatch_key::for_echo(quote->identifier(), interface_set::only(context.binding_), error.family()), packet, error, *quote);
         }
 
         if (quote->protocol() == ipv4_header::PROTOCOL_TCP)
@@ -342,7 +517,7 @@ namespace minimaltcpip
         return classification::drop(counts);
     }
 
-    classification frame_classifier::classify_udp(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
+    classification frame_classifier::classify_udp(const classify_context &context, const ip_packet &packet, counter_set counts) noexcept
     {
         const udp_datagram::parse_result datagram = udp_datagram::parse(packet);
 
@@ -353,13 +528,12 @@ namespace minimaltcpip
             return classification::drop(counts.add(stack_counters::UDP_MALFORMED));
         }
 
-        return classification::dispatch_udp(counts, context.binding_, packet, *datagram,
-                                            unreachable(packet, icmp_message::CODE_PORT_UNREACHABLE));
+        return classification::dispatch_udp(counts, context.binding_, packet, *datagram, port_unreachable(packet));
     }
 
     //  One that nothing takes is answered as RFC 9293 3.10.7.1 says for the CLOSED state.
 
-    classification frame_classifier::classify_tcp(const classify_context &context, const ipv4_header &packet, counter_set counts) noexcept
+    classification frame_classifier::classify_tcp(const classify_context &context, const ip_packet &packet, counter_set counts) noexcept
     {
         const tcp_segment::parse_result segment = tcp_segment::parse(packet);
 
@@ -370,9 +544,9 @@ namespace minimaltcpip
             return classification::drop(counts.add(stack_counters::TCP_MALFORMED));
         }
 
-        //  A segment sent to a broadcast is dropped (RFC 9293 MUST-57), and a RST is never answered.
+        //  A segment sent to a broadcast or a group is dropped (RFC 9293 MUST-57), and a RST is never answered.
 
-        if (packet.destination() != context.ours().ip_address_)
+        if (!context.is_our_address(packet.destination()))
         {
             return classification::drop(counts);
         }
@@ -448,8 +622,41 @@ namespace minimaltcpip
         return true;
     }
 
-    immediate_reply frame_classifier::unreachable(const ipv4_header &packet, uint8_t code) noexcept
+    bool frame_classifier::is_valid_source(const ipv6_configurations &configurations, const ipv6_address &source) noexcept
     {
-        return immediate_reply::icmp_error({.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = code}, packet);
+        if (!source.is_assignable_host())
+        {
+            return false;
+        }
+
+        for (const ipv6_configuration &configuration : configurations)
+        {
+            if (configuration.has(source))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    //  IPv4's only: an IPv6 packet of a protocol we don't have is a parameter problem, found before this.
+
+    immediate_reply frame_classifier::protocol_unreachable(const ip_packet &packet) noexcept
+    {
+        return immediate_reply::icmp_error({.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PROTOCOL_UNREACHABLE},
+                                           packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA));
+    }
+
+    immediate_reply frame_classifier::port_unreachable(const ip_packet &packet) noexcept
+    {
+        if (packet.endpoints().family() == ip_family::IPV6)
+        {
+            return immediate_reply::icmp_error({.type_ = icmpv6::DESTINATION_UNREACHABLE, .code_ = icmpv6::CODE_PORT_UNREACHABLE},
+                                               packet.bytes());
+        }
+
+        return immediate_reply::icmp_error({.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE},
+                                           packet.bytes().first(packet.header_length() + ICMP_QUOTED_DATA));
     }
 } // namespace minimaltcpip

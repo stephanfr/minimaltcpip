@@ -318,4 +318,52 @@ namespace minimaltcpip
 
         return stack_->get().begin_release_for(id_, stack_->get().now());
     }
+
+    attached_interface::start_ipv6_result attached_interface::start_ipv6(const ipv6_settings &settings)
+    {
+        if (!stack_)
+        {
+            return start_ipv6_result(minstd::unexpected(start_ipv6_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().start_ipv6_for(id_, settings, stack_->get().now());
+    }
+
+    attached_interface::stop_ipv6_result attached_interface::stop_ipv6()
+    {
+        if (!stack_)
+        {
+            return stop_ipv6_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().stop_ipv6_for(id_);
+    }
+
+    attached_interface::ipv6_status_result attached_interface::ipv6() const
+    {
+        if (!stack_)
+        {
+            return ipv6_status_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().ipv6_status_for(id_);
+    }
+
+    attached_interface::ipv6_neighbours_result attached_interface::ipv6_neighbours() const
+    {
+        if (!stack_)
+        {
+            return ipv6_neighbours_result(minstd::unexpected(interface_result_code::DETACHED));
+        }
+
+        const network_stack::lock_scope locked(stack_->get());
+
+        return stack_->get().ipv6_neighbours_for(id_);
+    }
 } // namespace minimaltcpip

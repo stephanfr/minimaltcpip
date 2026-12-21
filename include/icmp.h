@@ -9,24 +9,30 @@
 
 #include <result>
 
+#include "icmp_error_kind.h"
+#include "ip_datagram.h"
+#include "ip_endpoints.h"
+#include "ip_packet.h"
 #include "ipv4.h"
 #include "ipv4_address.h"
+#include "ipv6.h"
 #include "net_bytes.h"
 #include "port_number.h"
 #include "tcp.h"
 
 namespace minimaltcpip
 {
-    //  ICMP for IPv4 (RFC 792): echo, and the errors that answer one.
+    //  ICMP for IPv4 (RFC 792): echo, and the errors that answer one.  Messages of ICMPv6 are read here too, as they
+    //      share the layout; icmpv6.h has their numbers and builds them.
 
-    //  A received message: its header's fields, and the bytes after the header where they lie in the received frame.
-    //      Valid while that frame is.
+    //  A received message of either family: its header's fields, and the bytes after the header where they lie in the
+    //      received frame.  Valid while that frame is.  The types and codes named here are IPv4's.
 
     class icmp_message
     {
     public:
         static constexpr size_t HEADER_SIZE = 8;
-        static constexpr size_t MAX_ECHO_DATA = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+        static constexpr size_t MAX_ECHO_DATA = ip_datagram::MAX_CONTENTS - HEADER_SIZE;
 
         static constexpr uint8_t ECHO_REPLY = 0;
         static constexpr uint8_t DESTINATION_UNREACHABLE = 3;
@@ -45,14 +51,14 @@ namespace minimaltcpip
         enum class parse_result_code : uint32_t
         {
             SUCCESS = 0,
-            NOT_ICMP,          //  the packet's protocol isn't ICMP
+            NOT_ICMP,          //  the packet's protocol isn't its family's ICMP
             TOO_SHORT,
             BAD_CHECKSUM,
         };
 
         using parse_result = minstd::value_result<parse_result_code, icmp_message>;
 
-        static parse_result parse(const ipv4_header &packet) noexcept;
+        static parse_result parse(const ip_packet &packet) noexcept;
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
@@ -60,6 +66,17 @@ namespace minimaltcpip
         {
             return (type == DESTINATION_UNREACHABLE) || (type == SOURCE_QUENCH) || (type == REDIRECT) || (type == TIME_EXCEEDED) ||
                    (type == PARAMETER_PROBLEM);
+        }
+
+        static icmp_error_kind error_kind(uint8_t type, uint8_t code) noexcept;
+
+        //  By the numbers of its own family.
+
+        icmp_error_kind error_kind() const noexcept;
+
+        ip_family family() const noexcept
+        {
+            return family_;
         }
 
         uint8_t type() const noexcept
@@ -84,18 +101,18 @@ namespace minimaltcpip
             return sequence_;
         }
 
-        //  Meaningful for a redirect only.
+        //  Meaningful for IPv4's redirect only.
 
         ipv4_address redirect_gateway() const noexcept
         {
             return ipv4_address((static_cast<uint32_t>(identifier_) << 16) | sequence_);
         }
 
-        //  Meaningful for fragmentation needed only (RFC 1191 4): 0 from a router older than that.
+        //  Meaningful for a PACKET_TOO_BIG only.  IPv4's is 0 from a router older than RFC 1191.
 
-        uint16_t next_hop_mtu() const noexcept
+        uint32_t next_hop_mtu() const noexcept
         {
-            return sequence_;
+            return (family_ == ip_family::IPV4) ? sequence_ : (static_cast<uint32_t>(identifier_) << 16) | sequence_;
         }
 
         //  What follows the header: an echo's data, or the quote in an error.
@@ -108,6 +125,7 @@ namespace minimaltcpip
     private:
         icmp_message() noexcept = default;
 
+        ip_family family_ = ip_family::IPV4;
         uint8_t type_ = 0;
         uint8_t code_ = 0;
         uint16_t identifier_ = 0;
@@ -126,25 +144,26 @@ namespace minimaltcpip
 
     //  An echo request or reply in an IPv4 datagram.  Data past icmp_message::MAX_ECHO_DATA is cut off.
     //
-    //      const ipv4_datagram datagram = icmp_echo_datagram_for({.source_ = our_address, .destination_ = peer}, identification,
-    //                                                             {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = id, .sequence_ = 1}, data);
+    //      const ip_datagram datagram = icmp_echo_datagram_for({.source_ = our_address, .destination_ = peer}, identification,
+    //                                                           {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = id, .sequence_ = 1}, data);
 
-    ipv4_datagram icmp_echo_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_echo_fields &echo,
-                                         byte_view data) noexcept;
+    ip_datagram icmp_echo_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_echo_fields &echo,
+                                       byte_view data) noexcept;
 
     struct icmp_error_fields
     {
         uint8_t type_;
         uint8_t code_;
+        uint32_t parameter_ = 0;        //  the header's last 4 bytes: an MTU or a pointer
     };
 
     //  An error message quoting 'quote': the offending datagram's header and at least the first 8 bytes of its data.
 
-    ipv4_datagram icmp_error_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_error_fields &error,
-                                          byte_view quote) noexcept;
+    ip_datagram icmp_error_datagram_for(const ipv4_endpoints &endpoints, uint16_t identification, const icmp_error_fields &error,
+                                        byte_view quote) noexcept;
 
-    //  What an error message quotes: the original datagram's addresses and, for an echo, its identifier and sequence, for
-    //      UDP, its ports, or for TCP, its ports and sequence number.
+    //  What an error message of either family quotes: the original datagram's addresses and, for an echo, its
+    //      identifier and sequence, for UDP, its ports, or for TCP, its ports and sequence number.
 
     class icmp_quote
     {
@@ -152,25 +171,26 @@ namespace minimaltcpip
         enum class parse_result_code : uint32_t
         {
             SUCCESS = 0,
-            TOO_SHORT,         //  less than an IPv4 header and the 8 bytes it carried
-            NOT_IPV4,
+            TOO_SHORT,         //  less than an IP header and the 8 bytes it carried
+            WRONG_VERSION,     //  not of the family of the message that quotes it
             BAD_HEADER_LENGTH,
         };
 
         using parse_result = minstd::value_result<parse_result_code, icmp_quote>;
 
-        //  The quote in an error message's data: the original IP header and at least 8 bytes of what it carried.
+        //  The quote in an error message's data: the original IP header and at least 8 bytes of what it carried.  No
+        //      owner sends IPv6 extension headers, so one in a quote isn't looked past.
 
         static parse_result parse(const icmp_message &message) noexcept;
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
-        ipv4_address source() const noexcept
+        const ip_address &source() const noexcept
         {
             return source_;
         }
 
-        ipv4_address destination() const noexcept
+        const ip_address &destination() const noexcept
         {
             return destination_;
         }
@@ -182,7 +202,7 @@ namespace minimaltcpip
 
         //  The original datagram's, from its header.
 
-        uint16_t total_length() const noexcept
+        uint32_t total_length() const noexcept
         {
             return total_length_;
         }
@@ -234,10 +254,10 @@ namespace minimaltcpip
     private:
         icmp_quote() noexcept = default;
 
-        ipv4_address source_;
-        ipv4_address destination_;
+        ip_address source_;
+        ip_address destination_;
         uint8_t protocol_ = 0;
-        uint16_t total_length_ = 0;
+        uint32_t total_length_ = 0;
         bool echo_request_ = false;
         uint16_t identifier_ = 0;
         uint16_t sequence_ = 0;
@@ -246,5 +266,7 @@ namespace minimaltcpip
         tcp_port tcp_source_port_;
         tcp_port tcp_destination_port_;
         tcp_sequence tcp_sequence_number_;
+
+        void read_carried(byte_view carried, uint8_t icmp_protocol, uint8_t echo_request_type) noexcept;
     };
 } // namespace minimaltcpip

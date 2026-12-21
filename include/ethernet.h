@@ -27,6 +27,7 @@ namespace minimaltcpip
 
         static constexpr uint16_t ETHERTYPE_IPV4 = 0x0800;
         static constexpr uint16_t ETHERTYPE_ARP = 0x0806;
+        static constexpr uint16_t ETHERTYPE_IPV6 = 0x86DD;
 
         enum class parse_result_code : uint32_t
         {

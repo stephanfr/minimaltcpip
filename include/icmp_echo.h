@@ -9,7 +9,8 @@
 
 #include "control_block.h"
 #include "control_block_sender.h"
-#include "ipv4_address.h"
+#include "icmp_error_kind.h"
+#include "ip_address.h"
 #include "stack_time.h"
 
 namespace minimaltcpip
@@ -20,8 +21,8 @@ namespace minimaltcpip
         WAITING,
         REPLIED,
         UNREACHABLE,                //  an ICMP error answered it
-        UNRESOLVED,                 //  the next hop never answered ARP
-        NOT_SENT,                   //  while ARP looked for the next hop, a newer datagram needed the room, the MTU shrank, or
+        UNRESOLVED,                 //  the next hop never said what its hardware address is
+        NOT_SENT,                   //  while the next hop was looked for, a newer datagram needed the room, the MTU shrank, or
                                     //      the address or link went away
         TIMED_OUT,
     };
@@ -29,9 +30,10 @@ namespace minimaltcpip
     struct echo_status
     {
         echo_state          state_ = echo_state::CLOSED;
-        ipv4_address        destination_;
-        ipv4_address        responder_;                       //  of the reply or the error
-        uint8_t             error_type_ = 0;
+        ip_address          destination_;
+        ip_address          responder_;                       //  of the reply or the error
+        icmp_error_kind     error_kind_ = icmp_error_kind::NONE;
+        uint8_t             error_type_ = 0;                  //  this and the code as received, to show
         uint8_t             error_code_ = 0;
         stack_time          sent_;
         stack_time          answered_;
@@ -46,7 +48,7 @@ namespace minimaltcpip
 
 
         //  WAITING, and nothing sent until start().
-        icmp_echo( ipv4_address         destination,
+        icmp_echo( const ip_address    &destination,
                    const icmp_echo_fields &request,
                    size_t               payload_length,
                    milliseconds         timeout,

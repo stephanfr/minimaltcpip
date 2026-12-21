@@ -63,6 +63,32 @@ namespace
         CHECK_EQUAL(40, ValueOf(4));
     }
 
+    TEST(ExpiringEntriesTests, EachEntryIsVisitedOnce)
+    {
+        uint32_t visited = 0;
+        uint32_t keys = 0;
+
+        const auto visit = [&](const Entry &held)
+        {
+            visited++;
+            keys += held.key_;
+        };
+
+        entries.for_each(visit);
+        CHECK_EQUAL(0U, visited);
+
+        Put(1, 10, 300);
+        Put(20, 20, 100);
+        entries.forget([](const Entry &held)
+                       { return held.key_ == 1; });
+        Put(300, 30, 200);
+        Put(4000, 40, 200);
+        entries.for_each(visit);
+
+        CHECK_EQUAL(3U, visited);
+        CHECK_EQUAL(4320U, keys);
+    }
+
     TEST(ExpiringEntriesTests, WhenFullTheEntryThatMatchesGoesElseTheFirstToExpire)
     {
         Put(1, 10, 300);

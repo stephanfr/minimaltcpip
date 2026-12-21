@@ -12,13 +12,17 @@
 #include <result>
 #include <string_view>
 
+#include "ip_address.h"
+#include "ip_datagram.h"
+#include "ip_endpoints.h"
+#include "ip_packet.h"
 #include "ipv4.h"
 #include "net_bytes.h"
 #include "port_number.h"
 
 namespace minimaltcpip
 {
-    //  TCP (RFC 9293) over IPv4.
+    //  TCP (RFC 9293) over either IP.
 
     //  A sequence or acknowledgment number.  They wrap, so they compare by the distance between them (RFC 9293 3.4):
     //      a < b when b is less than 2^31 after a.  Two numbers 2^31 apart are each before the other, so compare only
@@ -127,7 +131,7 @@ namespace minimaltcpip
 
     struct tcp_endpoint
     {
-        ipv4_address ip_address_;
+        ip_address ip_address_;
         tcp_port port_;
 
         bool operator==(const tcp_endpoint &) const noexcept = default;
@@ -151,7 +155,7 @@ namespace minimaltcpip
     public:
         static constexpr size_t HEADER_SIZE = 20;
         static constexpr size_t MAX_HEADER_SIZE = 60;
-        static constexpr size_t MAX_PAYLOAD = ipv4_datagram::MAX_CONTENTS - HEADER_SIZE;
+        static constexpr size_t MAX_PAYLOAD = ip_datagram::MAX_CONTENTS - HEADER_SIZE;         //  over either
 
         enum class parse_result_code : uint32_t
         {
@@ -168,7 +172,7 @@ namespace minimaltcpip
         //  The segment an IPv4 packet carries; its checksum covers the packet's addresses.  Options it doesn't know
         //      are skipped (RFC 9293 3.1).
 
-        static parse_result parse(const ipv4_header &packet) noexcept;
+        static parse_result parse(const ip_packet &packet) noexcept;
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
@@ -281,11 +285,11 @@ namespace minimaltcpip
         size_t header_length() const noexcept;
     };
 
-    //  A TCP segment in an IPv4 datagram, its checksum computed over 'endpoints'.  A payload past what fits is cut off.
+    //  A TCP segment in an IP datagram, its checksum computed over 'endpoints'.  A payload past what fits is cut off.
     //
-    //      const ipv4_datagram reset = tcp_segment_for({.source_ = our_address, .destination_ = peer}, identification,
-    //                                                  {.ports_ = ports, .sequence_ = next, .control_ = {.rst_ = true}}, byte_view());
+    //      const ip_datagram reset = tcp_segment_for({.source_ = our_address, .destination_ = peer}, identification,
+    //                                                {.ports_ = ports, .sequence_ = next, .control_ = {.rst_ = true}}, byte_view());
 
-    ipv4_datagram tcp_segment_for(const ipv4_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
-                                  byte_pieces payload) noexcept;
+    ip_datagram tcp_segment_for(const ip_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
+                                byte_pieces payload) noexcept;
 } // namespace minimaltcpip

@@ -67,7 +67,7 @@ namespace minimaltcpip
         }
     } // namespace
 
-    tcp_segment::parse_result tcp_segment::parse(const ipv4_header &packet) noexcept
+    tcp_segment::parse_result tcp_segment::parse(const ip_packet &packet) noexcept
     {
         const byte_view data = packet.payload();
 
@@ -90,7 +90,7 @@ namespace minimaltcpip
 
         //  Unlike UDP's, a TCP checksum is never left out, and a computed 0 is sent as 0.
 
-        if (ipv4_transport_checksum({.source_ = packet.source(), .destination_ = packet.destination()}, ipv4_header::PROTOCOL_TCP, data) != 0)
+        if (ip_transport_checksum(packet.endpoints(), ipv4_header::PROTOCOL_TCP, data) != 0)
         {
             return minstd::unexpected(parse_result_code::BAD_CHECKSUM);
         }
@@ -199,12 +199,12 @@ namespace minimaltcpip
         return "unknown";
     }
 
-    ipv4_datagram tcp_segment_for(const ipv4_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
-                                  byte_pieces payload) noexcept
+    ip_datagram tcp_segment_for(const ip_endpoints &endpoints, uint16_t identification, const tcp_segment_fields &fields,
+                                byte_pieces payload) noexcept
     {
         const size_t header_length = fields.header_length();
 
-        payload = payload.cut(ipv4_datagram::MAX_CONTENTS - header_length);
+        payload = payload.cut(ip_datagram::max_contents(endpoints.family()) - header_length);
 
         byte_buffer<tcp_segment::MAX_HEADER_SIZE> header;
 
@@ -255,8 +255,8 @@ namespace minimaltcpip
             }
         }
 
-        header.put_be16(CHECKSUM_OFFSET, ipv4_transport_checksum(endpoints, ipv4_header::PROTOCOL_TCP, header.view(), payload));
+        header.put_be16(CHECKSUM_OFFSET, ip_transport_checksum(endpoints, ipv4_header::PROTOCOL_TCP, header.view(), payload));
 
-        return ipv4_datagram(ipv4_header::PROTOCOL_TCP, endpoints, identification, {.header_ = header.view(), .data_ = payload});
+        return ip_datagram(ipv4_header::PROTOCOL_TCP, endpoints, identification, {.header_ = header.view(), .data_ = payload});
     }
 } // namespace minimaltcpip

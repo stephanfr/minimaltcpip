@@ -20,6 +20,7 @@ namespace minimaltcpip
 
     struct tcp_time_wait_entry
     {
+        uint32_t                link_ = 0;                  //  it was on: peers on two links can have one link-local address
         tcp_endpoints           endpoints_;
         tcp_sequence            snd_nxt_;
         tcp_sequence            rcv_nxt_;
@@ -36,9 +37,9 @@ namespace minimaltcpip
     //  The connections in TIME-WAIT (RFC 9293 3.10.7.4), so a closed connection needs no slot or buffers.  When it is
     //      full, the entry that would end soonest makes room.
     //
-    //      table.add({.endpoints_ = endpoints, .snd_nxt_ = next, .rcv_nxt_ = expected, .expires_ = now + table.DURATION});
+    //      table.add({.link_ = link, .endpoints_ = endpoints, .snd_nxt_ = next, .rcv_nxt_ = expected, .expires_ = now + table.DURATION});
     //
-    //      if (table.input(endpoints, segment, now) == tcp_time_wait_answer::ACKNOWLEDGE) ...
+    //      if (table.input(link, endpoints, segment, now) == tcp_time_wait_answer::ACKNOWLEDGE) ...
 
     class tcp_time_wait_table
     {
@@ -52,14 +53,14 @@ namespace minimaltcpip
 
         void add(const tcp_time_wait_entry &entry) noexcept;
 
-        void remove(const tcp_endpoints &endpoints) noexcept;
+        void remove(uint32_t link, const tcp_endpoints &endpoints) noexcept;
 
-        find_result find(const tcp_endpoints &endpoints) const noexcept;
+        find_result find(uint32_t link, const tcp_endpoints &endpoints) const noexcept;
 
         //  For a segment to the connection: a RST exactly at RCV.NXT ends the entry (RFC 5961 3.2), a FIN restarts it,
         //      and anything else that takes sequence numbers is acknowledged.  NOTHING for a connection it doesn't hold.
 
-        tcp_time_wait_answer input(const tcp_endpoints &endpoints, const tcp_segment &segment, stack_time now) noexcept;
+        tcp_time_wait_answer input(uint32_t link, const tcp_endpoints &endpoints, const tcp_segment &segment, stack_time now) noexcept;
 
         void poll(stack_time now) noexcept;
 

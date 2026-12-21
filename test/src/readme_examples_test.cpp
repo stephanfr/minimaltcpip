@@ -25,6 +25,8 @@ namespace
 
     const ipv4_address ETH0_ADDRESS(192, 168, 1, 50);
     const ipv4_address GATEWAY(192, 168, 1, 1);
+    const ipv6_address ETH0_IPV6_ADDRESS = *ipv6_address::from_string("2001:db8:1::50");
+    const ipv6_address GATEWAY_IPV6 = *ipv6_address::from_string("2001:db8:1::1");
     const ipv4_address EXAMPLE_COM(93, 184, 216, 34);
     const mac_address ETH0_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01);
     const mac_address WLAN0_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
@@ -38,7 +40,7 @@ namespace
 
     byte_editor<512> DnsAnswer(uint16_t id)
     {
-        const dns_query::bytes_type query = dns_query{id, dns_name::parse("example.com").value()}.to_bytes();
+        const dns_query::bytes_type query = dns_query{id, dns_name::parse("example.com").value(), ip_family::IPV4}.to_bytes();
         byte_editor<512> message(query.view());
         const size_t question = message.length();
 
@@ -139,13 +141,15 @@ namespace
     {
         minstd::optional<lookup_status> lookup_;
         minstd::optional<echo_status> echo_;
-        minstd::optional<ipv4_address> used_;
+        minstd::optional<ip_address> used_;
         minstd::optional<udp_endpoint> source_;
         byte_buffer<udp_datagram::MAX_PAYLOAD> handled_;
         uint32_t warnings_ = 0;
-        minstd::optional<ipv4_address> reporter_;
+        minstd::optional<ip_address> reporter_;
         uint8_t type_ = 0;
         uint8_t code_ = 0;
+        uint32_t shown_ = 0;
+        minstd::optional<ipv6_prefix> shown_static_;
     };
 
     caller_record called;
@@ -160,7 +164,7 @@ namespace
         called.echo_ = status;
     }
 
-    void use(ipv4_address address)
+    void use(const ip_address &address)
     {
         called.used_ = address;
     }
@@ -171,7 +175,17 @@ namespace
         called.handled_.append(payload);
     }
 
-    void warn(ipv4_address reporter, uint8_t type, uint8_t code)
+    void show(const ipv6_prefix &prefix, ipv6_addresses::address_source source, ipv6_addresses::address_state state)
+    {
+        called.shown_++;
+
+        if ((source == ipv6_addresses::address_source::STATIC) && (state == ipv6_addresses::address_state::PREFERRED))
+        {
+            called.shown_static_ = prefix;
+        }
+    }
+
+    void warn(const ip_address &reporter, uint8_t type, uint8_t code)
     {
         called.warnings_++;
         called.reporter_ = reporter;
@@ -233,6 +247,32 @@ namespace
         //  README: end
 
         return {.eth0_ = minstd::move(eth0), .wlan0_ = minstd::move(wlan0)};
+    }
+
+    void ReadmeStartIpv6(network_stack::attach_result &eth0, network_stack::attach_result &wlan0)
+    {
+        //  README: begin
+        (void)wlan0->start_ipv6({});                                                     //  link-local, then what routers say
+
+        (void)eth0->start_ipv6({.address_ = *ipv6_address::from_prefix_string("2001:db8:1::50/64"),
+                                .gateway_ = *ipv6_address::from_string("fe80::1"),
+                                .dns_server_ = *ipv6_address::from_string("2001:db8:1::53")});
+        //  README: end
+    }
+
+    void ReadmeIpv6Status(network_stack::attach_result &eth0)
+    {
+        //  README: begin
+        const attached_interface::ipv6_status_result status = eth0->ipv6();
+
+        if (status && (status->state_ == ipv6_state::GLOBAL))
+        {
+            for (const ipv6_addresses::entry &address : status->addresses_)
+            {
+                show(address.prefix_, address.source_, address.state_);
+            }
+        }
+        //  README: end
     }
 
     void ReadmeWait(network_stack &stack, lookup &name)
@@ -297,7 +337,7 @@ namespace
 
             if (status.state_ == lookup_state::RESOLVED)
             {
-                use(*status.address_);
+                use(status.addresses_.front());
             }
 
             name.close();
@@ -387,7 +427,7 @@ namespace
         CHECK_TRUE(answered->payload_.view() == byte_view(reply));
     }
 
-    void ReadmeEcho(network_stack &stack, ipv4_address host, readme_network &network)
+    void ReadmeEcho(network_stack &stack, const ip_address &host, readme_network &network)
     {
         //  README: begin
         const network_stack::echo_request request = {.sequence_ = 1, .payload_length_ = 56};
@@ -467,6 +507,28 @@ namespace
         CHECK_TRUE(attached.wlan0_->dhcp().has_value());
     }
 
+    TEST(ReadmeExampleTests, StartingIpv6GivesEth0ItsStaticAddressOnceCheckedAndWlan0ALinkLocalOne)
+    {
+        ReadmeStartIpv6(attached.eth0_, attached.wlan0_);
+        ReadmeIpv6Status(attached.eth0_);
+        CHECK_EQUAL(0, called.shown_);
+
+        network.run_until([&]() { return (attached.eth0_->progress().ipv6_ == ipv6_state::GLOBAL) &&
+                                         (attached.wlan0_->progress().ipv6_ == ipv6_state::LINK_LOCAL); });
+
+        ReadmeIpv6Status(attached.eth0_);
+        CHECK_EQUAL(2, called.shown_);
+        CHECK_TRUE(called.shown_static_.has_value());
+        CHECK_TRUE(called.shown_static_->ip_address_ == ETH0_IPV6_ADDRESS);
+        CHECK_EQUAL(64, called.shown_static_->length_);
+
+        const attached_interface::ipv6_status_result eth0 = attached.eth0_->ipv6();
+
+        CHECK_TRUE(*eth0->dns_server_ == *ipv6_address::from_string("2001:db8:1::53"));
+        CHECK_TRUE(eth0->routers_.front().ip_address_ == *ipv6_address::from_string("fe80::1"));
+        CHECK_TRUE(attached.eth0_->configuration().has_value());
+    }
+
     TEST(ReadmeExampleTests, WaitingOnALookupTakesItsSettledEventOrEndsEmptyAtTheDeadline)
     {
         lookup unanswered = Lookup(network.stack_);
@@ -544,5 +606,19 @@ namespace
         CHECK_TRUE(called.echo_.has_value());
         CHECK_EQUAL(static_cast<int>(echo_state::REPLIED), static_cast<int>(called.echo_->state_));
         CHECK_TRUE(called.echo_->responder_ == GATEWAY);
+    }
+
+    TEST(ReadmeExampleTests, AnEchoToTheGatewaysIpv6AddressIsReplied)
+    {
+        CHECK_TRUE(network.gateway_interface_->start_ipv6({.autoconfigure_ = false, .address_ = ipv6_prefix{GATEWAY_IPV6, 64}}).has_value());
+        ReadmeStartIpv6(attached.eth0_, attached.wlan0_);
+        network.run_until([&]() { return (attached.eth0_->progress().ipv6_ == ipv6_state::GLOBAL) &&
+                                         (network.gateway_interface_->progress().ipv6_ == ipv6_state::GLOBAL); });
+
+        ReadmeEcho(network.stack_, GATEWAY_IPV6, network);
+
+        CHECK_TRUE(called.echo_.has_value());
+        CHECK_EQUAL(static_cast<int>(echo_state::REPLIED), static_cast<int>(called.echo_->state_));
+        CHECK_TRUE(called.echo_->responder_ == GATEWAY_IPV6);
     }
 } // namespace

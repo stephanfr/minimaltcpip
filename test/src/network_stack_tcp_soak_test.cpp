@@ -4,6 +4,7 @@
 
 #include "cpputest_support.h"
 
+#include "ip_family_support.h"
 #include "minimaltcpip.h"
 #include "network_stack_test_access.h"
 #include "simulated_link.h"
@@ -21,8 +22,6 @@ namespace
     using Code = tcp_connection_result_code;
     using Interface = queued_interface;
 
-    const ipv4_address CLIENT(10, 0, 2, 15);
-    const ipv4_address SERVER(10, 0, 2, 2);
     const mac_address CLIENT_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01);
     const mac_address SERVER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
     const tcp_port HTTP(80);
@@ -38,8 +37,8 @@ namespace
     }
 
     //  The wire between the two: it drops, duplicates and damages frames, and holds each for up to MAX_DELAY, so frames
-    //      sent close together arrive out of order.  Damage flips one bit inside an IPv4 datagram, which its checksums
-    //      always catch.  A segment arriving again, a duplicate or an answer to one, may find its connection closed by
+    //      sent close together arrive out of order.  Damage flips one bit of what the packet's checksums cover, which
+    //      always catch it.  A segment arriving again, a duplicate or an answer to one, may find its connection closed by
     //      the first and draw a RST, which the link counts as explained; any other RST is not.
 
     class LossyLink
@@ -197,22 +196,25 @@ namespace
             FAIL("the link is full");
         }
 
-        //  Empty for a frame that holds no IPv4 datagram, which the link leaves alone.
+        //  Empty for a frame that holds no TCP segment, which the link leaves alone.  IPv6 has no header checksum, so its
+        //      damage is in the segment.
 
         minstd::optional<ethernet_frame> Damaged(const ethernet_frame &frame)
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
-
-            if (!ip)
+            if (!holds_tcp(frame))
             {
                 return minstd::nullopt;
             }
+
+            const ip_packet packet = *packet_in(frame);
+            const size_t exposed = packet.source().is_ipv4() ? packet.bytes().length() : packet.payload().length();
+            const size_t start = ethernet_header::SIZE + packet.bytes().length() - exposed;
 
             byte_buffer<ETHERNET_MAX_FRAME> bytes;
 
             bytes.append(frame.bytes());
 
-            const size_t offset = ethernet_header::SIZE + (die_.below(ip->total_length() / 2) * 2);
+            const size_t offset = start + (die_.below(static_cast<uint32_t>(exposed / 2)) * 2);
             const uint16_t word = bytes.view().be16(offset);
 
             bytes.put_be16(offset, static_cast<uint16_t>(word ^ (1U << die_.below(16))));
@@ -222,10 +224,7 @@ namespace
 
         static minstd::optional<Sighting> SightingOf(const Slot &slot)
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(slot.frame_);
-            const tcp_segment::parse_result segment = (ip && (ip->protocol() == ipv4_header::PROTOCOL_TCP))
-                                                          ? tcp_segment::parse(*ip)
-                                                          : tcp_segment::parse_result(minstd::unexpected(tcp_segment::parse_result_code::TOO_SHORT));
+            const minstd::optional<tcp_segment> segment = segment_in(slot.frame_);
 
             if (!segment)
             {
@@ -429,24 +428,19 @@ namespace
         }
     };
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(TcpSoakTests)
+    struct TcpSoakTests : public Utest
     {
-        static network_stack::configuration Configuration(ipv4_address address)
+        const ip_family family_;
+
+        explicit TcpSoakTests(ip_family family)
+            : family_(family)
         {
-            network_stack::configuration configuration;
-
-            configuration.ip_address_ = address;
-            configuration.prefix_length_ = 24;
-
-            return configuration;
         }
 
         //  A megabyte each way over a link that 'seed' makes lossy, both ends then shutting down, with no reset and
         //      every damaged frame discarded.  Returns the link, so a test can check it did what it should.
 
-        static LossyLink Soak(uint64_t seed)
+        LossyLink Soak(uint64_t seed) const
         {
             test_platform client_platform;
             test_platform server_platform;
@@ -462,8 +456,9 @@ namespace
             LossyLink link(seed * 0x9E3779B97F4A7C15ULL);           //  a die keeps only odd seeds: 2 and 3 would throw alike
             stack_time now = At(0);
 
-            const attached_interface client_binding = attach_static(client, client_interface, Configuration(CLIENT), now);
-            const attached_interface server_binding = attach_static(server, server_interface, Configuration(SERVER), now);
+            const ip_address server_address = host_address(family_, 2);
+            const attached_interface client_binding = attach_host(at(now, client), client_interface, host_address(family_, 15));
+            const attached_interface server_binding = attach_host(at(now, server), server_interface, server_address);
             tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
             minstd::optional<tcp_connection> connecting;
             Endpoint client_end(1, 2);
@@ -474,10 +469,9 @@ namespace
                 CHECK_TRUE(steps < 2000000);
                 CHECK_TRUE(now < At(600000));
 
-                if (!connecting && client_binding.address_status() && (*client_binding.address_status() == network_stack::address_state::IN_USE) &&
-                    server_binding.address_status() && (*server_binding.address_status() == network_stack::address_state::IN_USE))
+                if (!connecting && has_address(client_binding, family_) && has_address(server_binding, family_))
                 {
-                    connecting.emplace(Started(at(now, client.interfaces()).connect_tcp({.ip_address_ = SERVER, .port_ = HTTP}, {})));
+                    connecting.emplace(Started(at(now, client.interfaces()).connect_tcp({.ip_address_ = server_address, .port_ = HTTP}, {})));
                 }
 
                 if (connecting && !client_end.Attached() && (connecting->status().state_ == tcp_state::ESTABLISHED))
@@ -531,9 +525,8 @@ namespace
             return link;
         }
     };
-#pragma GCC diagnostic pop
 
-    TEST(TcpSoakTests, AMegabyteEachWayArrivesWholeOverALossyLink)
+    TEST_EACH_FAMILY(TcpSoakTests, AMegabyteEachWayArrivesWholeOverALossyLink)
     {
         for (uint64_t seed = 1; seed <= 5; seed++)
         {

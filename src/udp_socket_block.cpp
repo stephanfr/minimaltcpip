@@ -32,8 +32,8 @@ namespace minimaltcpip
 
     step udp_socket_block::on_icmp_error(const icmp_report &report)
     {
-        error_.put(udp_error{.destination_ = report.destination_, .reporter_ = report.reporter_, .type_ = report.type_, .code_ = report.code_,
-                             .path_mtu_ = report.path_mtu_});
+        error_.put(udp_error{.destination_ = report.destination_, .reporter_ = report.reporter_, .kind_ = report.kind_,
+                             .type_ = report.type_, .code_ = report.code_, .path_mtu_ = report.path_mtu_});
 
         return {.event_ = completion_event::ERROR_REPORTED};
     }

@@ -19,6 +19,9 @@ namespace minimaltcpip
     //      it doesn't spread traffic, and an open connection never moves to another member.  A socket or a listener
     //      receives on every member.
     //
+    //      A link-local address is another host's on each link, so only a group with one member that has IPv6 on can send
+    //      to it.  With more it is AMBIGUOUS_LINK, even while the others are down.
+    //
     //      network_stack::group_result wired_only = stack.group({wired});
     //      network_stack::start_echo_result probe = wired_only->start_echo(gateway, {.sequence_ = 1}, timeout);
 
@@ -30,15 +33,17 @@ namespace minimaltcpip
         //  Sends an echo request.  It is WAITING until a reply or an error comes back, or TIMED_OUT once 'timeout' has
         //      passed.  It holds its slot until it is closed: there are only network_stack::MAX_ECHOES.
 
-        network_stack::start_echo_result        start_echo( ipv4_address                               destination,
+        network_stack::start_echo_result        start_echo( const ip_address                          &destination,
                                                             const network_stack::echo_request&         request,
                                                             milliseconds                               timeout ) const;
 
-        //  Resolves a name with the DNS server of the first member that is up and has one, or from what that server
-        //      answered before, unless the member's address or network may have changed since.  localhost, and any name
-        //      under it, is always 127.0.0.1, which nothing can be sent to.  A lookup that localhost, the cache, a bad name
-        //      or having no server settles is done at once.  One sent to a server ends by itself, TIMED_OUT after
-        //      dns_lookup::ATTEMPTS queries.  It holds its slot until it is closed.
+        //  Resolves a name to an address of each family the members reach past their links with, the one to try first in
+        //      front.  It asks a server configured before one learned from DHCP or a router, IPv4's before IPv6's, through
+        //      the member that has it, or answers from what that server said before, unless the member's address or
+        //      network may have changed since.  localhost, and any name under it, is always 127.0.0.1, which nothing can be
+        //      sent to.  A lookup that localhost, the cache, a bad name or having no server settles is done at once.  One
+        //      sent to a server ends by itself, TIMED_OUT after dns_lookup::ATTEMPTS queries.  It holds its slot until it
+        //      is closed.
 
         network_stack::start_lookup_result      start_lookup( minstd::string_view        name ) const;
 

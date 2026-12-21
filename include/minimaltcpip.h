@@ -24,7 +24,9 @@
 
 //  Addresses, ports and bytes
 
+#include "ip_address.h"
 #include "ipv4_address.h"
+#include "ipv6_address.h"
 #include "mac_address.h"
 #include "net_bytes.h"
 #include "port_number.h"
@@ -35,9 +37,11 @@
 #include "completion_signals.h"
 #include "control_block.h"
 #include "dhcp.h"
+#include "dhcpv6.h"
 #include "dns.h"
 #include "dns_lookup.h"
 #include "icmp_echo.h"
+#include "ipv6_interface.h"
 #include "stack_owners.h"
 #include "udp_socket_block.h"
 
@@ -46,6 +50,13 @@
 #include "arp.h"
 #include "ethernet.h"
 #include "icmp.h"
+#include "icmpv6.h"
+#include "ip_datagram.h"
+#include "ip_endpoints.h"
+#include "ip_packet.h"
 #include "ipv4.h"
+#include "ipv6.h"
+#include "mld_messages.h"
+#include "neighbour_messages.h"
 #include "tcp.h"
 #include "udp.h"

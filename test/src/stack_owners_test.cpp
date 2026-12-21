@@ -158,7 +158,7 @@ namespace
         first.close();
         CHECK_TRUE(first.id() == control_block_id());
         CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(first.status().state_));
-        CHECK_FALSE(first.status().address_.has_value());
+        CHECK_FALSE(first.status().ipv4().has_value());
 
         const lookup second = Started(at(At(0), stack.interfaces()).start_lookup("localhost"));
 
@@ -175,7 +175,7 @@ namespace
         first.close();
         CHECK_EQUAL(static_cast<int>(LookupState::CLOSED), static_cast<int>(first.status().state_));
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(second.status().state_));
-        CHECK_TRUE(second.status().address_ == ipv4_address::loopback());
+        CHECK_TRUE(second.status().ipv4() == ipv4_address::loopback());
         CHECK_EQUAL(1, Owners());
 
         //  Assigning closes the one it held.

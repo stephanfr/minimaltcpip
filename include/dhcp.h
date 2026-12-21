@@ -12,6 +12,7 @@
 
 #include "address_claim.h"
 #include "arp.h"
+#include "ip_endpoints.h"
 #include "ipv4.h"
 #include "ipv4_address.h"
 #include "mac_address.h"

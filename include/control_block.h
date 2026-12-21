@@ -10,7 +10,8 @@
 #include <concepts>
 #include <optional>
 
-#include "ipv4_address.h"
+#include "icmp_error_kind.h"
+#include "ip_address.h"
 #include "net_bytes.h"
 #include "stack_counters.h"
 #include "stack_time.h"
@@ -51,7 +52,7 @@ namespace minimaltcpip
         SETTLED = 0,                //  an echo or lookup reached a final state, or a TCP connection ended
         RECEIVED,                   //  a socket or TCP connection has something to read: it had none, or a read left some
         ERROR_REPORTED,
-        ADDRESS_CHANGED,            //  a binding's address came into or went out of use
+        ADDRESS_CHANGED,            //  a binding's addresses, or whether one is in use, changed
         RELEASED,                   //  a binding's release was sent or given up, or it was closed: the interface is unbound
         CONNECTED,                  //  a TCP connection's handshake finished
         SENDABLE,                   //  after a send() found too little room, a TCP connection has more, or was shut down
@@ -88,7 +89,7 @@ namespace minimaltcpip
     struct udp_input
     {
         control_block_id         binding_;                  //  it came in on
-        ipv4_address             destination_;              //  ours, or a broadcast
+        ip_address               destination_;              //  ours, a broadcast or a group
         udp_endpoint             source_{};
         byte_view                payload_;
         stack_time               now_;
@@ -96,7 +97,7 @@ namespace minimaltcpip
 
     struct echo_input
     {
-        ipv4_address             source_;
+        ip_address               source_;
         uint16_t                 sequence_ = 0;
         size_t                   payload_length_ = 0;
         stack_time               now_;
@@ -107,21 +108,22 @@ namespace minimaltcpip
     struct icmp_report
     {
         udp_endpoint             destination_{};            //  of the quoted datagram; port 0 for an echo
-        ipv4_address             reporter_;
-        uint8_t                  type_ = 0;
+        ip_address               reporter_;
+        icmp_error_kind          kind_ = icmp_error_kind::NONE;
+        uint8_t                  type_ = 0;                 //  this and the code as received, to show
         uint8_t                  code_ = 0;
         uint16_t                 sequence_ = 0;             //  of a quoted echo request
         tcp_sequence             tcp_sequence_;             //  of a quoted TCP segment
-        minstd::optional<uint32_t> path_mtu_;               //  for fragmentation needed: the largest datagram now sent to
+        minstd::optional<uint32_t> path_mtu_;               //  for PACKET_TOO_BIG: the largest datagram now sent to
                                                             //      destination_
         stack_time               now_;
     };
 
-    //  Why a datagram that was held for ARP was never sent.
+    //  Why a datagram that was held for its next hop was never sent.
 
     enum class send_failure : uint32_t
     {
-        UNRESOLVED = 0,             //  the next hop never answered ARP
+        UNRESOLVED = 0,             //  the next hop never answered
         NOT_SENT,                   //  refused by the interface, over its MTU, dropped to make room for a newer one, or its
                                     //      address or link went away
     };

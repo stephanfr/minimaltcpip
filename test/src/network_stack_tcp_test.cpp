@@ -4,11 +4,12 @@
 
 #include "cpputest_support.h"
 
-#include "arp_test_access.h"
+#include "ip_family_support.h"
 #include "minimaltcpip.h"
 #include "network_stack_test_access.h"
 #include "stack_test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <utility>
@@ -26,12 +27,6 @@ namespace
     using ListenCode = network_stack::listen_tcp_result_code;
     using AcceptCode = accept_tcp_result_code;
 
-    //  A client and a server, each a stack, on one Ethernet; FAKE is a host the tests speak for.
-
-    const ipv4_address CLIENT(10, 0, 2, 15);
-    const ipv4_address SERVER(10, 0, 2, 2);
-    const ipv4_address FAKE(10, 0, 2, 77);
-    const ipv4_address REMOTE(198, 51, 100, 7);
     const mac_address CLIENT_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01);
     const mac_address SERVER_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02);
     const mac_address FAKE_MAC(0x02, 0x54, 0x4E, 0x00, 0x00, 0x07);
@@ -149,19 +144,7 @@ namespace
 
     minstd::optional<tcp_control> ControlOf(const LinkEnd::take_result &frame)
     {
-        if (!frame)
-        {
-            return minstd::nullopt;
-        }
-
-        const ipv4_header::parse_result ip = ipv4_header::parse(*frame);
-
-        if (!ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
-        {
-            return minstd::nullopt;
-        }
-
-        const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+        const minstd::optional<tcp_segment> segment = frame ? segment_in(*frame) : minstd::nullopt;
 
         return segment ? minstd::optional<tcp_control>(segment->control()) : minstd::nullopt;
     }
@@ -170,11 +153,7 @@ namespace
     {
         CHECK_TRUE(frame.has_value());
 
-        const ipv4_header::parse_result ip = ipv4_header::parse(*frame);
-
-        CHECK_TRUE(ip.has_value());
-
-        const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+        const minstd::optional<tcp_segment> segment = segment_in(*frame);
 
         CHECK_TRUE(segment.has_value());
 
@@ -239,6 +218,7 @@ namespace
     byte_buffer<README_BYTES> handled;
     minstd::optional<tcp_connection> served;
     uint32_t warnings = 0;
+    ip_address warned_by;
 
     void handle(byte_view bytes)
     {
@@ -250,15 +230,15 @@ namespace
         served.emplace(minstd::move(connection));
     }
 
-    void warn(ipv4_address reporter, uint8_t type, uint8_t code)
+    void warn(const ip_address &reporter, uint8_t type, uint8_t code)
     {
-        CHECK_TRUE(reporter == SERVER);
-        CHECK_EQUAL(icmp_message::TIME_EXCEEDED, type);
+        CHECK_EQUAL(reporter.is_ipv6() ? icmpv6::TIME_EXCEEDED : icmp_message::TIME_EXCEEDED, type);
         CHECK_EQUAL(0, code);
+        warned_by = reporter;
         warnings++;
     }
 
-    network_stack::connect_tcp_result ReadmeConnect(network_stack &stack, ipv4_address server, stack_time now)
+    network_stack::connect_tcp_result ReadmeConnect(network_stack &stack, const ip_address &server, stack_time now)
     {
         test_clock() = now;
 
@@ -358,10 +338,18 @@ namespace
         //  README: end
     }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(TcpStackTests)
+    //  A client and a server, each a stack, on one Ethernet; FAKE is a host the tests speak for.
+
+    struct TcpStackTests : public Utest
     {
+        const ip_family family_;
+        const ip_address CLIENT = host_address(family_, 15);
+        const ip_address SERVER = host_address(family_, 2);
+        const ip_address FAKE = host_address(family_, 77);
+        const ip_address REMOTE = remote_address(family_);
+
+        static constexpr uint32_t LINK = 1;
+
         test_platform client_platform;
         test_platform server_platform;
         network_stack::create_result client_owner = create_test_stack(test_key(1), client_platform);
@@ -371,31 +359,39 @@ namespace
         LinkEnd client_nic{CLIENT_MAC};
         LinkEnd server_nic{SERVER_MAC};
         stack_time now = At(0);
+        LinkEnd client_idle_nic{FAKE_MAC};
+        LinkEnd server_idle_nic{FAKE_MAC};
+        minstd::optional<attached_interface> client_idle;
+        minstd::optional<attached_interface> server_idle;
         minstd::optional<attached_interface> client_attached;
         minstd::optional<attached_interface> server_attached;
 
-        //  Binds both, without a gateway, and polls them through their address checks, keeping what those send off the
-        //      link.
+        explicit TcpStackTests(ip_family family)
+            : family_(family)
+        {
+        }
+
+        //  Binds both, without a gateway, and polls them until they have checked their addresses and have nothing left to
+        //      announce, keeping what they send off the link.  The first interface of each stays idle, so nothing works only
+        //      for the first.
 
         void setup() override
         {
-            client_attached.emplace(attach_static(client, client_nic, Configuration(CLIENT), now));
-            server_attached.emplace(attach_static(server, server_nic, Configuration(SERVER), now));
+            client_idle.emplace(Started(attach(client, client_idle_nic)));
+            server_idle.emplace(Started(attach(server, server_idle_nic)));
+            client_attached.emplace(attach_host(at(now, client), client_nic, CLIENT));
+            server_attached.emplace(attach_host(at(now, server), server_nic, SERVER));
 
-            for (uint32_t polls = 0; !InUse(*client_attached) || !InUse(*server_attached); polls++)
+            for (stack_time next = now; next != NO_DEADLINE; next = minstd::min(next_deadline(client), next_deadline(server)))
             {
-                CHECK_TRUE(polls < 20);
-
-                const stack_time client_next = next_deadline(client);
-                const stack_time server_next = next_deadline(server);
-
-                now = (client_next < server_next) ? client_next : server_next;
+                now = next;
                 poll(client, now);
                 poll(server, now);
                 client_nic.Drop();
                 server_nic.Drop();
             }
 
+            CHECK_TRUE(has_address(*client_attached, family_) && has_address(*server_attached, family_));
             take_completions(client);
             take_completions(server);
         }
@@ -408,21 +404,11 @@ namespace
             CHECK_TRUE(network_stack_test_access::published_states_agree(server));
         }
 
-        static network_stack::configuration Configuration(ipv4_address address)
+        //  What a segment of either family may carry over a link or path of this MTU.
+
+        uint32_t MssFor(uint32_t mtu) const
         {
-            network_stack::configuration configuration;
-
-            configuration.ip_address_ = address;
-            configuration.prefix_length_ = 24;
-
-            return configuration;
-        }
-
-        static bool InUse(const attached_interface &bound)
-        {
-            const attached_interface::address_status_result status = bound.address_status();
-
-            return status && (*status == network_stack::address_state::IN_USE);
+            return static_cast<uint32_t>(mtu - ip_datagram::header_size(family_) - tcp_segment::HEADER_SIZE);
         }
 
         //  A segment of the client's that Pump() loses the first 'times_' it goes, or the first time delivers after the
@@ -448,9 +434,9 @@ namespace
         size_t loss_count_ = 0;
         minstd::optional<tcp_sequence> stream_start_;
 
-        //  A router's MTU on the way to the server: what the client sends past it is refused with fragmentation needed.
+        //  A router's MTU on the way to the server: what the client sends past it is refused as too big.
 
-        minstd::optional<uint16_t> path_mtu_;
+        minstd::optional<uint32_t> path_mtu_;
 
         void Lose(size_t offset, uint32_t times = 1)
         {
@@ -466,21 +452,16 @@ namespace
 
         Fate FateOf(const ethernet_frame &frame)
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
+            const minstd::optional<ip_packet> packet = packet_in(frame);
 
-            if (ip && path_mtu_ && (ip->total_length() > *path_mtu_))
+            if (packet && path_mtu_ && (packet->bytes().length() > *path_mtu_))
             {
                 return Fate::TOO_BIG;
             }
 
-            if ((loss_count_ == 0) || !ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
-            {
-                return Fate::DELIVERED;
-            }
+            const minstd::optional<tcp_segment> segment = segment_in(frame);
 
-            const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
-
-            if (!segment || segment->payload().empty())
+            if ((loss_count_ == 0) || !segment || segment->payload().empty())
             {
                 return Fate::DELIVERED;
             }
@@ -531,7 +512,7 @@ namespace
                         break;
 
                     case Fate::TOO_BIG:
-                        input(client, client_nic, ErrorAbout(*frame, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_FRAGMENTATION_NEEDED, *path_mtu_), now);
+                        input(client, client_nic, ErrorAbout(*frame, icmp_error_kind::PACKET_TOO_BIG, *path_mtu_), now);
                         break;
                     }
 
@@ -577,10 +558,9 @@ namespace
 
         //  'frame', a segment from the client, marked urgent up to 'pointer'.
 
-        static ethernet_frame MarkedUrgent(const ethernet_frame &frame, uint16_t pointer)
+        ethernet_frame MarkedUrgent(const ethernet_frame &frame, uint16_t pointer) const
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
-            const tcp_segment segment = *tcp_segment::parse(*ip);
+            const tcp_segment segment = segment_in(frame).value();
             tcp_control control = segment.control();
 
             control.urg_ = true;
@@ -607,22 +587,12 @@ namespace
             return *frame;
         }
 
-        //  An ICMP error from the server to the client, quoting what the client sent in 'original'; for fragmentation
-        //      needed, with the next hop's MTU.
+        //  An ICMP error from the server to the client, about what the client sent in 'original'; for one too big, with the
+        //      next hop's MTU.
 
-        static ethernet_frame ErrorAbout(const ethernet_frame &original, uint8_t type, uint8_t code, uint16_t next_hop_mtu = 0)
+        ethernet_frame ErrorAbout(const ethernet_frame &original, icmp_error_kind kind, uint32_t next_hop_mtu = 0) const
         {
-            const byte_view quoted = original.payload().first(ipv4_header::SIZE + icmp_message::HEADER_SIZE);
-            byte_buffer<icmp_message::HEADER_SIZE> header;
-
-            header.append(type);
-            header.append(code);
-            header.append_zeros(icmp_message::HEADER_SIZE - 2);
-            header.put_be16(6, next_hop_mtu);
-            header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
-
-            return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = SERVER, .destination_ = CLIENT}, 78, {.header_ = header.view(), .data_ = quoted})
-                .to_frame({.source_ = SERVER_MAC, .destination_ = CLIENT_MAC});
+            return error_about(original, {.kind_ = kind, .mtu_ = next_hop_mtu}, SERVER).to_frame({.source_ = SERVER_MAC, .destination_ = CLIENT_MAC});
         }
 
         void DeliverOneToClient()
@@ -718,7 +688,7 @@ namespace
 
         void IntroduceFake()
         {
-            input(server, server_nic, arp_packet{arp_packet_test_access::REQUEST, {.sender_mac_address_ = FAKE_MAC, .sender_ip_address_ = FAKE, .target_mac_address_ = mac_address(), .target_ip_address_ = SERVER}}.to_frame(), now);
+            input(server, server_nic, question({.hardware_ = FAKE_MAC, .address_ = FAKE}, {.hardware_ = SERVER_MAC, .address_ = SERVER}), now);
             server_nic.Drop();
         }
 
@@ -753,9 +723,8 @@ namespace
             client_nic.Drop();
         }
     };
-#pragma GCC diagnostic pop
 
-    TEST(TcpStackTests, ConnectingFinishesTheHandshakeAtBothEnds)
+    TEST_EACH_FAMILY(TcpStackTests, ConnectingFinishesTheHandshakeAtBothEnds)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         const tcp_connection connecting = Connect();
@@ -781,8 +750,8 @@ namespace
         CHECK_TRUE(ends.remote_ == (tcp_endpoint{.ip_address_ = SERVER, .port_ = HTTP}));
         CHECK_TRUE(accepted.status().endpoints_ == (tcp_endpoints{.local_ = ends.remote_, .remote_ = ends.local_}));
 
-        CHECK_EQUAL(1460, connecting.status().send_mss_);
-        CHECK_EQUAL(1460, accepted.status().send_mss_);
+        CHECK_EQUAL(MssFor(1500), connecting.status().send_mss_);
+        CHECK_EQUAL(MssFor(1500), accepted.status().send_mss_);
 
         CHECK_EQUAL(1, client.count(Counter::TCP_CONNECTS));
         CHECK_EQUAL(0, client.count(Counter::TCP_ACCEPTS));
@@ -790,7 +759,7 @@ namespace
         CHECK_EQUAL(0, server.count(Counter::TCP_CONNECTS));
     }
 
-    TEST(TcpStackTests, BytesFlowBothWays)
+    TEST_EACH_FAMILY(TcpStackTests, BytesFlowBothWays)
     {
         Connection connection = Connected();
 
@@ -805,7 +774,7 @@ namespace
         CheckRead(connection.client_, 7, 5000);
     }
 
-    TEST(TcpStackTests, DataSentBeforeTheHandshakeIsReportedWhenTheConnectionIsAccepted)
+    TEST_EACH_FAMILY(TcpStackTests, DataSentBeforeTheHandshakeIsReportedWhenTheConnectionIsAccepted)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
@@ -820,7 +789,7 @@ namespace
         CheckRead(accepted, 0, 100);
     }
 
-    TEST(TcpStackTests, AcceptHandsOutConnectionsInTheOrderTheirHandshakesFinished)
+    TEST_EACH_FAMILY(TcpStackTests, AcceptHandsOutConnectionsInTheOrderTheirHandshakesFinished)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
 
@@ -850,7 +819,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(AcceptCode::EMPTY), static_cast<int>(listener.accept().result_code()));
     }
 
-    TEST(TcpStackTests, AConnectionToAPortNobodyListensOnIsRefused)
+    TEST_EACH_FAMILY(TcpStackTests, AConnectionToAPortNobodyListensOnIsRefused)
     {
         tcp_connection connecting = Connect(Port(81));
 
@@ -864,7 +833,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(Send(connecting, 0, 1).result_code()));
     }
 
-    TEST(TcpStackTests, AnErrorReachesAConnectionOnlyWhileItsSegmentIsInFlight)
+    TEST_EACH_FAMILY(TcpStackTests, AnErrorReachesAConnectionOnlyWhileItsSegmentIsInFlight)
     {
         Connection connection = Connected();
 
@@ -872,14 +841,15 @@ namespace
 
         const ethernet_frame sent = TakeFromClient();
 
-        input(client, client_nic, ErrorAbout(sent, icmp_message::TIME_EXCEEDED, 0), now);
+        input(client, client_nic, ErrorAbout(sent, icmp_error_kind::TIME_EXCEEDED), now);
         check_only_completion(client, connection.client_.id(), Event::ERROR_REPORTED);
 
         const tcp_connection::error_result error = connection.client_.take_error();
 
         CHECK_TRUE(error.value().reason_ == tcp_error_reason::ICMP_ERROR);
         CHECK_TRUE(error.value().reporter_ == SERVER);
-        CHECK_EQUAL(icmp_message::TIME_EXCEEDED, error.value().type_);
+        CHECK_TRUE(error.value().kind_ == icmp_error_kind::TIME_EXCEEDED);
+        CHECK_EQUAL((family_ == ip_family::IPV4) ? icmp_message::TIME_EXCEEDED : icmpv6::TIME_EXCEEDED, error.value().type_);
         CheckState(connection.client_, State::ESTABLISHED);
 
         input(server, server_nic, sent, now);
@@ -888,19 +858,21 @@ namespace
         take_completions(client);
         take_completions(server);
 
-        input(client, client_nic, ErrorAbout(sent, icmp_message::TIME_EXCEEDED, 0), now);
+        input(client, client_nic, ErrorAbout(sent, icmp_error_kind::TIME_EXCEEDED), now);
         check_no_completions(client);
         CHECK_EQUAL(1, client.count(Counter::TCP_ICMP_IGNORED));
         CHECK_EQUAL(static_cast<int>(Code::EMPTY), static_cast<int>(connection.client_.take_error().result_code()));
     }
 
-    TEST(TcpStackTests, ProtocolUnreachableEndsAConnectBeforeTheHandshake)
+    //  IPv6 has no such error.
+
+    TEST_IPV4_ONLY(TcpStackTests, ProtocolUnreachableEndsAConnectBeforeTheHandshake)
     {
         const Connection resolved = Connected();
         tcp_connection connecting = Connect(Port(81));
         const ethernet_frame syn = TakeFromClient();
 
-        input(client, client_nic, ErrorAbout(syn, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PROTOCOL_UNREACHABLE), now);
+        input(client, client_nic, ErrorAbout(syn, icmp_error_kind::PROTOCOL_UNREACHABLE), now);
         check_only_completion(client, connecting.id(), Event::SETTLED);
         CheckState(connecting, State::CLOSED, Ending::UNREACHABLE);
         CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
@@ -908,7 +880,7 @@ namespace
         CheckState(resolved.client_, State::ESTABLISHED);
     }
 
-    TEST(TcpStackTests, AnErrorAboutASegmentFromAListenersPortIsIgnored)
+    TEST_EACH_FAMILY(TcpStackTests, AnErrorAboutASegmentFromAListenersPortIsIgnored)
     {
         Connection connection = Connected();
         const ethernet_frame from_the_server = tcp_segment_for({.source_ = CLIENT, .destination_ = REMOTE}, 1,
@@ -917,16 +889,16 @@ namespace
                                                    .to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC});
         const tcp_listener listener = Started(client.interfaces().listen_tcp(HTTP, {}));
 
-        input(client, client_nic, ErrorAbout(from_the_server, icmp_message::DESTINATION_UNREACHABLE, icmp_message::CODE_PORT_UNREACHABLE), now);
+        input(client, client_nic, ErrorAbout(from_the_server, icmp_error_kind::PORT_UNREACHABLE), now);
         check_no_completions(client);
         CHECK_EQUAL(0, client.count(Counter::TCP_ICMP_IGNORED));
         CheckState(connection.client_, State::ESTABLISHED);
     }
 
-    TEST(TcpStackTests, ASmallerPathMtuMidwayThroughATransferIsLearnedByEveryConnectionToTheHost)
+    TEST_EACH_FAMILY(TcpStackTests, ASmallerPathMtuMidwayThroughATransferIsLearnedByEveryConnectionToTheHost)
     {
-        constexpr uint16_t PATH_MTU = 1000;
-        constexpr uint16_t PATH_MSS = PATH_MTU - ipv4_header::SIZE - tcp_segment::HEADER_SIZE;
+        const uint32_t path_mtu = (family_ == ip_family::IPV4) ? 1000 : 1300;
+        const uint32_t path_mss = MssFor(path_mtu);
 
         Connection connection = Connected();
         const tcp_connection other = Connect();
@@ -937,15 +909,15 @@ namespace
 
         take_completions(client);
         take_completions(server);
-        CHECK_TRUE(connection.client_.status().send_mss_ > PATH_MSS);
+        CHECK_TRUE(connection.client_.status().send_mss_ > path_mss);
 
-        path_mtu_ = PATH_MTU;
+        path_mtu_ = path_mtu;
         CHECK_EQUAL(SEND_BUFFER, *Send(connection.client_, 0, SEND_BUFFER));
         DeliverAll(connection, SEND_BUFFER);
         CheckRead(connection.server_, 0, SEND_BUFFER);
 
-        CHECK_EQUAL(PATH_MSS, connection.client_.status().send_mss_);
-        CHECK_EQUAL(PATH_MSS, other.status().send_mss_);
+        CHECK_EQUAL(path_mss, connection.client_.status().send_mss_);
+        CHECK_EQUAL(path_mss, other.status().send_mss_);
         CHECK_EQUAL(0, client.count(Counter::TCP_RETRANSMITTED));
         CHECK_EQUAL(0, client.count(Counter::TCP_ICMP_IGNORED));
         CHECK_TRUE(client.count(Counter::ICMP_ERRORS_RECEIVED) > 0);
@@ -953,7 +925,9 @@ namespace
         CheckState(other_accepted, State::ESTABLISHED);
     }
 
-    TEST(TcpStackTests, FromTheR1thRetransmissionTheNextHopIsAskedForAgain)
+    //  IPv6 asks five seconds after the next use of a neighbour in doubt (RFC 4861 7.3.3), so a retransmission later.
+
+    TEST_EACH_FAMILY(TcpStackTests, FromTheR1thRetransmissionTheNextHopIsAskedForAgain)
     {
         Connection connection = Connected();
 
@@ -961,7 +935,7 @@ namespace
         (void)TakeFromClient();
         client_nic.Drop();
 
-        //  Polls the client to its next deadline, dropping what it sends; true if that asked ARP for the server.
+        //  Polls the client to its next deadline, dropping what it sends; true if that asked who the server is.
 
         const auto asked_for_server = [this]()
         {
@@ -972,9 +946,7 @@ namespace
 
             for (LinkEnd::take_result frame = client_nic.Take(); frame; frame = client_nic.Take())
             {
-                const arp_packet::parse_result packet = arp_packet::parse(*frame);
-
-                asked = asked || (packet && (packet->operation() == arp_packet_test_access::REQUEST) && (packet->target_address() == SERVER));
+                asked = asked || (asked_for(*frame) == SERVER);
             }
 
             return asked;
@@ -986,9 +958,10 @@ namespace
             CHECK_FALSE(asked_for_server());
         }
 
+        const uint32_t last = network_stack_limits::TCP_R1 + ((family_ == ip_family::IPV4) ? 0 : 1);
         bool asked = false;
 
-        for (uint32_t polls = 0; !asked && (client.count(Counter::TCP_RETRANSMITTED) == network_stack_limits::TCP_R1); polls++)
+        for (uint32_t polls = 0; !asked && (client.count(Counter::TCP_RETRANSMITTED) <= last); polls++)
         {
             CHECK_TRUE(polls < 20);
             asked = asked_for_server();
@@ -998,7 +971,7 @@ namespace
         take_completions(client);
     }
 
-    TEST(TcpStackTests, ShuttingDownTellsASenderThatFoundNoRoom)
+    TEST_EACH_FAMILY(TcpStackTests, ShuttingDownTellsASenderThatFoundNoRoom)
     {
         Connection connection = Connected();
 
@@ -1016,7 +989,7 @@ namespace
         check_no_completions(client);
     }
 
-    TEST(TcpStackTests, SendableComesOnceTheSendBufferHasRoomAgain)
+    TEST_EACH_FAMILY(TcpStackTests, SendableComesOnceTheSendBufferHasRoomAgain)
     {
         Connection connection = Connected();
 
@@ -1046,7 +1019,7 @@ namespace
         check_no_completions(client);
     }
 
-    TEST(TcpStackTests, ASendThatQueuesOnlySomeAsksForRoom)
+    TEST_EACH_FAMILY(TcpStackTests, ASendThatQueuesOnlySomeAsksForRoom)
     {
         Connection connection = Connected();
 
@@ -1056,7 +1029,7 @@ namespace
         check_only_completion(client, connection.client_.id(), Event::SENDABLE);
     }
 
-    TEST(TcpStackTests, ASendGoesOutAtTheNextPoll)
+    TEST_EACH_FAMILY(TcpStackTests, ASendGoesOutAtTheNextPoll)
     {
         Connection connection = Connected();
         const uint32_t rings = client_platform.rings_;
@@ -1077,7 +1050,7 @@ namespace
         CHECK_EQUAL(before_empty, client_platform.rings_);          //  nothing queued, nothing to do
     }
 
-    TEST(TcpStackTests, AReceiveOffersTheWindowAtTheNextPoll)
+    TEST_EACH_FAMILY(TcpStackTests, AReceiveOffersTheWindowAtTheNextPoll)
     {
         Connection connection = Connected();
 
@@ -1102,7 +1075,7 @@ namespace
         CheckRead(connection.server_, SEND_BUFFER, 100);
     }
 
-    TEST(TcpStackTests, AReceiverHearsOfDataOnceAReceiveLeftNothing)
+    TEST_EACH_FAMILY(TcpStackTests, AReceiverHearsOfDataOnceAReceiveLeftNothing)
     {
         Connection connection = Connected();
 
@@ -1124,7 +1097,7 @@ namespace
         CheckRead(connection.server_, 4000, 1000);
     }
 
-    TEST(TcpStackTests, ASenderHearsOfRoomOnceASendFoundTooLittle)
+    TEST_EACH_FAMILY(TcpStackTests, ASenderHearsOfRoomOnceASendFoundTooLittle)
     {
         Connection connection = Connected();
 
@@ -1139,7 +1112,7 @@ namespace
         CheckRead(connection.server_, 0, SEND_BUFFER);
     }
 
-    TEST(TcpStackTests, SendsAndReceivesTellHowTheConnectionEnded)
+    TEST_EACH_FAMILY(TcpStackTests, SendsAndReceivesTellHowTheConnectionEnded)
     {
         Connection connection = Connected();
 
@@ -1166,7 +1139,7 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, ClosingBothWaysSettlesBothEnds)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingBothWaysSettlesBothEnds)
     {
         Connection connection = Connected();
 
@@ -1199,7 +1172,7 @@ namespace
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
-    TEST(TcpStackTests, ShuttingDownBeforeTheHandshakeEndsTheConnection)
+    TEST_EACH_FAMILY(TcpStackTests, ShuttingDownBeforeTheHandshakeEndsTheConnection)
     {
         tcp_connection connecting = Connect();
 
@@ -1212,7 +1185,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(Code::CLOSED), static_cast<int>(at(now, connecting).shutdown().result_code()));
     }
 
-    TEST(TcpStackTests, AnAbortBeforeTheHandshakeCountsAFailedOpen)
+    TEST_EACH_FAMILY(TcpStackTests, AnAbortBeforeTheHandshakeCountsAFailedOpen)
     {
         tcp_connection connecting = Connect();
 
@@ -1225,7 +1198,7 @@ namespace
         CHECK_EQUAL(1, client.count(Counter::TCP_CONNECT_FAILURES));
     }
 
-    TEST(TcpStackTests, AnAbortResetsThePeer)
+    TEST_EACH_FAMILY(TcpStackTests, AnAbortResetsThePeer)
     {
         Connection connection = Connected();
 
@@ -1244,7 +1217,7 @@ namespace
         CHECK_EQUAL(1, server.count(Counter::TCP_RESETS_RECEIVED));
     }
 
-    TEST(TcpStackTests, ListeningRefusesPortZeroAPortInUseAndOneListenerTooMany)
+    TEST_EACH_FAMILY(TcpStackTests, ListeningRefusesPortZeroAPortInUseAndOneListenerTooMany)
     {
         CHECK_EQUAL(static_cast<int>(ListenCode::BAD_PORT), static_cast<int>(server.interfaces().listen_tcp(tcp_port(), {}).result_code()));
 
@@ -1267,36 +1240,44 @@ namespace
         const udp_socket socket = Started(server.interfaces().open_udp(udp_port(80)));
     }
 
-    TEST(TcpStackTests, ConnectingRefusesWhatItCannotReach)
+    TEST_EACH_FAMILY(TcpStackTests, ConnectingRefusesWhatItCannotReach)
     {
         const counter_values before = counter_snapshot(client);
         const tcp_endpoint server_http = {.ip_address_ = SERVER, .port_ = HTTP};
+        const ip_address unusable = (family_ == ip_family::IPV4) ? ip_address(ipv4_address::broadcast()) : ip_address(ipv6_address::all_nodes());
         const auto refusal = [&](const tcp_endpoint &remote, const network_stack::connect_options &options)
         { return static_cast<int>(at(now, client.interfaces()).connect_tcp(remote, options).result_code()); };
 
         CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_PORT), refusal({.ip_address_ = SERVER, .port_ = tcp_port()}, {}));
         CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_TIMEOUT), refusal(server_http, {.give_up_after_ = milliseconds(0)}));
-        CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_LOCAL_ADDRESS),
-                    static_cast<int>(at(now, *client.group({{*client_attached, SERVER}})).connect_tcp(server_http, {}).result_code()));
-        CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_DESTINATION), refusal({.ip_address_ = ipv4_address(255, 255, 255, 255), .port_ = HTTP}, {}));
+        CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_DESTINATION), refusal({.ip_address_ = unusable, .port_ = HTTP}, {}));
         CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_DESTINATION), refusal({.ip_address_ = CLIENT, .port_ = HTTP}, {}));
         CHECK_EQUAL(static_cast<int>(ConnectCode::NO_ROUTE), refusal({.ip_address_ = REMOTE, .port_ = HTTP}, {}));
         check_counter_changes(before, client);
-        CHECK_EQUAL(1, network_stack_test_access::owners(client));
+        CHECK_EQUAL(2, network_stack_test_access::owners(client));
 
         minstd::array<minstd::optional<tcp_connection>, MAX_TCP_CONNECTIONS> connections;
 
-        const network_stack::group_result pinned = client.group({{*client_attached, CLIENT}});
-
         for (uint32_t i = 0; i < MAX_TCP_CONNECTIONS; i++)
         {
-            connections[i].emplace(Started(at(now, *pinned).connect_tcp(server_http, {})));
+            connections[i].emplace(Connect());
         }
 
         CHECK_EQUAL(static_cast<int>(ConnectCode::NO_FREE_CONNECTION), refusal(server_http, {}));
     }
 
-    TEST(TcpStackTests, AnAckToAListenersPortIsResetAndAnythingElseButASynIsDropped)
+    TEST_EACH_FAMILY(TcpStackTests, APinnedGroupConnectsFromItsAddressOrNotAtAll)
+    {
+        const tcp_endpoint server_http = {.ip_address_ = SERVER, .port_ = HTTP};
+        const network_stack::group_result pinned = client.group({{*client_attached, CLIENT}});
+        const network_stack::group_result missed = client.group({{*client_attached, SERVER}});
+        const tcp_connection connecting = Started(at(now, *pinned).connect_tcp(server_http, {}));
+
+        CHECK_TRUE(connecting.status().endpoints_.local_.ip_address_ == CLIENT);
+        CHECK_EQUAL(static_cast<int>(ConnectCode::BAD_LOCAL_ADDRESS), static_cast<int>(at(now, *missed).connect_tcp(server_http, {}).result_code()));
+    }
+
+    TEST_EACH_FAMILY(TcpStackTests, AnAckToAListenersPortIsResetAndAnythingElseButASynIsDropped)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         const tcp_ports ports = {.source_ = Port(40000), .destination_ = HTTP};
@@ -1313,7 +1294,7 @@ namespace
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(server));
     }
 
-    TEST(TcpStackTests, ASynTakesTheSlotOfTheOldestHalfOpenConnection)
+    TEST_EACH_FAMILY(TcpStackTests, ASynTakesTheSlotOfTheOldestHalfOpenConnection)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
 
@@ -1352,7 +1333,7 @@ namespace
         CHECK_TRUE(accepted.status().endpoints_.remote_ == connecting.status().endpoints_.local_);
     }
 
-    TEST(TcpStackTests, ASynFindingEveryConnectionEstablishedIsDropped)
+    TEST_EACH_FAMILY(TcpStackTests, ASynFindingEveryConnectionEstablishedIsDropped)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         minstd::array<minstd::optional<tcp_connection>, MAX_TCP_CONNECTIONS> connections;
@@ -1376,7 +1357,7 @@ namespace
         }
     }
 
-    TEST(TcpStackTests, ASynFloodLeavesRoomForRealConnectionsAndSparesEstablishedOnes)
+    TEST_EACH_FAMILY(TcpStackTests, ASynFloodLeavesRoomForRealConnectionsAndSparesEstablishedOnes)
     {
         constexpr uint32_t SYNS = 1000;
         constexpr uint32_t ANSWERED = SYNS - 2;     //  FAKE's last: a client that answers the SYN-ACK once the flood is over
@@ -1388,7 +1369,7 @@ namespace
         take_completions(client);
         take_completions(server);
 
-        //  From FAKE's ports and from on-link addresses that never answer ARP, a millisecond apart.
+        //  From FAKE's ports and from on-link addresses that answer no question, a millisecond apart.
 
         const counter_values before = counter_snapshot(server);
         minstd::optional<tcp_sequence> answered_syn_ack;
@@ -1397,7 +1378,7 @@ namespace
 
         for (uint32_t i = 0; i < SYNS; i++)
         {
-            const ipv4_address source = ((i % 2) == 0) ? FAKE : ipv4_address(10, 0, 2, static_cast<uint8_t>(100 + (i % 100)));
+            const ip_address source = ((i % 2) == 0) ? FAKE : host_address(family_, static_cast<uint8_t>(100 + (i % 100)));
             const tcp_segment_fields fields = {.ports_ = {.source_ = Port(10000 + i), .destination_ = HTTP}, .sequence_ = tcp_sequence(1000 * i), .control_ = {.syn_ = true}};
 
             input(server, server_nic, tcp_segment_for({.source_ = source, .destination_ = SERVER}, 1, fields, byte_view()).to_frame({.source_ = FAKE_MAC, .destination_ = SERVER_MAC}), now);
@@ -1453,7 +1434,7 @@ namespace
         CheckRead(established.client_, 0, 1000);
     }
 
-    TEST(TcpStackTests, ClosingAListenerResetsTheConnectionsItHasNotHandedOut)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingAListenerResetsTheConnectionsItHasNotHandedOut)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
@@ -1472,7 +1453,7 @@ namespace
         CHECK_EQUAL(1, server.count(Counter::TCP_RESETS_SENT));
     }
 
-    TEST(TcpStackTests, AClosedOwnerReportsClosed)
+    TEST_EACH_FAMILY(TcpStackTests, AClosedOwnerReportsClosed)
     {
         Connection connection = Connected();
         tcp_connection moved = minstd::move(connection.client_);
@@ -1495,10 +1476,10 @@ namespace
         connection.listener_.close();
         CHECK_EQUAL(static_cast<int>(AcceptCode::CLOSED), static_cast<int>(connection.listener_.accept().result_code()));
         CHECK_TRUE(connection.listener_.port() == HTTP);
-        CHECK_EQUAL(2, network_stack_test_access::owners(server));
+        CHECK_EQUAL(3, network_stack_test_access::owners(server));
     }
 
-    TEST(TcpStackTests, ClosingSendsWhatIsQueuedThenAFin)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingSendsWhatIsQueuedThenAFin)
     {
         Connection connection = Connected();
 
@@ -1520,7 +1501,7 @@ namespace
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
-    TEST(TcpStackTests, AHalfClosedConnectionStillReceives)
+    TEST_EACH_FAMILY(TcpStackTests, AHalfClosedConnectionStillReceives)
     {
         Connection connection = Connected();
 
@@ -1536,7 +1517,7 @@ namespace
         CheckState(connection.client_, State::FIN_WAIT_2);
     }
 
-    TEST(TcpStackTests, ClosingWithDataUnreadResetsThePeer)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingWithDataUnreadResetsThePeer)
     {
         Connection connection = Connected();
 
@@ -1553,7 +1534,7 @@ namespace
 
     //  What the last receive() gave is still held, but it isn't unread.
 
-    TEST(TcpStackTests, ClosingOnceEverythingHasBeenReadSendsAFin)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingOnceEverythingHasBeenReadSendsAFin)
     {
         Connection connection = Connected();
 
@@ -1569,7 +1550,7 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, DataArrivingAfterCloseResetsThePeer)
+    TEST_EACH_FAMILY(TcpStackTests, DataArrivingAfterCloseResetsThePeer)
     {
         Connection connection = Connected();
 
@@ -1586,7 +1567,7 @@ namespace
 
     //  Its peer answers every probe but never reads, and would otherwise keep one of the few slots for good.
 
-    TEST(TcpStackTests, AClosedConnectionGivesUpOnAPeerThatTakesNothing)
+    TEST_EACH_FAMILY(TcpStackTests, AClosedConnectionGivesUpOnAPeerThatTakesNothing)
     {
         Connection connection = Connected();
         const stack_time closed = now;
@@ -1611,7 +1592,7 @@ namespace
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
-    TEST(TcpStackTests, AClosedConnectionWaitsInFinWait2ForAMinute)
+    TEST_EACH_FAMILY(TcpStackTests, AClosedConnectionWaitsInFinWait2ForAMinute)
     {
         Connection connection = Connected();
 
@@ -1637,7 +1618,7 @@ namespace
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(client));
     }
 
-    TEST(TcpStackTests, TimeWaitAcknowledgesAFinSentAgainUntilItEnds)
+    TEST_EACH_FAMILY(TcpStackTests, TimeWaitAcknowledgesAFinSentAgainUntilItEnds)
     {
         Connection connection = Connected();
 
@@ -1680,7 +1661,7 @@ namespace
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(client));
     }
 
-    TEST(TcpStackTests, ClosingAConnectionInTimeWaitKeepsItsEntry)
+    TEST_EACH_FAMILY(TcpStackTests, ClosingAConnectionInTimeWaitKeepsItsEntry)
     {
         Connection connection = Connected();
 
@@ -1690,12 +1671,15 @@ namespace
         Pump();
         CheckState(connection.client_, State::TIME_WAIT, Ending::CLOSED);
 
+        const tcp_endpoints ends = connection.client_.status().endpoints_;
+
         connection.client_.close();
         CHECK_EQUAL(1, network_stack_test_access::time_wait_size(client));
+        CHECK_TRUE(network_stack_test_access::time_wait_entry(client, LINK, ends).has_value());
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
-    TEST(TcpStackTests, ASynPastTimeWaitOpensANewConnectionAndAnOldOneIsAcknowledged)
+    TEST_EACH_FAMILY(TcpStackTests, ASynPastTimeWaitOpensANewConnectionAndAnOldOneIsAcknowledged)
     {
         Connection connection = Connected();
         const tcp_endpoints ends = connection.server_.status().endpoints_;
@@ -1706,7 +1690,7 @@ namespace
         Pump();
         CHECK_EQUAL(1, network_stack_test_access::time_wait_size(server));
 
-        const tcp_sequence expected = network_stack_test_access::time_wait_entry(server, ends)->rcv_nxt_;
+        const tcp_sequence expected = network_stack_test_access::time_wait_entry(server, LINK, ends)->rcv_nxt_;
         const auto syn = [&](tcp_sequence sequence)
         {
             input(server, server_nic, tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, {.ports_ = {.source_ = ends.remote_.port_, .destination_ = HTTP}, .sequence_ = sequence, .control_ = {.syn_ = true}}, byte_view()).to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC}), now);
@@ -1722,7 +1706,7 @@ namespace
         server_nic.Drop();
     }
 
-    TEST(TcpStackTests, AReopenedConnectionStartsPastTheOldOnesSequenceNumbers)
+    TEST_EACH_FAMILY(TcpStackTests, AReopenedConnectionStartsPastTheOldOnesSequenceNumbers)
     {
         Connection connection = Connected();
         const tcp_endpoints ends = connection.server_.status().endpoints_;
@@ -1736,18 +1720,17 @@ namespace
         CHECK_TRUE(at(now, connection.client_).shutdown().has_value());
         Pump();
 
-        const tcp_time_wait_entry old = *network_stack_test_access::time_wait_entry(server, ends);
+        const tcp_time_wait_entry old = *network_stack_test_access::time_wait_entry(server, LINK, ends);
 
         input(server, server_nic, tcp_segment_for({.source_ = CLIENT, .destination_ = SERVER}, 1, {.ports_ = {.source_ = ends.remote_.port_, .destination_ = HTTP}, .sequence_ = old.rcv_nxt_ + 100000, .control_ = {.syn_ = true}}, byte_view()).to_frame({.source_ = CLIENT_MAC, .destination_ = SERVER_MAC}), now);
 
         const LinkEnd::take_result answer = server_nic.Take();
-        const ipv4_header::parse_result datagram = ipv4_header::parse(*answer);
 
-        CHECK_TRUE(tcp_segment::parse(*datagram)->sequence() > old.snd_nxt_);
+        CHECK_TRUE(segment_in(*answer)->sequence() > old.snd_nxt_);
         server_nic.Drop();
     }
 
-    TEST(TcpStackTests, AConnectionClosedBeforeItsHandshakeLeavesNothingBehind)
+    TEST_EACH_FAMILY(TcpStackTests, AConnectionClosedBeforeItsHandshakeLeavesNothingBehind)
     {
         const tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
@@ -1760,7 +1743,7 @@ namespace
         CHECK_EQUAL(0, network_stack_test_access::time_wait_size(client));
     }
 
-    TEST(TcpStackTests, ACompletionForAClosedConnectionNamesNoOtherOwner)
+    TEST_EACH_FAMILY(TcpStackTests, ACompletionForAClosedConnectionNamesNoOtherOwner)
     {
         Connection connection = Connected();
         const control_block_id closed = connection.client_.id();
@@ -1779,7 +1762,7 @@ namespace
         CHECK_FALSE(log[0].which_ == reopened.id());
     }
 
-    TEST(TcpStackTests, LosingTheAddressEndsItsConnectionsWithoutAWord)
+    TEST_EACH_FAMILY(TcpStackTests, LosingTheAddressEndsItsConnectionsWithoutAWord)
     {
         Connection connection = Connected();
         tcp_connection closing = Connect();
@@ -1804,7 +1787,7 @@ namespace
         CHECK_TRUE(network_stack_test_access::dispatcher_agrees(client));
     }
 
-    TEST(TcpStackTests, NoDelayReachesConnectedAndAcceptedConnections)
+    TEST_EACH_FAMILY(TcpStackTests, NoDelayReachesConnectedAndAcceptedConnections)
     {
         //  With Nagle, a second small write waits for the first to be acknowledged.
 
@@ -1842,7 +1825,7 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, AnUrgentPointerIsReportedThoughSomethingIsAlreadyReadable)
+    TEST_EACH_FAMILY(TcpStackTests, AnUrgentPointerIsReportedThoughSomethingIsAlreadyReadable)
     {
         Connection connection = Connected();
 
@@ -1864,7 +1847,7 @@ namespace
         CHECK_EQUAL(0U, connection.server_.status().urgent_);
     }
 
-    TEST(TcpStackTests, ASlowReaderClosesTheWindowAndTheWriterProbesUntilItOpens)
+    TEST_EACH_FAMILY(TcpStackTests, ASlowReaderClosesTheWindowAndTheWriterProbesUntilItOpens)
     {
         Connection connection = Connected();
 
@@ -1898,7 +1881,7 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, EverySecondFullSegmentIsAcknowledgedAtOnce)
+    TEST_EACH_FAMILY(TcpStackTests, EverySecondFullSegmentIsAcknowledgedAtOnce)
     {
         Connection connection = Connected();
         const size_t mss = connection.client_.status().send_mss_;
@@ -1916,12 +1899,12 @@ namespace
         take_completions(server);
     }
 
-    TEST(TcpStackTests, TheCongestionWindowGrowsBySlowStartUntilTheSendBufferIsWhatLimitsSending)
+    TEST_EACH_FAMILY(TcpStackTests, TheCongestionWindowGrowsBySlowStartUntilTheSendBufferIsWhatLimitsSending)
     {
         Connection connection = Connected();
         const uint32_t mss = connection.client_.status().send_mss_;
 
-        CHECK_EQUAL(14600U, connection.client_.status().congestion_window_);
+        CHECK_EQUAL(10 * mss, connection.client_.status().congestion_window_);
         GrowCongestionWindow(connection, SEND_BUFFER + mss);
 
         for (int rounds = 0; rounds < 10; rounds++)
@@ -1941,7 +1924,7 @@ namespace
     //  The server keeps what arrives past a gap, so one loss is repaired by a fast retransmit, and a second in the same
     //      window in the same recovery, with no RTO.
 
-    TEST(TcpStackTests, LossesInTheWindowAreRepairedWithoutATimeout)
+    TEST_EACH_FAMILY(TcpStackTests, LossesInTheWindowAreRepairedWithoutATimeout)
     {
         const size_t lost[][2] = {{4, 0}, {3, 6}};
 
@@ -1978,7 +1961,7 @@ namespace
         }
     }
 
-    TEST(TcpStackTests, SegmentsArrivingOutOfOrderAreTakenWithoutARetransmission)
+    TEST_EACH_FAMILY(TcpStackTests, SegmentsArrivingOutOfOrderAreTakenWithoutARetransmission)
     {
         Connection connection = Connected();
         const size_t mss = connection.client_.status().send_mss_;
@@ -2000,7 +1983,7 @@ namespace
         CHECK_EQUAL(UINT16_MAX, connection.client_.status().slow_start_threshold_);
     }
 
-    TEST(TcpStackTests, ALossWithTooFewSegmentsAfterItWaitsForTheRto)
+    TEST_EACH_FAMILY(TcpStackTests, ALossWithTooFewSegmentsAfterItWaitsForTheRto)
     {
         Connection connection = Connected();
         const size_t mss = connection.client_.status().send_mss_;
@@ -2014,7 +1997,7 @@ namespace
         CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
     }
 
-    TEST(TcpStackTests, ALostFastRetransmissionWaitsForTheRto)
+    TEST_EACH_FAMILY(TcpStackTests, ALostFastRetransmissionWaitsForTheRto)
     {
         Connection connection = Connected();
         const size_t mss = connection.client_.status().send_mss_;
@@ -2028,7 +2011,7 @@ namespace
         CHECK_EQUAL(1, client.count(Counter::TCP_RETRANSMITTED));
     }
 
-    TEST(TcpStackTests, EveryCodeHasItsName)
+    TEST_EACH_FAMILY(TcpStackTests, EveryCodeHasItsName)
     {
         CHECK_TRUE(network_stack::to_string(ConnectCode::SUCCESS) == "connecting");
         CHECK_TRUE(network_stack::to_string(ConnectCode::BAD_PORT) == "bad port");
@@ -2036,6 +2019,7 @@ namespace
         CHECK_TRUE(network_stack::to_string(ConnectCode::BAD_LOCAL_ADDRESS) == "not an address in use");
         CHECK_TRUE(network_stack::to_string(ConnectCode::BAD_DESTINATION) == "bad destination");
         CHECK_TRUE(network_stack::to_string(ConnectCode::NO_ROUTE) == "no route");
+        CHECK_TRUE(network_stack::to_string(ConnectCode::AMBIGUOUS_LINK) == "ambiguous link");
         CHECK_TRUE(network_stack::to_string(ConnectCode::NO_FREE_CONNECTION) == "no free connection");
 
         CHECK_TRUE(network_stack::to_string(ListenCode::SUCCESS) == "listening");
@@ -2076,7 +2060,7 @@ namespace
 
     //  The README's examples: a client and an echo server, a send loop that waits for SENDABLE, and an error.
 
-    TEST(TcpStackTests, TheReadmesClientAndServerExchangeAnEchoAndClose)
+    TEST_EACH_FAMILY(TcpStackTests, TheReadmesClientAndServerExchangeAnEchoAndClose)
     {
         network_stack::listen_tcp_result listening = ReadmeListen(server);
         tcp_connection connection = Started(ReadmeConnect(client, SERVER, now));
@@ -2114,12 +2098,12 @@ namespace
         CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(echo.receive().result_code()));
         CheckState(echo, State::TIME_WAIT, Ending::CLOSED);
         echo.close();
-        CHECK_EQUAL(1, network_stack_test_access::owners(client));
-        CHECK_EQUAL(2, network_stack_test_access::owners(server));
+        CHECK_EQUAL(2, network_stack_test_access::owners(client));
+        CHECK_EQUAL(3, network_stack_test_access::owners(server));
         CHECK_EQUAL(1U, network_stack_test_access::time_wait_size(server));
     }
 
-    TEST(TcpStackTests, TheReadmesSendLoopStopsWhenFullAndGoesOnAfterSendable)
+    TEST_EACH_FAMILY(TcpStackTests, TheReadmesSendLoopStopsWhenFullAndGoesOnAfterSendable)
     {
         Connection connection = Connected();
         const byte_buffer<README_BYTES> data = Stream<README_BYTES>(0, README_BYTES);
@@ -2156,22 +2140,23 @@ namespace
         CHECK_TRUE(handled.view() == data.view());
     }
 
-    TEST(TcpStackTests, TheReadmesErrorExampleWarnsOfAnIcmpError)
+    TEST_EACH_FAMILY(TcpStackTests, TheReadmesErrorExampleWarnsOfAnIcmpError)
     {
         Connection connection = Connected();
 
         CHECK_EQUAL(10U, *Send(connection.client_, 0, 10));
-        input(client, client_nic, ErrorAbout(TakeFromClient(), icmp_message::TIME_EXCEEDED, 0), now);
+        input(client, client_nic, ErrorAbout(TakeFromClient(), icmp_error_kind::TIME_EXCEEDED), now);
         check_only_completion(client, connection.client_.id(), Event::ERROR_REPORTED);
 
         warnings = 0;
         ReadmeError(connection.client_);
         CHECK_EQUAL(1U, warnings);
+        CHECK_TRUE(warned_by == SERVER);
         ReadmeError(connection.client_);
         CHECK_EQUAL(1U, warnings);
     }
 
-    TEST(TcpStackTests, ReadingABufferFilledBeforeTheAcceptOpensTheWindowAtOnce)
+    TEST_EACH_FAMILY(TcpStackTests, ReadingABufferFilledBeforeTheAcceptOpensTheWindowAtOnce)
     {
         tcp_listener listener = Started(server.interfaces().listen_tcp(HTTP, {}));
         tcp_connection connecting = Connect();
@@ -2194,14 +2179,18 @@ namespace
         CheckRead(accepted, SEND_BUFFER, 1000);
     }
 
-    TEST(TcpStackTests, AForgedTinyPathMtuDoesNotStopNewConnections)
+    //  IPv4 believes no less than MIN_MTU, and IPv6 nothing below what every link carries.
+
+    TEST_EACH_FAMILY(TcpStackTests, AForgedTinyPathMtuDoesNotStopNewConnections)
     {
+        const uint32_t carried = (family_ == ip_family::IPV4) ? path_mtu_cache::MIN_MTU : ipv6_header::MINIMUM_MTU;
+        const uint32_t believed = (family_ == ip_family::IPV4) ? path_mtu_cache::MIN_MTU : 1500;
         Connection connection = Connected();
 
         path_mtu_ = 68;
         (void)Send(connection.client_, 0, 1000);
         Pump();
-        path_mtu_ = path_mtu_cache::MIN_MTU;        //  what the path really carries
+        path_mtu_ = carried;
 
         tcp_connection second = Connect();
 
@@ -2209,13 +2198,13 @@ namespace
 
         tcp_connection accepted = Started(connection.listener_.accept());
 
-        CHECK_EQUAL(path_mtu_cache::MIN_MTU - 40, second.status().send_mss_);
+        CHECK_EQUAL(MssFor(believed), second.status().send_mss_);
         (void)Send(second, 0, 1000);
         Exchange();
         CheckRead(accepted, 0, 1000);
     }
 
-    TEST(TcpStackTests, AnArpEntryInUseIsRefreshedBeforeItExpires)
+    TEST_EACH_FAMILY(TcpStackTests, ANeighbourInUseIsStillKnownOnceItsEntryWouldHaveExpired)
     {
         Connection connection = Connected();
         const stack_time start = now;

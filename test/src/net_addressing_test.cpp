@@ -339,7 +339,7 @@ namespace
 
     dns_message DnsResponse(uint16_t id, minstd::string_view name, bool found, ipv4_address address, uint32_t ttl)
     {
-        const dns_query::bytes_type query = dns_query{id, Name(name)}.to_bytes();
+        const dns_query::bytes_type query = dns_query{id, Name(name), ip_family::IPV4}.to_bytes();
         dns_message message(query.view());
         const size_t question = message.length();
 
@@ -362,6 +362,39 @@ namespace
         return message;
     }
 
+    //  An SOA for the root added to the authority section, its names one compressed and one not.
+
+    void AddSoa(dns_message &message, uint32_t ttl, uint32_t minimum)
+    {
+        const size_t at = message.length();
+
+        message.set_be16(8, message.bytes().be16(8) + 1);
+        message.set(at, 0);
+        message.set_be16(at + 1, 6);
+        message.set_be16(at + 3, 1);
+        message.set_be32(at + 5, ttl);
+        message.set_be16(at + 9, 23);
+        message.set_be16(at + 11, 0xC00C);
+        message.set(at + 13, 0);
+        message.set_be32(at + 14, 2026);
+        message.set_be32(at + 18, 3600);
+        message.set_be32(at + 22, 600);
+        message.set_be32(at + 26, 86400);
+        message.set_be32(at + 30, minimum);
+        message.set_length(at + 34);
+    }
+
+    void CheckNoAddress(const dns_response::parse_result &answer, uint32_t ttl)
+    {
+        CHECK_TRUE(answer.has_value());
+
+        if (answer)
+        {
+            CHECK_FALSE(answer->address().has_value());
+            CHECK_EQUAL(ttl, answer->ttl_seconds());
+        }
+    }
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
     TEST_GROUP(UdpDatagramTests)
@@ -370,7 +403,7 @@ namespace
 
     //  The UDP header and payload of a datagram.
 
-    byte_view UdpBytes(const ipv4_datagram &datagram)
+    byte_view UdpBytes(const ip_datagram &datagram)
     {
         return datagram.bytes().subview(ipv4_header::SIZE);
     }
@@ -381,7 +414,7 @@ namespace
     udp_datagram::parse_result ParseUdp(ethernet_frame &frame, byte_view udp, const ipv4_endpoints &endpoints,
                                         uint8_t protocol = ipv4_header::PROTOCOL_UDP)
     {
-        frame = ipv4_datagram(protocol, endpoints, 1, {.data_ = udp}).to_frame({.source_ = HOST_MAC, .destination_ = SERVER_MAC});
+        frame = ip_datagram(protocol, endpoints, 1, {.data_ = udp}).to_frame({.source_ = HOST_MAC, .destination_ = SERVER_MAC});
 
         return udp_datagram::parse(ipv4_header::parse(frame).value());
     }
@@ -399,7 +432,7 @@ namespace
 
         for (size_t length = 0; length <= sizeof(data); length += 7)
         {
-            const ipv4_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(49152), .destination_ = udp_port(7)}, byte_view(data).first(length));
+            const ip_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(49152), .destination_ = udp_port(7)}, byte_view(data).first(length));
 
             CHECK_EQUAL(ipv4_header::SIZE + udp_datagram::HEADER_SIZE + length, built.length());
 
@@ -418,7 +451,7 @@ namespace
     TEST(UdpDatagramTests, AnEmptyPayloadIsJustTheHeader)
     {
         ethernet_frame frame;
-        const ipv4_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, {});
+        const ip_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, {});
 
         CHECK_EQUAL(ipv4_header::SIZE + udp_datagram::HEADER_SIZE, built.length());
         CHECK_TRUE(ParseUdp(frame, UdpBytes(built), HOST_TO_SERVER).has_value());
@@ -428,7 +461,7 @@ namespace
     {
         ethernet_frame frame;
         const minstd::array<uint8_t, 4> data = {1, 2, 3, 4};
-        const ipv4_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, byte_view(data));
+        const ip_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, byte_view(data));
         byte_editor<udp_datagram::HEADER_SIZE + sizeof(data)> udp(UdpBytes(built));
 
         CHECK_TRUE(ParseUdp(frame, udp.bytes(), HOST_TO_SERVER).has_value());
@@ -456,7 +489,7 @@ namespace
 
             data.append_be16(static_cast<uint16_t>(value));
 
-            const ipv4_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, data.view());
+            const ip_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1000), .destination_ = udp_port(2000)}, data.view());
 
             found = (UdpBytes(built).be16(6) == 0xFFFF);
 
@@ -495,7 +528,7 @@ namespace
     TEST(UdpDatagramTests, OnlyUdpPacketsAreParsed)
     {
         ethernet_frame frame;
-        const ipv4_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1), .destination_ = udp_port(2)}, {});
+        const ip_datagram built = udp_datagram_for(HOST_TO_SERVER, 1, {.source_ = udp_port(1), .destination_ = udp_port(2)}, {});
 
         CHECK_PARSE_ERROR(udp_datagram::parse_result_code::NOT_UDP, ParseUdp(frame, UdpBytes(built), HOST_TO_SERVER, ipv4_header::PROTOCOL_ICMP));
     }
@@ -2151,7 +2184,7 @@ namespace
     {
         const minstd::array<uint8_t, 27> expected = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 4, 'p', 'e', 'e', 'r', 4, 't', 'n', 'i', 'c', 0, 0, 1, 0, 1};
 
-        const dns_query::bytes_type query = dns_query(0x1234, Name("peer.tnic")).to_bytes();
+        const dns_query::bytes_type query = dns_query(0x1234, Name("peer.tnic"), ip_family::IPV4).to_bytes();
 
         CHECK_TRUE(query.view() == byte_view(expected));
     }
@@ -2172,7 +2205,7 @@ namespace
 
         text += 'c';
 
-        const dns_query::bytes_type query = dns_query(1, Name(text)).to_bytes();
+        const dns_query::bytes_type query = dns_query(1, Name(text), ip_family::IPV4).to_bytes();
 
         CHECK_EQUAL(dns_query::MAX_SIZE, query.length());
         CHECK_EQUAL(62, query.view()[DNS_HEADER_SIZE]);
@@ -2183,10 +2216,10 @@ namespace
     {
         const dns_message response = DnsResponse(7, "peer.tnic", true, SERVER, 60);
 
-        const dns_response::parse_result answer = dns_response::parse(response.bytes(), 7, Name("peer.tnic"));
+        const dns_response::parse_result answer = dns_response::parse(response.bytes(), 7, Name("peer.tnic"), ip_family::IPV4);
 
         CHECK_TRUE(answer.has_value());
-        CHECK_TRUE(answer->address() == SERVER);
+        CHECK_TRUE(answer->address() == ip_address(SERVER));
         CHECK_EQUAL(60, answer->ttl_seconds());
     }
 
@@ -2195,7 +2228,7 @@ namespace
         //  www.tnic CNAME host.tnic (TTL 30), then host.tnic A 10.0.2.7 (TTL 300) -- written A first.
 
         const minstd::array<uint8_t, 5> host_label = {4, 'h', 'o', 's', 't'};
-        const dns_query::bytes_type query = dns_query{9, Name("www.tnic")}.to_bytes();
+        const dns_query::bytes_type query = dns_query{9, Name("www.tnic"), ip_family::IPV4}.to_bytes();
         dns_message data(query.view());
         size_t at = data.length();
 
@@ -2224,10 +2257,10 @@ namespace
         at += 14;
         data.set_length(at);
 
-        const dns_response::parse_result answer = dns_response::parse(data.bytes(), 9, Name("www.tnic"));
+        const dns_response::parse_result answer = dns_response::parse(data.bytes(), 9, Name("www.tnic"), ip_family::IPV4);
 
         CHECK_TRUE(answer.has_value());
-        CHECK_TRUE(answer->address() == OTHER);
+        CHECK_TRUE(answer->address() == ip_address(OTHER));
         CHECK_EQUAL(30, answer->ttl_seconds());
     }
 
@@ -2237,7 +2270,7 @@ namespace
         {
             dns_message data = DnsResponse(7, "peer.tnic", true, unusable, 5);
 
-            CHECK_PARSE_ERROR(dns_response::parse_result_code::NO_ADDRESS, dns_response::parse(data.bytes(), 7, Name("peer.tnic")));
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, Name("peer.tnic"), ip_family::IPV4), 0);
 
             //  A usable one after it, with a TTL of its own.
 
@@ -2252,10 +2285,10 @@ namespace
             data.set_be32(second + 12, OTHER.value());
             data.set_length(second + 16);
 
-            const dns_response::parse_result answer = dns_response::parse(data.bytes(), 7, Name("peer.tnic"));
+            const dns_response::parse_result answer = dns_response::parse(data.bytes(), 7, Name("peer.tnic"), ip_family::IPV4);
 
             CHECK_TRUE(answer.has_value());
-            CHECK_TRUE(answer->address() == OTHER);
+            CHECK_TRUE(answer->address() == ip_address(OTHER));
             CHECK_EQUAL(60, answer->ttl_seconds());
         }
     }
@@ -2265,19 +2298,42 @@ namespace
         const dns_name nowhere = Name("nowhere.tnic");
         dns_message data = DnsResponse(7, "nowhere.tnic", false, SERVER, 0);
 
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NO_ADDRESS, dns_response::parse(data.bytes(), 7, nowhere));
+        CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV4), 0);
 
         data.set_be16(2, 0x8182);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::SERVER_FAILED, dns_response::parse(data.bytes(), 7, nowhere));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::SERVER_FAILED, dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV4));
 
         data.set_be16(2, 0x8180);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NO_ADDRESS, dns_response::parse(data.bytes(), 7, nowhere));
+        CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV4), 0);
+
+        //  A name error has no address, whatever it carries.
+
+        data = DnsResponse(7, "nowhere.tnic", true, SERVER, 60);
+        data.set_be16(2, 0x8183);
+        CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV4), 0);
 
         //  An A record for another name answers nothing.
 
         data = DnsResponse(7, "peer.tnic", true, SERVER, 60);
         data.set(13, 'b');
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, Name("peer.tnic")));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, Name("peer.tnic"), ip_family::IPV4));
+    }
+
+    TEST(DnsMessageTests, OnlyARecordOfTheFamilysTypeAndLengthIsAnAddress)
+    {
+        const dns_name peer = Name("peer.tnic");
+        const dns_query::bytes_type query = dns_query{7, peer, ip_family::IPV4}.to_bytes();
+        const size_t record = query.length();
+        dns_message data = DnsResponse(7, "peer.tnic", true, OTHER, 60);
+
+        data.set_be16(record + 2, 16);                      //  TXT
+        CheckNoAddress(dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4), 0);
+
+        data.set_be16(record + 2, 1);
+        data.set_be16(record + 10, 6);
+        data.set_be16(record + 16, 0);
+        data.set_length(record + 18);
+        CheckNoAddress(dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4), 0);
     }
 
     TEST(DnsMessageTests, ResponsesToOtherQueriesAreNotOurs)
@@ -2285,15 +2341,15 @@ namespace
         const dns_name peer = Name("peer.tnic");
         dns_message data = DnsResponse(7, "peer.tnic", true, SERVER, 60);
 
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 8, peer));
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, Name("other.tnic")));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 8, peer, ip_family::IPV4));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, Name("other.tnic"), ip_family::IPV4));
 
         data.set_be16(2, 0x0100);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
 
         data.set_be16(2, 0x8180);
         data.set_be16(4, 2);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
     }
 
     TEST(DnsMessageTests, LoopsAndTruncationsAreMalformed)
@@ -2304,7 +2360,7 @@ namespace
 
         for (size_t cut = 0; cut < length; cut++)
         {
-            const dns_response::parse_result result = dns_response::parse(data.bytes().first(cut), 7, peer);
+            const dns_response::parse_result result = dns_response::parse(data.bytes().first(cut), 7, peer, ip_family::IPV4);
 
             CHECK_FALSE(result.has_value());
 
@@ -2319,13 +2375,13 @@ namespace
         const size_t record = length - 16;
 
         data.set_be16(record, static_cast<uint16_t>(0xC000 | record));
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::MALFORMED, dns_response::parse(data.bytes(), 7, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::MALFORMED, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
 
         //  A record whose data runs past the message.
 
         data = DnsResponse(7, "peer.tnic", true, SERVER, 60);
         data.set_be16(length - 6, 40);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::MALFORMED, dns_response::parse(data.bytes(), 7, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::MALFORMED, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
     }
 
     TEST(DnsMessageTests, MutatedResponsesNeverReadPastTheirEnd)
@@ -2345,7 +2401,7 @@ namespace
                 mutated.set(at, static_cast<uint8_t>(NextRandom()));
             }
 
-            (void)dns_response::parse(mutated.bytes().first(1 + NextRandom() % length), 7, peer);
+            (void)dns_response::parse(mutated.bytes().first(1 + NextRandom() % length), 7, peer, (round % 2 == 0) ? ip_family::IPV4 : ip_family::IPV6);
         }
     }
 
@@ -2356,16 +2412,16 @@ namespace
         for (const uint32_t ttl : {0x80000000U, 0xFFFFFFFFU})
         {
             const dns_message response = DnsResponse(7, "peer.tnic", true, SERVER, ttl);
-            const dns_response::parse_result answer = dns_response::parse(response.bytes(), 7, peer);
+            const dns_response::parse_result answer = dns_response::parse(response.bytes(), 7, peer, ip_family::IPV4);
 
             CHECK_TRUE(answer.has_value());
-            CHECK_TRUE(answer->address() == SERVER);
+            CHECK_TRUE(answer->address() == ip_address(SERVER));
             CHECK_EQUAL(0, answer->ttl_seconds());
         }
 
         const dns_message longest = DnsResponse(7, "peer.tnic", true, SERVER, 0x7FFFFFFFU);
 
-        CHECK_EQUAL(0x7FFFFFFFU, dns_response::parse(longest.bytes(), 7, peer)->ttl_seconds());
+        CHECK_EQUAL(0x7FFFFFFFU, dns_response::parse(longest.bytes(), 7, peer, ip_family::IPV4)->ttl_seconds());
     }
 
     TEST(DnsMessageTests, ATruncatedResponseIsNeverUsed)
@@ -2374,11 +2430,129 @@ namespace
         dns_message data = DnsResponse(7, "peer.tnic", true, SERVER, 60);
 
         data.set_be16(2, 0x8380);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::TRUNCATED, dns_response::parse(data.bytes(), 7, peer));
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 8, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::TRUNCATED, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 8, peer, ip_family::IPV4));
 
         data.set_be16(2, 0x8383);
-        CHECK_PARSE_ERROR(dns_response::parse_result_code::TRUNCATED, dns_response::parse(data.bytes(), 7, peer));
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::TRUNCATED, dns_response::parse(data.bytes(), 7, peer, ip_family::IPV4));
+    }
+
+    TEST(DnsMessageTests, NoAddressIsRememberedAsLongAsTheSoaSays)
+    {
+        const dns_name nowhere = Name("nowhere.tnic");
+
+        //  A response with no answer, to the query for the family's addresses.
+
+        const auto empty = [&](uint16_t flags, ip_family family)
+        {
+            const dns_query::bytes_type query = dns_query(7, nowhere, family).to_bytes();
+            dns_message message(query.view());
+
+            message.set_be16(2, flags);
+
+            return message;
+        };
+
+        for (const uint16_t flags : {0x8183, 0x8180})
+        {
+            dns_message data = empty(flags, ip_family::IPV4);
+
+            AddSoa(data, 900, 300);
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV4), 300);
+
+            data = empty(flags, ip_family::IPV6);
+            AddSoa(data, 120, 300);
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV6), 120);
+
+            //  Cut short, or with a length that leaves out part of its minimum, it says nothing; with the top bit of its
+            //      minimum set, the minimum is 0.
+
+            data.set_be16(data.length() - 25, 21);
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV6), 0);
+
+            data.set_be16(data.length() - 25, 23);
+            data.set_length(data.length() - 1);
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV6), 0);
+
+            data.set_length(data.length() + 1);
+            data.set_be32(data.length() - 4, 0x80000000U);
+            CheckNoAddress(dns_response::parse(data.bytes(), 7, nowhere, ip_family::IPV6), 0);
+        }
+
+        //  The SOA is found after another record.
+
+        dns_message after_ns = empty(0x8183, ip_family::IPV4);
+        const size_t ns = after_ns.length();
+
+        after_ns.set_be16(8, 1);
+        after_ns.set_be16(ns, 0xC00C);
+        after_ns.set_be16(ns + 2, 2);
+        after_ns.set_be16(ns + 4, 1);
+        after_ns.set_be32(ns + 6, 30);
+        after_ns.set_be16(ns + 10, 2);
+        after_ns.set_be16(ns + 12, 0xC00C);
+        after_ns.set_length(ns + 14);
+        AddSoa(after_ns, 900, 300);
+        CheckNoAddress(dns_response::parse(after_ns.bytes(), 7, nowhere, ip_family::IPV4), 300);
+
+        //  An address found is kept by its own TTL, whatever the SOA says.
+
+        dns_message found = DnsResponse(7, "peer.tnic", true, OTHER, 60);
+
+        AddSoa(found, 900, 300);
+        CHECK_EQUAL(60, dns_response::parse(found.bytes(), 7, Name("peer.tnic"), ip_family::IPV4)->ttl_seconds());
+    }
+
+    TEST(DnsMessageTests, AnAaaaQueryIsAnsweredByAnAaaaRecordAlone)
+    {
+        const dns_name peer = Name("peer.tnic");
+        const ipv6_address address(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7);
+        const dns_query::bytes_type query = dns_query(0x1234, peer, ip_family::IPV6).to_bytes();
+
+        CHECK_EQUAL(28, query.view().be16(query.length() - 4));
+        CHECK_EQUAL(1, query.view().be16(query.length() - 2));
+
+        //  An A record in a response to the AAAA query, then an AAAA record.
+
+        dns_message data(query.view());
+
+        data.set_be16(2, 0x8180);
+        data.set_be16(6, 1);
+        data.set_be16(query.length(), 0xC00C);
+        data.set_be16(query.length() + 2, 1);
+        data.set_be16(query.length() + 4, 1);
+        data.set_be32(query.length() + 6, 60);
+        data.set_be16(query.length() + 10, 4);
+        data.set_be32(query.length() + 12, OTHER.value());
+        data.set_length(query.length() + 16);
+
+        CheckNoAddress(dns_response::parse(data.bytes(), 0x1234, peer, ip_family::IPV6), 0);
+        CHECK_PARSE_ERROR(dns_response::parse_result_code::NOT_OURS, dns_response::parse(data.bytes(), 0x1234, peer, ip_family::IPV4));
+
+        const size_t second = data.length();
+
+        data.set_be16(6, 2);
+        data.set_be16(second, 0xC00C);
+        data.set_be16(second + 2, 28);
+        data.set_be16(second + 4, 1);
+        data.set_be32(second + 6, 30);
+        data.set_be16(second + 10, 16);
+        data.set_bytes(second + 12, address.bytes());
+        data.set_length(second + 28);
+
+        const dns_response::parse_result answer = dns_response::parse(data.bytes(), 0x1234, peer, ip_family::IPV6);
+
+        CHECK_TRUE(answer.has_value());
+        CHECK_TRUE(answer->address() == ip_address(address));
+        CHECK_EQUAL(30, answer->ttl_seconds());
+
+        //  The same record, as an address no host can have.
+
+        for (const ipv6_address &unusable : {ipv6_address::loopback(), ipv6_address::all_nodes(), ipv6_address(0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0207)})
+        {
+            data.set_bytes(second + 12, unusable.bytes());
+            CheckNoAddress(dns_response::parse(data.bytes(), 0x1234, peer, ip_family::IPV6), 0);
+        }
     }
 
 #pragma GCC diagnostic push
@@ -2393,36 +2567,83 @@ namespace
         {
             cache.use_source(SOURCE);
         }
+
+        static dns_answer Answer(ipv4_address address, uint32_t ttl, stack_time received)
+        {
+            return {.family_ = ip_family::IPV4, .ip_address_ = ip_address(address), .ttl_seconds_ = ttl, .received_ = received};
+        }
+
+        //  The IPv4 address cached for the name, if one is.
+
+        minstd::optional<ip_address> Cached(minstd::string_view name, stack_time now) const
+        {
+            const dns_cache::lookup_result cached = cache.lookup(Name(name), ip_family::IPV4, now);
+
+            return cached ? *cached : minstd::nullopt;
+        }
     };
 #pragma GCC diagnostic pop
 
     TEST(DnsCacheTests, EntriesLastTheirTtlCappedAtADay)
     {
-        cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, At(1000));
+        cache.insert(SOURCE, Name("peer.tnic"), Answer(SERVER, 60, At(1000)));
 
-        CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(60999)).has_value());
-        CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(60999)).value() == SERVER);
-        CHECK_FALSE(cache.lookup(Name("peer.tnic"), At(61000)).has_value());
-        CHECK_FALSE(cache.lookup(Name("other.tnic"), At(1000)).has_value());
+        CHECK_TRUE(Cached("peer.tnic", At(60999)) == ip_address(SERVER));
+        CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV4, At(61000)).has_value());
+        CHECK_FALSE(cache.lookup(Name("other.tnic"), ip_family::IPV4, At(1000)).has_value());
 
-        cache.insert(SOURCE, Name("zero.tnic"), SERVER, 0, At(1000));
-        CHECK_FALSE(cache.lookup(Name("zero.tnic"), At(1000)).has_value());
+        cache.insert(SOURCE, Name("zero.tnic"), Answer(SERVER, 0, At(1000)));
+        CHECK_FALSE(cache.lookup(Name("zero.tnic"), ip_family::IPV4, At(1000)).has_value());
 
-        cache.insert(SOURCE, Name("long.tnic"), SERVER, 0xFFFFFFFF, At(0));
-        CHECK_TRUE(cache.lookup(Name("long.tnic"), At(86399999)).has_value());
-        CHECK_FALSE(cache.lookup(Name("long.tnic"), At(86400000)).has_value());
+        cache.insert(SOURCE, Name("long.tnic"), Answer(SERVER, 0xFFFFFFFF, At(0)));
+        CHECK_TRUE(cache.lookup(Name("long.tnic"), ip_family::IPV4, At(86399999)).has_value());
+        CHECK_FALSE(cache.lookup(Name("long.tnic"), ip_family::IPV4, At(86400000)).has_value());
     }
 
     TEST(DnsCacheTests, ReinsertingANameReplacesIt)
     {
-        cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, At(0));
-        cache.insert(SOURCE, Name("peer.tnic"), OTHER, 60, At(0));
+        cache.insert(SOURCE, Name("peer.tnic"), Answer(SERVER, 60, At(0)));
+        cache.insert(SOURCE, Name("peer.tnic"), Answer(OTHER, 60, At(0)));
 
-        CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(0)).has_value());
-        CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(0)).value() == OTHER);
+        CHECK_TRUE(Cached("peer.tnic", At(0)) == ip_address(OTHER));
 
         cache.clear();
-        CHECK_FALSE(cache.lookup(Name("peer.tnic"), At(0)).has_value());
+        CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV4, At(0)).has_value());
+    }
+
+    TEST(DnsCacheTests, HavingNoAddressIsKeptForFiveMinutesAtMost)
+    {
+        cache.insert(SOURCE, Name("none.tnic"), {.family_ = ip_family::IPV4, .ttl_seconds_ = 0xFFFFFFFF, .received_ = At(0)});
+        cache.insert(SOURCE, Name("brief.tnic"), {.family_ = ip_family::IPV4, .ttl_seconds_ = 30, .received_ = At(0)});
+
+        const dns_cache::lookup_result none = cache.lookup(Name("none.tnic"), ip_family::IPV4, At(299999));
+
+        CHECK_TRUE(none.has_value());
+        CHECK_FALSE(none->has_value());
+        CHECK_FALSE(cache.lookup(Name("none.tnic"), ip_family::IPV4, At(300000)).has_value());
+        CHECK_TRUE(cache.lookup(Name("brief.tnic"), ip_family::IPV4, At(29999)).has_value());
+        CHECK_FALSE(cache.lookup(Name("brief.tnic"), ip_family::IPV4, At(30000)).has_value());
+    }
+
+    TEST(DnsCacheTests, EachFamilyIsKeptAndExpiresByItself)
+    {
+        const ipv6_address address(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7);
+
+        cache.insert(SOURCE, Name("peer.tnic"), Answer(SERVER, 60, At(0)));
+        CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV6, At(0)).has_value());
+
+        cache.insert(SOURCE, Name("peer.tnic"), {.family_ = ip_family::IPV6, .ip_address_ = ip_address(address), .ttl_seconds_ = 120, .received_ = At(0)});
+        CHECK_TRUE(Cached("peer.tnic", At(59999)) == ip_address(SERVER));
+        CHECK_TRUE(*cache.lookup(Name("peer.tnic"), ip_family::IPV6, At(59999)) == ip_address(address));
+
+        CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV4, At(60000)).has_value());
+        CHECK_TRUE(cache.lookup(Name("peer.tnic"), ip_family::IPV6, At(119999)).has_value());
+
+        //  A new answer for one family leaves the other's.
+
+        cache.insert(SOURCE, Name("peer.tnic"), {.family_ = ip_family::IPV4, .ttl_seconds_ = 60, .received_ = At(60000)});
+        CHECK_TRUE(cache.lookup(Name("peer.tnic"), ip_family::IPV6, At(119999)).has_value());
+        CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV4, At(60000))->has_value());
     }
 
     TEST(DnsCacheTests, AnythingThatMayMeanAnotherNetworkIsAnotherSource)
@@ -2434,17 +2655,16 @@ namespace
                                         dns_source{.server_ = SERVER, .our_address_ = HOST, .link_ups_ = 1}})
         {
             cache.use_source(SOURCE);
-            cache.insert(SOURCE, Name("peer.tnic"), SERVER, 60, At(0));
+            cache.insert(SOURCE, Name("peer.tnic"), Answer(SERVER, 60, At(0)));
 
             //  Neither an answer from another source, nor using the same one again, changes anything.
 
-            cache.insert(other, Name("peer.tnic"), OTHER, 60, At(0));
+            cache.insert(other, Name("peer.tnic"), Answer(OTHER, 60, At(0)));
             cache.use_source(SOURCE);
-            CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(0)).has_value());
-            CHECK_TRUE(cache.lookup(Name("peer.tnic"), At(0)).value() == SERVER);
+            CHECK_TRUE(Cached("peer.tnic", At(0)) == ip_address(SERVER));
 
             cache.use_source(other);
-            CHECK_FALSE(cache.lookup(Name("peer.tnic"), At(0)).has_value());
+            CHECK_FALSE(cache.lookup(Name("peer.tnic"), ip_family::IPV4, At(0)).has_value());
         }
     }
 
@@ -2456,15 +2676,21 @@ namespace
         {
             name[4] = static_cast<char>('a' + i / 10);
             name[5] = static_cast<char>('0' + i % 10);
-            cache.insert(SOURCE, Name(minstd::string_view(name.data(), 11)), ipv4_address(10, 0, 0, static_cast<uint8_t>(i)), (i == 5) ? 10 : 100 + i, At(0));
+            cache.insert(SOURCE, Name(minstd::string_view(name.data(), 11)), Answer(ipv4_address(10, 0, 0, static_cast<uint8_t>(i)), (i == 5) ? 10 : 100 + i, At(0)));
         }
 
-        cache.insert(SOURCE, Name("new.tnic"), SERVER, 100, At(0));
+        //  hosta5's IPv4 answer expires first, but its IPv6 one lasts longest, so hosta0 makes way.  A new IPv4 answer as
+        //      short doesn't change that.
 
-        CHECK_TRUE(cache.lookup(Name("new.tnic"), At(0)).has_value());
-        CHECK_FALSE(cache.lookup(Name("hosta5.tnic"), At(0)).has_value());
-        CHECK_TRUE(cache.lookup(Name("hosta4.tnic"), At(0)).has_value());
-        CHECK_TRUE(cache.lookup(Name("hostb5.tnic"), At(0)).has_value());
+        cache.insert(SOURCE, Name("hosta5.tnic"), {.family_ = ip_family::IPV6, .ttl_seconds_ = 200, .received_ = At(0)});
+        cache.insert(SOURCE, Name("hosta5.tnic"), Answer(ipv4_address(10, 0, 0, 5), 10, At(0)));
+        cache.insert(SOURCE, Name("new.tnic"), Answer(SERVER, 100, At(0)));
+
+        CHECK_TRUE(cache.lookup(Name("new.tnic"), ip_family::IPV4, At(0)).has_value());
+        CHECK_TRUE(cache.lookup(Name("hosta5.tnic"), ip_family::IPV4, At(0)).has_value());
+        CHECK_FALSE(cache.lookup(Name("hosta0.tnic"), ip_family::IPV4, At(0)).has_value());
+        CHECK_TRUE(cache.lookup(Name("hosta1.tnic"), ip_family::IPV4, At(0)).has_value());
+        CHECK_TRUE(cache.lookup(Name("hostb5.tnic"), ip_family::IPV4, At(0)).has_value());
     }
 
 #pragma GCC diagnostic push
@@ -3254,7 +3480,7 @@ namespace
         lookup slot = Started(at(At(0), stack.interfaces()).start_lookup("Peer.TNIC"));
 
         CHECK_EQUAL(static_cast<int>(LookupState::WAITING), static_cast<int>(slot.status().state_));
-        CHECK_FALSE(slot.status().address_.has_value());
+        CHECK_FALSE(slot.status().ipv4().has_value());
         CHECK_TRUE(NextDatagram());
         CHECK_TRUE(sent.destination_ == SERVER);
         CHECK_EQUAL(DNS_SERVER_PORT, sent.udp_->destination_port());
@@ -3267,7 +3493,7 @@ namespace
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes()), At(100));
 
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(slot.status().state_));
-        CHECK_TRUE(slot.status().address_ == OTHER);
+        CHECK_TRUE(slot.status().ipv4() == OTHER);
         CHECK_FALSE(slot.status().cached_);
         slot.close();
 
@@ -3540,7 +3766,7 @@ namespace
         Feed(UdpFrame(HOST_MAC, SERVER_TO_HOST, {.source_ = DNS_SERVER_PORT, .destination_ = port}, response.bytes()), At(1));
 
         CHECK_EQUAL(static_cast<int>(LookupState::TRUNCATED), static_cast<int>(slot.status().state_));
-        CHECK_FALSE(slot.status().address_.has_value());
+        CHECK_FALSE(slot.status().ipv4().has_value());
         slot.close();
 
         lookup again = Started(at(At(2), stack.interfaces()).start_lookup("peer.tnic"));
@@ -3556,7 +3782,7 @@ namespace
         const stack_time bound = Lease(At(0));
         const stack_time announced = bound + address_claim_test_access::ANNOUNCE_INTERVAL;
 
-        const ipv4_datagram quoted = udp_datagram_for({.source_ = HOST, .destination_ = far_host}, 1, {.source_ = udp_port(9000), .destination_ = udp_port(7)}, byte_view());
+        const ip_datagram quoted = udp_datagram_for({.source_ = HOST, .destination_ = far_host}, 1, {.source_ = udp_port(9000), .destination_ = udp_port(7)}, byte_view());
         byte_buffer<icmp_message::HEADER_SIZE> header;
 
         header.append(icmp_message::REDIRECT);
@@ -3570,7 +3796,7 @@ namespace
         const stack_time renewal = Dhcp().lease_.renew_;
 
         CHECK(announced < renewal);
-        Feed(ipv4_datagram(ipv4_header::PROTOCOL_ICMP, SERVER_TO_HOST, 3, {.header_ = header.view(), .data_ = quoted.bytes()})
+        Feed(ip_datagram(ipv4_header::PROTOCOL_ICMP, SERVER_TO_HOST, 3, {.header_ = header.view(), .data_ = quoted.bytes()})
                  .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC}),
              renewal - 1ms);
         CHECK_EQUAL(1, stack.count(Counter::ICMP_REDIRECTS_ACCEPTED));
@@ -3654,7 +3880,7 @@ namespace
 
         auto error = [&](ipv4_address reporter, udp_port source_port, udp_port destination_port, const icmp_error_fields &fields)
         {
-            const ipv4_datagram query = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = source_port, .destination_ = destination_port}, byte_view());
+            const ip_datagram query = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = source_port, .destination_ = destination_port}, byte_view());
 
             return icmp_error_datagram_for({.source_ = reporter, .destination_ = HOST}, 2, fields, query.bytes())
                 .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC});
@@ -3784,7 +4010,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(settled.state_));
 
-        const ipv4_datagram query = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = port, .destination_ = DNS_SERVER_PORT}, byte_view());
+        const ip_datagram query = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = port, .destination_ = DNS_SERVER_PORT}, byte_view());
         const icmp_error_fields refused = {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE};
         const counter_values before = counter_snapshot(stack);
 
@@ -3799,7 +4025,7 @@ namespace
         const network_stack::lookup_status after = slot.status();
 
         CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(after.state_));
-        CHECK_TRUE(after.address_ == OTHER);
+        CHECK_TRUE(after.ipv4() == OTHER);
         CHECK_EQUAL(settled.queries_, after.queries_);
         check_no_completions(stack);
         CHECK_EQUAL(0, nic.Pending());
@@ -3807,7 +4033,7 @@ namespace
 
     TEST(NetworkStackAddressingTests, AnErrorQuotingDhcpChangesNothing)
     {
-        const ipv4_datagram request = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, byte_view());
+        const ip_datagram request = udp_datagram_for({.source_ = HOST, .destination_ = SERVER}, 1, {.source_ = DHCP_CLIENT_PORT, .destination_ = DHCP_SERVER_PORT}, byte_view());
         const icmp_error_fields refused = {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE};
         const ethernet_frame error = icmp_error_datagram_for({.source_ = SERVER, .destination_ = HOST}, 2, refused, request.bytes())
                                          .to_frame({.source_ = SERVER_MAC, .destination_ = HOST_MAC});
@@ -3920,7 +4146,7 @@ namespace
                 lookup resolving = Started(at(At(0), stack.interfaces()).start_lookup(name));
 
                 CHECK_EQUAL(static_cast<int>(LookupState::RESOLVED), static_cast<int>(resolving.status().state_));
-                CHECK_TRUE(resolving.status().address_ == ipv4_address(127, 0, 0, 1));
+                CHECK_TRUE(resolving.status().ipv4() == ipv4_address(127, 0, 0, 1));
                 CHECK_FALSE(resolving.status().cached_);
                 CHECK_EQUAL(0, resolving.status().queries_);
                 resolving.close();
@@ -3955,6 +4181,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.interfaces().open_udp(udp_port(5000)).result_code()));
         CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.interfaces().open_udp(DHCP_CLIENT_PORT).result_code()));
+        CHECK_EQUAL(static_cast<int>(OpenCode::PORT_IN_USE), static_cast<int>(stack.interfaces().open_udp(DHCPV6_CLIENT_PORT).result_code()));
 
         for (uint8_t i = 0; i < network_stack_test_access::UDP_QUEUE_DEPTH + 1; i++)
         {

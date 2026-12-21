@@ -39,6 +39,8 @@ namespace minimaltcpip
             return "bad destination";
         case start_echo_result_code::NO_ROUTE:
             return "no route";
+        case start_echo_result_code::AMBIGUOUS_LINK:
+            return "ambiguous link";
         case start_echo_result_code::NOT_SENT:
             return "not sent";
         }
@@ -90,6 +92,8 @@ namespace minimaltcpip
             return "bad destination";
         case send_udp_result_code::NO_ROUTE:
             return "no route";
+        case send_udp_result_code::AMBIGUOUS_LINK:
+            return "ambiguous link";
         case send_udp_result_code::NOT_SENT:
             return "not sent";
         }
@@ -128,6 +132,8 @@ namespace minimaltcpip
             return "bad destination";
         case connect_tcp_result_code::NO_ROUTE:
             return "no route";
+        case connect_tcp_result_code::AMBIGUOUS_LINK:
+            return "ambiguous link";
         case connect_tcp_result_code::NO_FREE_CONNECTION:
             return "no free connection";
         }
@@ -261,6 +267,48 @@ namespace minimaltcpip
         return "unknown";
     }
 
+    minstd::string_view network_stack::to_string(ipv6_state state) noexcept
+    {
+        switch (state)
+        {
+        case ipv6_state::OFF:
+            return "off";
+        case ipv6_state::CHECKING:
+            return "checking";
+        case ipv6_state::LINK_LOCAL:
+            return "link-local";
+        case ipv6_state::GLOBAL:
+            return "global";
+        case ipv6_state::CONFLICT:
+            return "conflict";
+        }
+
+        return "unknown";
+    }
+
+    minstd::string_view network_stack::to_string(start_ipv6_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case start_ipv6_result_code::SUCCESS:
+            return "started";
+        case start_ipv6_result_code::BAD_PREFIX:
+            return "bad prefix";
+        case start_ipv6_result_code::BAD_ADDRESS:
+            return "bad address";
+        case start_ipv6_result_code::BAD_GATEWAY:
+            return "bad gateway";
+        case start_ipv6_result_code::BAD_DNS_SERVER:
+            return "bad DNS server";
+        case start_ipv6_result_code::MTU_TOO_SMALL:
+            return "MTU too small for IPv6";
+        case start_ipv6_result_code::DETACHED:
+            return "detached";
+        }
+
+        return "unknown";
+    }
+
     minstd::string_view network_stack::to_string(attach_result_code code) noexcept
     {
         switch (code)
@@ -346,7 +394,7 @@ namespace minimaltcpip
         case network_stack::echo_state::UNREACHABLE:
             return "unreachable";
         case network_stack::echo_state::UNRESOLVED:
-            return "no ARP reply";
+            return "next hop did not answer";
         case network_stack::echo_state::NOT_SENT:
             return "not sent";
         case network_stack::echo_state::TIMED_OUT:

@@ -6,7 +6,7 @@
 
 namespace minimaltcpip
 {
-    icmp_echo::icmp_echo(ipv4_address destination, const icmp_echo_fields &request, size_t payload_length, milliseconds timeout,
+    icmp_echo::icmp_echo(const ip_address &destination, const icmp_echo_fields &request, size_t payload_length, milliseconds timeout,
                          stack_time now) noexcept
         : request_(request),
           payload_length_(payload_length),
@@ -49,6 +49,7 @@ namespace minimaltcpip
         }
 
         status_.responder_ = report.reporter_;
+        status_.error_kind_ = report.kind_;
         status_.error_type_ = report.type_;
         status_.error_code_ = report.code_;
         status_.answered_ = report.now_;

@@ -18,6 +18,8 @@
 #include "dns_lookup.h"
 #include "icmp_echo.h"
 #include "interface_configuration.h"
+#include "ipv6_interface.h"
+#include "neighbour_cache.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "port_number.h"
@@ -37,12 +39,13 @@ namespace minimaltcpip
 
     enum class send_udp_result_code : uint32_t
     {
-        SUCCESS = 0,                //  handed to the interface, or held while ARP resolves the next hop
+        SUCCESS = 0,                //  handed to the interface, or held while the next hop is looked for
         CLOSED,
         BAD_PORT,
         TOO_LONG,                   //  past MAX_UDP_PAYLOAD, or the MTU of the interface it would leave by
         BAD_DESTINATION,            //  one no host can have, other than a broadcast, or one of our addresses or networks
         NO_ROUTE,
+        AMBIGUOUS_LINK,             //  a link-local address, on a group with several members it could be on
         NOT_SENT,                   //  the interface refused it
     };
 
@@ -68,12 +71,13 @@ namespace minimaltcpip
         dhcp_client::statistics          statistics_;
     };
 
-    //  Whether an interface is still attached, and its address state, read without the lock.
+    //  Whether an interface is still attached, and how far each family is, read without the lock.
 
     struct interface_progress
     {
         bool                    attached_ = false;        //  false once closed or moved from
-        address_state           address_ = address_state::NONE;
+        address_state           address_ = address_state::NONE;        //  IPv4's
+        ipv6_state              ipv6_ = ipv6_state::OFF;
     };
 
     enum class interface_result_code : uint32_t
@@ -200,7 +204,7 @@ namespace minimaltcpip
             return port_;
         }
 
-        //  SUCCESS once the datagram is handed to the interface, or held while ARP resolves the next hop; holding it can
+        //  SUCCESS once the datagram is handed to the interface, or held while the next hop is looked for; holding it can
         //      drop one this socket sent earlier to the same hop.  NOT_SENT when the interface refused it.
 
         send_result                         send( const udp_endpoint        &destination,
@@ -340,7 +344,7 @@ namespace minimaltcpip
     //  A name being resolved, from interface_group::start_lookup().  It settles by itself, and keeps what it found until
     //      it is closed.  Once its SETTLED completion comes:
     //
-    //      const minstd::optional<ipv4_address> address = started->status().address_;      //  empty unless RESOLVED
+    //      const minstd::optional<ipv4_address> address = started->status().ipv4();         //  empty unless RESOLVED
 
     class [[nodiscard]] lookup : public control_block_owner
     {
@@ -396,11 +400,13 @@ namespace minimaltcpip
         }
     };
 
-    //  An interface attached to the stack, from network_stack::attach(), and how it gets its address.  The stack keeps a
-    //      reference to the interface until this is closed, so the interface must outlive it.  Closing it detaches the
-    //      interface at once and sends nothing.  Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
+    //  An interface attached to the stack, from network_stack::attach(), and how it gets its addresses.  Each family is
+    //      started, changed and stopped without touching the other.  The stack keeps a reference to the interface until
+    //      this is closed, so the interface must outlive it.  Closing it detaches the interface at once and sends nothing.
+    //      Its id() is what its ADDRESS_CHANGED and RELEASED completions name.
     //
-    //      (void)wlan0->start_dhcp(now);
+    //      (void)wlan0->start_dhcp();
+    //      (void)wlan0->start_ipv6({});
     //      const attached_interface::configuration_result in_use = wlan0->configuration();     //  NO_ADDRESS until leased
 
     class [[nodiscard]] attached_interface : public control_block_owner
@@ -414,8 +420,15 @@ namespace minimaltcpip
         using neighbours_result = minstd::value_result<interface_result_code, arp_cache>;
         using begin_release_result = minstd::status_result<interface_result_code>;
 
+        using start_ipv6_result = minstd::status_result<start_ipv6_result_code>;
+        using stop_ipv6_result = minstd::status_result<interface_result_code>;
+        using ipv6_status_result = minstd::value_result<interface_result_code, ipv6_status>;
+        using ipv6_neighbours_result = minstd::value_result<interface_result_code, neighbour_cache>;
+
         attached_interface( attached_interface && ) noexcept = default;
         attached_interface &operator=( attached_interface && ) noexcept = default;
+
+        //  These are IPv4's.
 
         //  A static address, in place of what it had, with an empty ARP cache.  The address is used only once ARP finds
         //      no other host on it (RFC 5227), up to address_claim::MAX_CHECK_TIME later; address_status() tells when.
@@ -449,6 +462,22 @@ namespace minimaltcpip
 
         begin_release_result                begin_release();
 
+        //  In place of any IPv6 it had.  Each address is used only once no other host is found to have it, up to two
+        //      seconds later.  ADDRESS_CHANGED comes each time one is made, comes into use or goes; ipv6() tells the rest.
+        //      When the link comes up again, which may be on another network, it starts again by itself.
+
+        start_ipv6_result                   start_ipv6( const ipv6_settings                  &settings );
+
+        //  At once, sending only a DHCPv6 RELEASE, when there is a lease.
+
+        stop_ipv6_result                    stop_ipv6();
+
+        ipv6_status_result                  ipv6() const;
+
+        //  A copy of the interface's neighbour cache: empty with IPv6 off.
+
+        ipv6_neighbours_result              ipv6_neighbours() const;
+
     private:
         friend class network_stack;
 
@@ -457,8 +486,10 @@ namespace minimaltcpip
         {
         }
     };
-    //  An attached interface in an interface_group, optionally pinned to one of its addresses: a pinned member is used
-    //      only while its interface has that address in use.
+
+    //  An attached interface in an interface_group, optionally pinned to one of its addresses, of either family.  A pinned
+    //      member is used only while its interface has that address in use, and only for its family: what it sends comes
+    //      from there, and it receives what is sent there or to everyone on the link.
 
     struct group_member
     {
@@ -467,14 +498,23 @@ namespace minimaltcpip
         {
         }
 
-        group_member( const attached_interface &interface, ipv4_address address ) noexcept
+        group_member( const attached_interface &interface, const ip_address &address ) noexcept
             : interface_(interface.id()),
               address_(address)
         {
         }
 
         control_block_id                    interface_;
-        minstd::optional<ipv4_address>      address_;
+        minstd::optional<ip_address>        address_;
+
+    private:
+        friend class network_stack;
+
+        group_member( control_block_id interface, const ip_address &address ) noexcept
+            : interface_(interface),
+              address_(address)
+        {
+        }
     };
 
     //  The members of an interface_group, in order, or every attached interface.

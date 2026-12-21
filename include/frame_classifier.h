@@ -14,7 +14,15 @@
 #include "frame_dispatcher.h"
 #include "icmp.h"
 #include "interface_configuration.h"
+#include "ip_datagram.h"
+#include "ip_endpoints.h"
+#include "ip_fragment.h"
+#include "ip_packet.h"
 #include "ipv4.h"
+#include "ipv6.h"
+#include "ipv6_configuration.h"
+#include "mld_messages.h"
+#include "neighbour_messages.h"
 #include "network_stack_limits.h"
 #include "stack_counters.h"
 #include "tcp.h"
@@ -34,6 +42,8 @@ namespace minimaltcpip
         const mac_address                      hardware_;
         const uint32_t                         mtu_;
         const interface_configurations         configurations_;
+        const ipv6_configurations              &ipv6_configurations_ = NO_IPV6;        //  too large to copy for each frame
+        const uint32_t                         ipv6_mtu_ = ipv6_header::MINIMUM_MTU;
 
         //  A binding past the table has no address.
 
@@ -42,6 +52,22 @@ namespace minimaltcpip
             static constexpr interface_configuration NONE{};
 
             return (binding_ < configurations_.size()) ? configurations_[binding_] : NONE;
+        }
+
+        const ipv6_configuration &our_ipv6() const noexcept
+        {
+            static constexpr ipv6_configuration NONE{};
+
+            return (binding_ < ipv6_configurations_.size()) ? ipv6_configurations_[binding_] : NONE;
+        }
+
+        //  An address of the frame's interface, and not a broadcast or a group.
+
+        bool is_our_address( const ip_address &address ) const noexcept
+        {
+            const minstd::optional<ipv6_address> ipv6 = address.as_ipv6();
+
+            return ipv6 ? our_ipv6().has(*ipv6) : (address == ours().ip_address_);
         }
     };
 
@@ -52,6 +78,8 @@ namespace minimaltcpip
         REASSEMBLE,
         OBSERVE_ARP,                //  for the parts of the stack that act on ARP, which own no key
         OBSERVE_REDIRECT,           //  for the route cache, which owns no key
+        OBSERVE_NEIGHBOUR,          //  for the parts of the stack that act on Neighbour Discovery, IPv6's redirects included
+        OBSERVE_LISTENER_QUERY,     //  for the part of the stack that reports the groups we are in
         DISPATCH,                   //  for whoever owns the key
     };
 
@@ -75,20 +103,20 @@ namespace minimaltcpip
             TCP_RESET,
         };
 
-        static immediate_reply      echo_reply( const ipv4_header           &packet,
+        static immediate_reply      echo_reply( const ip_packet             &packet,
                                                 const icmp_message          &request ) noexcept;
 
-        //  Quotes the packet's header and the start of its data.
+        //  Of the family of what it quotes: an IPv6 packet, whole, or the start of an IPv4 one.
 
         static immediate_reply      icmp_error( const icmp_error_fields     &error,
-                                                const ipv4_header           &packet ) noexcept;
+                                                byte_view                   quote ) noexcept;
 
         static immediate_reply      arp_reply( const arp_packet             &request ) noexcept;
 
         //  The RST RFC 9293 3.10.7.1 answers a segment with when no connection takes it.  Not for a RST, which is never
         //      answered.
 
-        static immediate_reply      tcp_reset( const ipv4_header            &packet,
+        static immediate_reply      tcp_reset( const ip_packet              &packet,
                                                const tcp_segment            &segment ) noexcept;
 
         reply_kind kind() const noexcept
@@ -98,7 +126,7 @@ namespace minimaltcpip
 
         //  ECHO_REPLY and TCP_RESET
 
-        const ipv4_endpoints &addresses() const noexcept
+        const ip_endpoints &addresses() const noexcept
         {
             return addresses_;
         }
@@ -148,7 +176,7 @@ namespace minimaltcpip
     private:
 
         reply_kind               kind_;
-        ipv4_endpoints           addresses_{};
+        ip_endpoints             addresses_{};
         icmp_echo_fields         echo_{};
         icmp_error_fields        error_{};
         byte_view                data_;
@@ -167,9 +195,12 @@ namespace minimaltcpip
     struct parsed_packet
     {
         minstd::optional<arp_packet>         arp_;
-        minstd::optional<ipv4_header>        ip_;
+        minstd::optional<ip_fragment>        fragment_;
+        minstd::optional<ip_packet>          ip_;
         minstd::optional<icmp_message>       icmp_;
         minstd::optional<icmp_quote>         quote_;
+        minstd::optional<neighbour_message>  neighbour_;
+        minstd::optional<mld_query>          listener_query_;
         minstd::optional<udp_datagram>       udp_;
         minstd::optional<tcp_segment>        tcp_;
     };
@@ -187,31 +218,37 @@ namespace minimaltcpip
                                            const immediate_reply            &answer ) noexcept;
 
         static classification       reassemble( const counter_set           &counts,
-                                                const ipv4_header           &fragment ) noexcept;
+                                                const ip_fragment           &fragment ) noexcept;
 
         static classification       observe_arp( const counter_set          &counts,
                                                  const arp_packet           &packet ) noexcept;
 
         static classification       observe_redirect( const counter_set     &counts,
-                                                      const ipv4_header     &packet,
+                                                      const ip_packet       &packet,
                                                       const icmp_message    &redirect ) noexcept;
+
+        static classification       observe_neighbour( const counter_set    &counts,
+                                                       const neighbour_message &message ) noexcept;
+
+        static classification       observe_listener_query( const counter_set   &counts,
+                                                            const mld_query     &query ) noexcept;
 
         //  These three make the key, which always names the interface.
 
         static classification       dispatch_udp( const counter_set         &counts,
                                                   uint32_t                  binding,
-                                                  const ipv4_header         &packet,
+                                                  const ip_packet           &packet,
                                                   const udp_datagram        &datagram,
                                                   const immediate_reply     &if_unclaimed ) noexcept;
 
         static classification       dispatch_echo( const counter_set        &counts,
                                                    uint32_t                 binding,
-                                                   const ipv4_header        &packet,
+                                                   const ip_packet          &packet,
                                                    const icmp_message       &echo_reply ) noexcept;
 
         static classification       dispatch_tcp( const counter_set                         &counts,
                                                   uint32_t                                  binding,
-                                                  const ipv4_header                         &packet,
+                                                  const ip_packet                           &packet,
                                                   const tcp_segment                         &segment,
                                                   const minstd::optional<immediate_reply>   &if_unclaimed ) noexcept;
 
@@ -219,7 +256,7 @@ namespace minimaltcpip
 
         static classification       dispatch_error( const counter_set       &counts,
                                                     const dispatch_key      &key,
-                                                    const ipv4_header       &packet,
+                                                    const ip_packet         &packet,
                                                     const icmp_message      &error,
                                                     const icmp_quote        &quote ) noexcept;
 
@@ -301,8 +338,8 @@ namespace minimaltcpip
         static classification       classify( const classify_context                &context,
                                               const ethernet_frame                  &frame ) noexcept;
 
-        //  Each of these adds to 'counts', which holds what was counted on the way to it.  Called directly, neither of
-        //      the first two counts FRAMES_RECEIVED.
+        //  Each of these adds to 'counts', which holds what was counted on the way to it.  Called directly, none of the
+        //      first three counts FRAMES_RECEIVED.
 
         static classification       classify_arp( const ethernet_frame              &frame,
                                                   counter_set                       counts = counter_set() ) noexcept;
@@ -312,10 +349,24 @@ namespace minimaltcpip
                                                    bool                             link_broadcast,
                                                    counter_set                      counts = counter_set() ) noexcept;
 
+        //  'to_group' is whether the frame was sent to a link-layer group.
+
+        static classification       classify_ipv6( const classify_context           &context,
+                                                   const ethernet_frame             &frame,
+                                                   bool                             to_group,
+                                                   counter_set                      counts = counter_set() ) noexcept;
+
+        //  A reassembled packet, which is never a fragment again.  Neighbour Discovery never sends a fragment, so a
+        //      message of its own here is malformed (RFC 6980).  Doesn't count IP_RECEIVED.
+
+        static classification       classify_ipv6_packet( const classify_context    &context,
+                                                          const ipv6_header         &header,
+                                                          counter_set               counts = counter_set() ) noexcept;
+
         //  A datagram already accepted, whole or reassembled.  Doesn't count IP_RECEIVED.
 
         static classification       classify_datagram( const classify_context       &context,
-                                                       const ipv4_header            &packet,
+                                                       const ip_packet              &packet,
                                                        counter_set                  counts = counter_set() ) noexcept;
 
         //  Separate from classify_arp() because the DHCP client and the address claim see the packet first, and either
@@ -334,31 +385,47 @@ namespace minimaltcpip
 
         static bool                 is_valid_source( const interface_configurations &configurations, ipv4_address source ) noexcept;
 
+        //  The same for IPv6.  One of ours not yet usable may be another host's, so it is valid.
+
+        static bool                 is_valid_source( const ipv6_configurations &configurations, const ipv6_address &source ) noexcept;
+
     private:
 
+        //  A packet already accepted.
+
+        static classification       classify_ipv6_headers( const classify_context   &context,
+                                                           const ipv6_header        &header,
+                                                           counter_set              counts ) noexcept;
+
         static classification       classify_icmp( const classify_context           &context,
-                                                   const ipv4_header                &packet,
+                                                   const ip_packet                  &packet,
                                                    counter_set                      counts ) noexcept;
 
+        static classification       classify_icmpv6( const classify_context         &context,
+                                                     const ip_packet                &packet,
+                                                     const icmp_message             &message,
+                                                     counter_set                    counts ) noexcept;
+
         static classification       classify_echo_request( const classify_context   &context,
-                                                           const ipv4_header        &packet,
+                                                           const ip_packet          &packet,
                                                            const icmp_message       &request,
                                                            counter_set              counts ) noexcept;
 
         static classification       classify_icmp_error( const classify_context     &context,
-                                                         const ipv4_header          &packet,
+                                                         const ip_packet            &packet,
                                                          const icmp_message         &error,
                                                          counter_set                counts ) noexcept;
 
         static classification       classify_udp( const classify_context            &context,
-                                                  const ipv4_header                 &packet,
+                                                  const ip_packet                   &packet,
                                                   counter_set                       counts ) noexcept;
 
         static classification       classify_tcp( const classify_context            &context,
-                                                  const ipv4_header                 &packet,
+                                                  const ip_packet                   &packet,
                                                   counter_set                       counts ) noexcept;
 
-        static immediate_reply      unreachable( const ipv4_header                  &packet,
-                                                 uint8_t                            code ) noexcept;
+        static immediate_reply      protocol_unreachable( const ip_packet           &packet ) noexcept;
+
+        static immediate_reply      port_unreachable( const ip_packet               &packet ) noexcept;
     };
 } // namespace minimaltcpip

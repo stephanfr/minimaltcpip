@@ -4,6 +4,7 @@
 
 #include "cpputest_support.h"
 
+#include "ip_family_support.h"
 #include "minimaltcpip.h"
 #include "network_stack_test_access.h"
 #include "simulated_link.h"
@@ -45,13 +46,11 @@ namespace
         SERVER
     };
 
-    const minstd::array<ipv4_address, 2> ADDRESSES = {ipv4_address(10, 0, 2, 15), ipv4_address(10, 0, 2, 2)};
     const minstd::array<mac_address, 2> MACS = {mac_address(0x02, 0x54, 0x4E, 0x00, 0x00, 0x01), mac_address(0x02, 0x54, 0x4E, 0x00, 0x00, 0x02)};
     const tcp_port HTTP(80);
 
     constexpr uint32_t MAX_PAIRS = 3;
     constexpr uint32_t MAX_STREAM = 120000;
-    constexpr uint32_t LEAST_PATH_MTU = 552;
     constexpr milliseconds STUCK_AFTER{1200000};        //  longer than any timer a live connection waits for
     constexpr milliseconds ALL_FREED_AFTER{900000};
 
@@ -605,8 +604,9 @@ namespace
     class World
     {
     public:
-        World(uint64_t seed, Tally &tally)
+        World(uint64_t seed, ip_family family, Tally &tally)
             : seed_(seed),
+              family_(family),
               tally_(tally),
               dice_(seed * 0x9E3779B97F4A7C15ULL),
               conditions_(Conditions::From(dice_)),
@@ -621,7 +621,7 @@ namespace
         {
             const minstd::array<attached_interface, 2> bound = {Attach(0), Attach(1)};
 
-            while (!(InUse(bound[0]) && InUse(bound[1])))
+            while (!(has_address(bound[0], family_) && has_address(bound[1], family_)))
             {
                 Step();
             }
@@ -630,7 +630,7 @@ namespace
 
             for (uint32_t i = 0; i < pairs_; i++)
             {
-                Add(Side::CLIENT, Started(at(now_, Stack(Index(Side::CLIENT)).interfaces()).connect_tcp({.ip_address_ = ADDRESSES[Index(Side::SERVER)], .port_ = HTTP}, {.no_delay_ = dice_.below(2) == 0})));
+                Add(Side::CLIENT, Started(at(now_, Stack(Index(Side::CLIENT)).interfaces()).connect_tcp({.ip_address_ = addresses_[Index(Side::SERVER)], .port_ = HTTP}, {.no_delay_ = dice_.below(2) == 0})));
             }
 
             progressed_ = now_;
@@ -671,6 +671,9 @@ namespace
 
     private:
         uint64_t seed_;
+        const ip_family family_;
+        const minstd::array<ip_address, 2> addresses_ = {host_address(family_, 15), host_address(family_, 2)};
+        const uint32_t least_path_mtu_ = (family_ == ip_family::IPV4) ? path_mtu_cache::MIN_MTU : ipv6_header::MINIMUM_MTU;
         Tally &tally_;
         die dice_;
         Conditions conditions_;
@@ -700,7 +703,7 @@ namespace
         {
             if (!holds)
             {
-                FAIL(StringFromFormat("seed %lu, at %ld ms: %.*s", static_cast<unsigned long>(seed_),
+                FAIL(StringFromFormat("seed %lu over IPv%d, at %ld ms: %.*s", static_cast<unsigned long>(seed_), (family_ == ip_family::IPV4) ? 4 : 6,
                                       static_cast<long>(duration_cast<milliseconds>(now_.time_since_epoch()).count()), static_cast<int>(otherwise.size()),
                                       otherwise.data())
                          .asCharString());
@@ -709,17 +712,7 @@ namespace
 
         attached_interface Attach(size_t side)
         {
-            network_stack::configuration configuration;
-
-            configuration.ip_address_ = ADDRESSES[side];
-            configuration.prefix_length_ = 24;
-
-            return attach_static(Stack(side), interfaces_[side], configuration, now_);
-        }
-
-        static bool InUse(const attached_interface &bound)
-        {
-            return bound.address_status() && (*bound.address_status() == network_stack::address_state::IN_USE);
+            return attach_host(at(now_, Stack(side)), interfaces_[side], addresses_[side]);
         }
 
         void Add(Side side, tcp_connection &&connection)
@@ -877,9 +870,9 @@ namespace
                     continue;
                 }
 
-                const ipv4_header::parse_result ip = ipv4_header::parse(*frame);
+                const minstd::optional<ip_packet> packet = packet_in(*frame);
 
-                if (ip && (ip->total_length() > path_mtu_))
+                if (packet && (packet->bytes().length() > path_mtu_))
                 {
                     tally_.path_mtu_errors_++;
                     Put(TooBig(from, *frame), from);
@@ -902,13 +895,13 @@ namespace
         {
             if (now_ >= mtu_falls_at_)
             {
-                path_mtu_ = LEAST_PATH_MTU + dice_.below(path_mtu_ - LEAST_PATH_MTU + 1);
+                path_mtu_ = least_path_mtu_ + dice_.below(path_mtu_ - least_path_mtu_ + 1);
                 mtu_falls_at_ = NO_DEADLINE;
             }
 
             if (dice_.per_mille(conditions_.mtu_falls_per_mille_))
             {
-                path_mtu_ = LEAST_PATH_MTU + dice_.below(1501 - LEAST_PATH_MTU);
+                path_mtu_ = least_path_mtu_ + dice_.below(1501 - least_path_mtu_);
             }
 
             if (dice_.per_mille(conditions_.outage_per_mille_))
@@ -917,21 +910,11 @@ namespace
             }
         }
 
-        //  The router's answer to a datagram that doesn't fit: ICMP fragmentation needed, with the MTU that would.
+        //  The router's answer to a datagram that doesn't fit, with the MTU that would.
 
         ethernet_frame TooBig(Side from, const ethernet_frame &original) const
         {
-            const byte_view quoted = original.payload().first(ipv4_header::SIZE + icmp_message::HEADER_SIZE);
-            byte_buffer<icmp_message::HEADER_SIZE> header;
-
-            header.append(icmp_message::DESTINATION_UNREACHABLE);
-            header.append(icmp_message::CODE_FRAGMENTATION_NEEDED);
-            header.append_zeros(icmp_message::HEADER_SIZE - 2);
-            header.put_be16(6, static_cast<uint16_t>(path_mtu_));
-            header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
-
-            return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = ADDRESSES[Index(Other(from))], .destination_ = ADDRESSES[Index(from)]}, 78,
-                                 {.header_ = header.view(), .data_ = quoted})
+            return error_about(original, {.kind_ = icmp_error_kind::PACKET_TOO_BIG, .mtu_ = path_mtu_}, addresses_[Index(Other(from))])
                 .to_frame({.source_ = MACS[Index(Other(from))], .destination_ = MACS[Index(from)]});
         }
 
@@ -939,21 +922,14 @@ namespace
 
         static ethernet_frame WithoutSack(Side from, const ethernet_frame &frame)
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
-
-            if (!ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
-            {
-                return frame;
-            }
-
-            const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+            const minstd::optional<tcp_segment> segment = segment_in(frame);
 
             if (!segment || !segment->control().syn_)
             {
                 return frame;
             }
 
-            return tcp_segment_for({.source_ = ip->source(), .destination_ = ip->destination()}, 1,
+            return tcp_segment_for(packet_in(frame)->endpoints(), 1,
                                    {.ports_ = {.source_ = segment->source_port(), .destination_ = segment->destination_port()},
                                     .sequence_ = segment->sequence(),
                                     .acknowledgment_ = segment->acknowledgment(),
@@ -967,14 +943,12 @@ namespace
 
         void CheckSent(Side from, const ethernet_frame &frame) const
         {
-            const ipv4_header::parse_result ip = ipv4_header::parse(frame);
-
-            if (!ip || (ip->protocol() != ipv4_header::PROTOCOL_TCP))
+            if (!holds_tcp(frame))
             {
                 return;
             }
 
-            const tcp_segment::parse_result segment = tcp_segment::parse(*ip);
+            const minstd::optional<tcp_segment> segment = segment_in(frame);
 
             Insist(segment.has_value(), "a malformed segment was sent");
 
@@ -1088,19 +1062,23 @@ namespace
         }
     };
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-variable"
-    TEST_GROUP(TcpRandomTests)
-    {};
-#pragma GCC diagnostic pop
+    struct TcpRandomTests : public Utest
+    {
+        const ip_family family_;
 
-    TEST(TcpRandomTests, WhateverHappensEveryConnectionSendsWakesItsTasksAndEnds)
+        explicit TcpRandomTests(ip_family family)
+            : family_(family)
+        {
+        }
+    };
+
+    TEST_EACH_FAMILY(TcpRandomTests, WhateverHappensEveryConnectionSendsWakesItsTasksAndEnds)
     {
         Tally tally;
 
         for (uint64_t seed = TCP_RANDOM_FIRST_SEED; seed < TCP_RANDOM_FIRST_SEED + TCP_RANDOM_SEEDS; seed++)
         {
-            World(seed, tally).Run();
+            World(seed, family_, tally).Run();
         }
 
         if (TCP_RANDOM_SEEDS < 100)

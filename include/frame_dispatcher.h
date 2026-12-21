@@ -15,7 +15,9 @@
 #include "control_block.h"
 #include "ethernet.h"
 #include "interface_set.h"
+#include "ip_address.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "network_stack_limits.h"
 #include "port_number.h"
 #include "tcp.h"
@@ -27,7 +29,6 @@ namespace minimaltcpip
 
     struct dispatch_key
     {
-        uint16_t                        ethertype_ = 0;
         uint8_t                         protocol_ = 0;
         uint16_t                        local_ = 0;             //  UDP or TCP port, or ICMP echo identifier
         interface_set                   interfaces_ = interface_set::every();       //  a received packet's: only its own
@@ -35,23 +36,26 @@ namespace minimaltcpip
 
         static dispatch_key for_udp( udp_port port, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port.value(), .interfaces_ = interfaces};
+            return {.protocol_ = ipv4_header::PROTOCOL_UDP, .local_ = port.value(), .interfaces_ = interfaces};
         }
 
-        static dispatch_key for_echo( uint16_t identifier, interface_set interfaces = interface_set::every() ) noexcept
+        //  Each family has its own echo.
+
+        static dispatch_key for_echo( uint16_t identifier, interface_set interfaces = interface_set::every(), ip_family family = ip_family::IPV4 ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_ICMP, .local_ = identifier, .interfaces_ = interfaces};
+            return {.protocol_ = (family == ip_family::IPV4) ? ipv4_header::PROTOCOL_ICMP : ipv6_header::PROTOCOL_ICMPV6,
+                    .local_ = identifier,
+                    .interfaces_ = interfaces};
         }
 
         static dispatch_key for_tcp_listener( tcp_port port, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4, .protocol_ = ipv4_header::PROTOCOL_TCP, .local_ = port.value(), .interfaces_ = interfaces};
+            return {.protocol_ = ipv4_header::PROTOCOL_TCP, .local_ = port.value(), .interfaces_ = interfaces};
         }
 
         static dispatch_key for_tcp( const tcp_endpoints &connection, interface_set interfaces = interface_set::every() ) noexcept
         {
-            return {.ethertype_ = ethernet_header::ETHERTYPE_IPV4,
-                    .protocol_ = ipv4_header::PROTOCOL_TCP,
+            return {.protocol_ = ipv4_header::PROTOCOL_TCP,
                     .local_ = connection.local_.port_.value(),
                     .interfaces_ = interfaces,
                     .connection_ = connection};
@@ -74,9 +78,9 @@ namespace minimaltcpip
 
     public:
 
-        //  One for each control block, and the reserved DHCP client port.
+        //  One for each control block, a second for each binding's DHCPv6 client, and the reserved DHCP client ports.
 
-        static constexpr size_t ENTRIES = network_stack_limits::MAX_CONTROL_BLOCKS + 1;
+        static constexpr size_t ENTRIES = network_stack_limits::MAX_CONTROL_BLOCKS + network_stack_limits::MAX_NETWORK_INTERFACE_BINDINGS + 2;
 
         enum class bind_result_code : uint32_t
         {
@@ -101,12 +105,16 @@ namespace minimaltcpip
 
         void            unbind( control_block_id owner );
 
+        //  The entry bound with exactly this key, whoever owns it.
+
+        void            unbind( const dispatch_key &key );
+
         //  A detached interface, taken out of every key that names it.  A key for every interface keeps it, for the next.
 
         void            forget_interface( uint32_t index );
 
-        //  key.interfaces_ is the packet's interface: the entry for the segment's connection, else the one for the fewest
-        //      interfaces that holds it.
+        //  key.interfaces_ is the packet's interface: the entry for the segment's connection there, else the one for the
+        //      fewest interfaces that holds it.
 
         find_result     find( const dispatch_key &key ) const;
 

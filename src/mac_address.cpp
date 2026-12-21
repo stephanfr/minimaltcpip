@@ -4,31 +4,10 @@
 
 #include "mac_address.h"
 
+#include "hex_digits.h"
+
 namespace minimaltcpip
 {
-    namespace
-    {
-        int hex_digit_value(char c)
-        {
-            if ((c >= '0') && (c <= '9'))
-            {
-                return c - '0';
-            }
-
-            if ((c >= 'a') && (c <= 'f'))
-            {
-                return c - 'a' + 10;
-            }
-
-            if ((c >= 'A') && (c <= 'F'))
-            {
-                return c - 'A' + 10;
-            }
-
-            return -1;
-        }
-    } // namespace
-
     constinit const mac_address mac_address::NULL_ADDRESS;
 
     mac_address::parse_result mac_address::from_string(minstd::string_view text) noexcept
@@ -61,8 +40,6 @@ namespace minimaltcpip
 
     mac_address::string_type mac_address::to_string() const noexcept
     {
-        static constexpr minstd::array<char, 16> HEX_DIGITS = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'};
-
         string_type text;
 
         for (size_t i = 0; i < LENGTH; i++)
@@ -72,8 +49,8 @@ namespace minimaltcpip
                 text += ':';
             }
 
-            text += HEX_DIGITS[bytes_[i] >> 4];
-            text += HEX_DIGITS[bytes_[i] & 0x0F];
+            text += hex_digit_for(bytes_[i] >> 4);
+            text += hex_digit_for(bytes_[i]);
         }
 
         return string_type(text);

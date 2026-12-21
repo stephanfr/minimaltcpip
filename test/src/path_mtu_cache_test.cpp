@@ -14,6 +14,7 @@ namespace
 
     const ipv4_address REMOTE(198, 51, 100, 7);
     const ipv4_address OTHER_REMOTE(198, 51, 100, 8);
+    const ip_address IPV6_REMOTE = *ip_address::from_string("2001:db8::7");
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -23,7 +24,7 @@ namespace
 
         //  0 for none.
 
-        uint32_t Held(uint32_t link, ipv4_address destination) const
+        uint32_t Held(uint32_t link, const ip_address &destination) const
         {
             const path_mtu_cache::mtu_result held = cache.mtu_for(link, destination);
 
@@ -58,6 +59,19 @@ namespace
         CHECK_FALSE(cache.mtu_for(0, OTHER_REMOTE).has_value());
         CHECK_FALSE(cache.mtu_for(2, REMOTE).has_value());
         CHECK_EQUAL(At(10) + path_mtu_cache::LIFETIME, cache.next_deadline());
+    }
+
+    TEST(PathMtuCacheTests, APathOfOneFamilyIsNotOneOfTheOther)
+    {
+        const ip_address mapped = *ip_address::from_string("::ffff:198.51.100.7");
+
+        cache.learn(0, REMOTE, {.next_hop_mtu_ = 1400, .refused_length_ = 1500}, At(10));
+        cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = 1300, .refused_length_ = 1500}, At(10));
+
+        CHECK_EQUAL(1400U, Held(0, REMOTE));
+        CHECK_EQUAL(1300U, Held(0, IPV6_REMOTE));
+        CHECK_FALSE(cache.mtu_for(0, mapped).has_value());
+        CHECK_FALSE(cache.mtu_for(0, *ip_address::from_string("2001:db8::8")).has_value());
     }
 
     TEST(PathMtuCacheTests, AnEntryOnlyGoesDownAndOnlyThatRestartsItsLifetime)
@@ -141,16 +155,45 @@ namespace
         }
     }
 
-    TEST(PathMtuCacheTests, ForgettingALinkTakesOnlyItsPaths)
+    TEST(PathMtuCacheTests, AnIpv6PathTakesOnlyWhatItsRouterCanHaveMeant)
+    {
+        //  Too little for any link, none at all, and what the router could have forwarded.
+
+        for (const uint32_t mtu : {0U, 68U, 1279U, 1500U, 9000U})
+        {
+            cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = mtu, .refused_length_ = 1500}, At(0));
+            CHECK_EQUAL(0U, Held(0, IPV6_REMOTE));
+        }
+
+        cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = 1499, .refused_length_ = 1500}, At(0));
+        CHECK_EQUAL(1499U, Held(0, IPV6_REMOTE));
+
+        cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = 1280, .refused_length_ = 1499}, At(0));
+        CHECK_EQUAL(1280U, Held(0, IPV6_REMOTE));
+
+        cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = 1279, .refused_length_ = 1280}, At(0));
+        CHECK_EQUAL(1280U, Held(0, IPV6_REMOTE));
+    }
+
+    TEST(PathMtuCacheTests, ForgettingALinkTakesOnlyItsPathsOfOneFamily)
     {
         cache.learn(0, REMOTE, {.next_hop_mtu_ = 1000, .refused_length_ = 1500}, At(0));
         cache.learn(0, OTHER_REMOTE, {.next_hop_mtu_ = 1000, .refused_length_ = 1500}, At(0));
         cache.learn(1, REMOTE, {.next_hop_mtu_ = 1000, .refused_length_ = 1500}, At(0));
+        cache.learn(0, IPV6_REMOTE, {.next_hop_mtu_ = 1300, .refused_length_ = 1500}, At(0));
+        cache.learn(1, IPV6_REMOTE, {.next_hop_mtu_ = 1300, .refused_length_ = 1500}, At(0));
 
-        cache.forget(0);
+        cache.forget(0, ip_family::IPV4);
 
         CHECK_FALSE(cache.mtu_for(0, REMOTE).has_value());
         CHECK_FALSE(cache.mtu_for(0, OTHER_REMOTE).has_value());
+        CHECK_TRUE(cache.mtu_for(1, REMOTE).has_value());
+        CHECK_EQUAL(1300U, Held(0, IPV6_REMOTE));
+
+        cache.forget(0, ip_family::IPV6);
+
+        CHECK_EQUAL(0U, Held(0, IPV6_REMOTE));
+        CHECK_EQUAL(1300U, Held(1, IPV6_REMOTE));
         CHECK_TRUE(cache.mtu_for(1, REMOTE).has_value());
     }
 } // namespace

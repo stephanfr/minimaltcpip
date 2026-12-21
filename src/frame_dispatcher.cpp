@@ -74,6 +74,17 @@ namespace minimaltcpip
         }
     }
 
+    void frame_dispatcher::unbind(const dispatch_key &key)
+    {
+        for (minstd::optional<entry> &bound : entries_)
+        {
+            if (bound && (bound->key_ == key))
+            {
+                bound.reset();
+            }
+        }
+    }
+
     void frame_dispatcher::forget_interface(uint32_t index)
     {
         for (minstd::optional<entry> &bound : entries_)
@@ -91,14 +102,14 @@ namespace minimaltcpip
         {
             for (const minstd::optional<entry> &bound : entries_)
             {
-                if (bound && same_local(key, bound->key_))
+                if (bound && same_local(key, bound->key_) && bound->key_.interfaces_.intersects(key.interfaces_))
                 {
                     return bound->owner_;
                 }
             }
         }
 
-        const dispatch_key without_connection = {.ethertype_ = key.ethertype_, .protocol_ = key.protocol_, .local_ = key.local_, .interfaces_ = key.interfaces_};
+        const dispatch_key without_connection = {.protocol_ = key.protocol_, .local_ = key.local_, .interfaces_ = key.interfaces_};
         minstd::optional<entry> narrowest;
 
         for (const minstd::optional<entry> &bound : entries_)
@@ -145,7 +156,7 @@ namespace minimaltcpip
 
     bool frame_dispatcher::same_local(const dispatch_key &first, const dispatch_key &second) noexcept
     {
-        return (first.ethertype_ == second.ethertype_) && (first.protocol_ == second.protocol_) && (first.local_ == second.local_) &&
+        return (first.protocol_ == second.protocol_) && (first.local_ == second.local_) &&
                (first.connection_ == second.connection_);
     }
 } // namespace minimaltcpip

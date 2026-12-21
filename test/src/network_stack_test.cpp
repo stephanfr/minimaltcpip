@@ -176,8 +176,8 @@ namespace
         header.put_be16(6, next_hop_mtu);
         header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted)));
 
-        return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = source, .destination_ = HOST}, 78,
-                             {.header_ = header.view(), .data_ = quoted})
+        return ip_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = source, .destination_ = HOST}, 78,
+                           {.header_ = header.view(), .data_ = quoted})
             .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
     }
 
@@ -660,7 +660,7 @@ namespace
     {
         udp_socket other = Started(stack.interfaces().open_udp(udp_port(5001)));
         udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
-        const ipv4_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = udp_port(5000), .destination_ = udp_port(7)}, byte_view());
+        const ip_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = udp_port(5000), .destination_ = udp_port(7)}, byte_view());
         const ethernet_frame error = icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
                                                              {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, sent.bytes())
                                          .to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC});
@@ -1109,7 +1109,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(status.state_));
         CHECK_EQUAL(static_cast<int>(EchoState::REPLIED), static_cast<int>(slot.state()));
-        CHECK_EQUAL(PEER.value(), status.responder_.value());
+        CHECK_TRUE(status.responder_ == PEER);
         CHECK_EQUAL(3ms, status.answered_ - status.sent_);
         check_only_completion(stack, slot.id(), completion_event::SETTLED);
         CHECK_EQUAL(1U, Count(Counter::ICMP_ECHO_REPLIES));
@@ -1391,6 +1391,28 @@ namespace
         CHECK_EQUAL(1U, Count(Counter::IP_NO_ROUTE));
     }
 
+    TEST(NetworkStackTests, ThereIsNoRouteToAnIpv6Destination)
+    {
+        const ip_address ipv6 = *ip_address::from_string("2001:db8::2");
+        udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
+        const counter_values before = counter_snapshot(stack);
+
+        CHECK_EQUAL(static_cast<int>(StartEchoCode::NO_ROUTE),
+                    static_cast<int>(at(now, stack.interfaces()).start_echo(ipv6, {.sequence_ = 1, .payload_length_ = 0}, ECHO_TIMEOUT).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::send_udp_result_code::NO_ROUTE),
+                    static_cast<int>(at(now, socket).send({.ip_address_ = ipv6, .port_ = udp_port(53)}, byte_view()).result_code()));
+        CHECK_EQUAL(static_cast<int>(network_stack::connect_tcp_result_code::NO_ROUTE),
+                    static_cast<int>(at(now, stack.interfaces()).connect_tcp({.ip_address_ = ipv6, .port_ = tcp_port(80)}, {}).result_code()));
+
+        //  Neither does a pin to an address the interface doesn't have.
+
+        CHECK_EQUAL(static_cast<int>(network_stack::connect_tcp_result_code::BAD_LOCAL_ADDRESS),
+                    static_cast<int>(at(now, *stack.group({{*bound, ipv6}})).connect_tcp({.ip_address_ = PEER, .port_ = tcp_port(80)}, {}).result_code()));
+
+        CHECK_EQUAL(0U, nic.Pending());
+        check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE, 2});
+    }
+
     TEST(NetworkStackTests, UnansweredArpRetriesThenFailsTheEcho)
     {
         counter_values before = counter_snapshot(stack);
@@ -1468,7 +1490,7 @@ namespace
         CHECK_EQUAL(static_cast<int>(EchoState::UNREACHABLE), static_cast<int>(status.state_));
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, status.error_type_);
         CHECK_EQUAL(1, status.error_code_);
-        CHECK_EQUAL(PEER.value(), status.responder_.value());
+        CHECK_TRUE(status.responder_ == PEER);
         CHECK_EQUAL(1U, Count(Counter::ICMP_ERRORS_RECEIVED));
     }
 
@@ -2609,6 +2631,15 @@ namespace
         elsewhere.destination_ = HOST;
         CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, at(now, socket).reply(elsewhere, byte_view(answer)));
 
+        //  It has no IPv6 address, and no way to one.
+
+        elsewhere.destination_ = ipv6_address::loopback();
+        CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, at(now, socket).reply(elsewhere, byte_view(answer)));
+
+        elsewhere = request;
+        elsewhere.source_.ip_address_ = *ip_address::from_string("2001:db8::2");
+        CheckReplyRefused(network_stack::send_udp_result_code::NO_ROUTE, at(now, socket).reply(elsewhere, byte_view(answer)));
+
         //  Closed, and then attached again, which is another attachment.
 
         network_stack::configuration configuration = *second_binding->configuration();
@@ -2775,6 +2806,14 @@ namespace
         now = Checked(stack, second, *second_binding);
 
         (void)Received(socket, FAR_HOST, SECOND_ADDRESS);
+
+        //  And those attached again.
+
+        second_binding.reset();
+        second_binding.emplace(attach_static(stack, second, configuration, now));
+        now = Checked(stack, second, *second_binding);
+
+        (void)Received(socket, FAR_HOST, SECOND_ADDRESS);
     }
 
     TEST(NetworkStackMultihomedTests, AGroupLeavesOutAMemberDetachedLater)
@@ -2897,9 +2936,9 @@ namespace
         ethernet_frame last_;
     };
 
-    ethernet_frame FragmentOf(const ipv4_datagram &datagram, size_t offset, size_t length, bool more)
+    ethernet_frame FragmentOf(const ip_datagram &datagram, size_t offset, size_t length, bool more)
     {
-        byte_buffer<ipv4_datagram::CAPACITY> packet;
+        byte_buffer<ip_datagram::CAPACITY> packet;
 
         packet.append(datagram.bytes().first(ipv4_header::SIZE));
         packet.put_be16(2, static_cast<uint16_t>(ipv4_header::SIZE + length));
@@ -2911,12 +2950,12 @@ namespace
         return ethernet_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}, ethernet_header::ETHERTYPE_IPV4, packet.view());
     }
 
-    FragmentPair FragmentsOf(const ipv4_datagram &datagram, size_t split)
+    FragmentPair FragmentsOf(const ip_datagram &datagram, size_t split)
     {
         return {FragmentOf(datagram, 0, split, true), FragmentOf(datagram, split, datagram.length() - ipv4_header::SIZE - split, false)};
     }
 
-    ipv4_datagram UdpToHost(udp_port port, size_t payload_length)
+    ip_datagram UdpToHost(udp_port port, size_t payload_length)
     {
         minstd::array<uint8_t, 256> payload{};
 
@@ -2937,8 +2976,8 @@ namespace
             data[i] = static_cast<uint8_t>(i);
         }
 
-        const ipv4_datagram request = icmp_echo_datagram_for({.source_ = PEER, .destination_ = HOST}, 77,
-                                                             {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 4, .sequence_ = 9}, byte_view(data));
+        const ip_datagram request = icmp_echo_datagram_for({.source_ = PEER, .destination_ = HOST}, 77,
+                                                           {.type_ = icmp_message::ECHO_REQUEST, .identifier_ = 4, .sequence_ = 9}, byte_view(data));
         const FragmentPair fragments = FragmentsOf(request, 32);
 
         LearnPeer();
@@ -2970,7 +3009,7 @@ namespace
     TEST(NetworkStackTests, AFragmentedDatagramReachesItsSocket)
     {
         udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
-        const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
+        const ip_datagram datagram = UdpToHost(udp_port(5000), 200);
         const FragmentPair fragments = FragmentsOf(datagram, 104);
 
         input(stack, nic, fragments.first_, now);
@@ -2987,7 +3026,7 @@ namespace
     TEST(NetworkStackTests, FragmentsThatContradictEachOtherAreCountedAndDeliverNothing)
     {
         udp_socket socket = Started(stack.interfaces().open_udp(udp_port(5000)));
-        const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
+        const ip_datagram datagram = UdpToHost(udp_port(5000), 200);
 
         input(stack, nic, FragmentOf(datagram, 0, 104, true), now);
         input(stack, nic, FragmentOf(datagram, 96, 112, false), now);
@@ -2999,7 +3038,7 @@ namespace
 
     TEST(NetworkStackTests, FragmentsAreForgottenWhenTheAddressChanges)
     {
-        const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
+        const ip_datagram datagram = UdpToHost(udp_port(5000), 200);
         const FragmentPair fragments = FragmentsOf(datagram, 104);
         network_stack::configuration configuration;
 
@@ -3015,12 +3054,12 @@ namespace
 
     TEST(NetworkStackTests, ADatagramThatNeverCompletesGetsTimeExceededIfItsFirstFragmentCame)
     {
-        const ipv4_datagram datagram = UdpToHost(udp_port(5000), 200);
+        const ip_datagram datagram = UdpToHost(udp_port(5000), 200);
 
         LearnPeer();
         input(stack, nic, FragmentOf(datagram, 0, 104, true), now);
 
-        const stack_time expires = now + ipv4_reassembler::TIMEOUT;
+        const stack_time expires = now + ip_reassembler::TIMEOUT;
 
         input(stack, nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), expires - 1ms);
         nic.taken = nic.count;
@@ -3047,16 +3086,16 @@ namespace
         const stack_time later = expires + 1000ms;
 
         input(stack, nic, FragmentOf(datagram, 104, datagram.length() - ipv4_header::SIZE - 104, false), later);
-        input(stack, nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), later + ipv4_reassembler::TIMEOUT);
+        input(stack, nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), later + ip_reassembler::TIMEOUT);
         nic.taken = nic.count;
-        poll(stack, later + ipv4_reassembler::TIMEOUT);
+        poll(stack, later + ip_reassembler::TIMEOUT);
         CHECK_EQUAL(2, Count(Counter::IP_REASSEMBLY_TIMEOUTS));
         CHECK_EQUAL(0, nic.Pending());
     }
 
     TEST(NetworkStackTests, AClosedPortIsAnsweredWithPortUnreachable)
     {
-        const ipv4_datagram datagram = UdpToHost(udp_port(5000), 20);
+        const ip_datagram datagram = UdpToHost(udp_port(5000), 20);
 
         LearnPeer();
 
@@ -3098,7 +3137,7 @@ namespace
 
         const counter_values before = counter_snapshot(stack);
 
-        input(stack, nic, ipv4_datagram(UNKNOWN_PROTOCOL, {.source_ = PEER, .destination_ = HOST}, 1, {.data_ = byte_view(data)}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
+        input(stack, nic, ip_datagram(UNKNOWN_PROTOCOL, {.source_ = PEER, .destination_ = HOST}, 1, {.data_ = byte_view(data)}).to_frame({.source_ = PEER_MAC, .destination_ = HOST_MAC}), now);
         check_counter_changes(before, stack, counter_change{Counter::FRAMES_RECEIVED}, counter_change{Counter::IP_RECEIVED},
                               counter_change{Counter::IP_UNKNOWN_PROTOCOLS}, counter_change{Counter::ICMP_ERRORS_SENT},
                               counter_change{Counter::IP_SENT});
@@ -3190,7 +3229,7 @@ namespace
         {
             const counter_values before = counter_snapshot(stack);
 
-            CHECK_TRUE(network_stack_test_access::send_tcp(stack, {.source_ = HOST, .destination_ = to}, fields, byte_view(data), now).has_value());
+            CHECK_TRUE(network_stack_test_access::send_tcp(stack, 0, {.source_ = HOST, .destination_ = to}, fields, byte_view(data), now).has_value());
             check_counter_changes(before, stack, counter_change{Counter::TCP_SENT}, counter_change{Counter::IP_SENT});
 
             const FakeInterface::take_result sent = nic.Take();
@@ -3217,7 +3256,7 @@ namespace
 
         const counter_values before = counter_snapshot(stack);
 
-        CHECK_TRUE(network_stack_test_access::send_tcp(stack, {.source_ = HOST, .destination_ = PEER}, {.ports_ = fields.ports_, .control_ = {.rst_ = true}},
+        CHECK_TRUE(network_stack_test_access::send_tcp(stack, 0, {.source_ = HOST, .destination_ = PEER}, {.ports_ = fields.ports_, .control_ = {.rst_ = true}},
                                                        byte_view(), now)
                        .has_value());
         check_counter_changes(before, stack, counter_change{Counter::TCP_SENT}, counter_change{Counter::TCP_RESETS_SENT},
@@ -3225,13 +3264,13 @@ namespace
         CHECK_TRUE(nic.Take().has_value());
     }
 
-    TEST(NetworkStackTests, NoSegmentLeavesFromAnAddressTheStackDoesNotHave)
+    TEST(NetworkStackTests, NoSegmentLeavesByALinkWithNoInterface)
     {
         LearnPeer();
 
         const counter_values before = counter_snapshot(stack);
         const control_block_sender::send_result sent =
-            network_stack_test_access::send_tcp(stack, {.source_ = SILENT, .destination_ = PEER}, {.control_ = {.rst_ = true}}, byte_view(), now);
+            network_stack_test_access::send_tcp(stack, 1, {.source_ = HOST, .destination_ = PEER}, {.control_ = {.rst_ = true}}, byte_view(), now);
 
         CHECK_EQUAL(static_cast<int>(control_block_sender::send_result_code::NO_ROUTE), static_cast<int>(sent.result_code()));
         check_counter_changes(before, stack, counter_change{Counter::IP_NO_ROUTE});
@@ -3256,13 +3295,13 @@ namespace
 
         //  An ICMP error whose fragments never complete.
 
-        const ipv4_datagram error = icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
-                                                            {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = 1}, byte_view(data));
+        const ip_datagram error = icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
+                                                          {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = 1}, byte_view(data));
 
         input(stack, nic, FragmentOf(error, 0, 8, true), now);
-        input(stack, nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now + ipv4_reassembler::TIMEOUT);
+        input(stack, nic, ArpFrame(arp_packet_test_access::REQUEST, PEER_ASKS_FOR_HOST), now + ip_reassembler::TIMEOUT);
         nic.taken = nic.count;
-        poll(stack, now + ipv4_reassembler::TIMEOUT);
+        poll(stack, now + ip_reassembler::TIMEOUT);
 
         CHECK_EQUAL(1, Count(Counter::IP_REASSEMBLY_TIMEOUTS));
         CHECK_EQUAL(0, nic.Pending());
@@ -3348,6 +3387,7 @@ namespace
         const udp_socket::error_result error = socket.take_error();
 
         CHECK_TRUE(error.has_value());
+        CHECK_TRUE(error->kind_ == icmp_error_kind::PACKET_TOO_BIG);
         CHECK_EQUAL(icmp_message::CODE_FRAGMENTATION_NEEDED, error->code_);
         CHECK_TRUE(error->path_mtu_ == uint32_t(PATH_MTU));
 
@@ -3448,7 +3488,7 @@ namespace
 
         auto error_about = [&](udp_port source_port)
         {
-            const ipv4_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = source_port, .destination_ = udp_port(7)}, byte_view(none).first(0));
+            const ip_datagram sent = udp_datagram_for({.source_ = HOST, .destination_ = PEER}, 1, {.source_ = source_port, .destination_ = udp_port(7)}, byte_view(none).first(0));
 
             return icmp_error_datagram_for({.source_ = PEER, .destination_ = HOST}, 2,
                                            {.type_ = icmp_message::DESTINATION_UNREACHABLE, .code_ = icmp_message::CODE_PORT_UNREACHABLE}, sent.bytes())
@@ -3537,8 +3577,8 @@ namespace
     ethernet_frame RedirectFrame(const RedirectSpec &spec, const mac_address &to_mac = HOST_MAC)
     {
         const minstd::array<uint8_t, 1> none = {};
-        const ipv4_datagram quoted = udp_datagram_for({.source_ = spec.quoted_source_, .destination_ = spec.about_}, 1, {.source_ = udp_port(9000), .destination_ = udp_port(7)},
-                                                      byte_view(none).first(0));
+        const ip_datagram quoted = udp_datagram_for({.source_ = spec.quoted_source_, .destination_ = spec.about_}, 1, {.source_ = udp_port(9000), .destination_ = udp_port(7)},
+                                                    byte_view(none).first(0));
         byte_buffer<icmp_message::HEADER_SIZE> header;
 
         header.append(icmp_message::REDIRECT);
@@ -3547,7 +3587,7 @@ namespace
         header.append_be32(spec.gateway_ip_address_.value());
         header.put_be16(2, checksum_finish(checksum_add(checksum_add(0, header.view()), quoted.bytes())));
 
-        return ipv4_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = spec.from_, .destination_ = spec.to_}, 3, {.header_ = header.view(), .data_ = quoted.bytes()})
+        return ip_datagram(ipv4_header::PROTOCOL_ICMP, {.source_ = spec.from_, .destination_ = spec.to_}, 3, {.header_ = header.view(), .data_ = quoted.bytes()})
             .to_frame({.source_ = PEER_MAC, .destination_ = to_mac});
     }
 
@@ -3556,7 +3596,7 @@ namespace
         CHECK_EQUAL(NO_DEADLINE, next_deadline(stack));
 
         input(stack, nic, FragmentOf(UdpToHost(udp_port(5000), 200), 0, 104, true), now);
-        CHECK_EQUAL(now + ipv4_reassembler::TIMEOUT, next_deadline(stack));
+        CHECK_EQUAL(now + ip_reassembler::TIMEOUT, next_deadline(stack));
 
         poll(stack, next_deadline(stack));
         CHECK_EQUAL(1, Count(Counter::IP_REASSEMBLY_TIMEOUTS));
@@ -3917,7 +3957,7 @@ namespace
         CHECK_TRUE(cache.gateway_for(0, REMOTE_NEIGHBOUR).has_value());
         CHECK_TRUE(cache.gateway_for(1, REMOTE).has_value());
 
-        cache.forget(0);
+        cache.forget(0, ip_family::IPV4);
         CHECK_FALSE(cache.gateway_for(0, REMOTE_NEIGHBOUR).has_value());
         CHECK_TRUE(cache.gateway_for(1, REMOTE).has_value());
     }

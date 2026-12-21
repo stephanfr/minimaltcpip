@@ -32,7 +32,7 @@ namespace minimaltcpip
 
         struct sent_echo
         {
-            ipv4_address                          destination_;
+            ip_address                            destination_;
             icmp_echo_fields                      fields_{};
             size_t                                payload_length_ = 0;
         };
@@ -41,7 +41,7 @@ namespace minimaltcpip
 
         struct sent_segment
         {
-            ipv4_endpoints                        addresses_;
+            ip_endpoints                          addresses_;
             tcp_segment_fields                    fields_{};
             byte_buffer<tcp_segment::MAX_PAYLOAD> payload_;
         };
@@ -60,7 +60,7 @@ namespace minimaltcpip
             return result();
         }
 
-        send_result send_echo_request(ipv4_address destination, const icmp_echo_fields &fields, size_t payload_length) override
+        send_result send_echo_request(const ip_address &destination, const icmp_echo_fields &fields, size_t payload_length) override
         {
             CHECK_TRUE(echoes_sent_ < CAPACITY);
             echoes_[echoes_sent_++] = {.destination_ = destination, .fields_ = fields, .payload_length_ = payload_length};
@@ -68,7 +68,7 @@ namespace minimaltcpip
             return result();
         }
 
-        send_result send_tcp(const ipv4_endpoints &addresses, const tcp_segment_fields &fields, const byte_pieces &payload) override
+        send_result send_tcp(const ip_endpoints &addresses, const tcp_segment_fields &fields, const byte_pieces &payload) override
         {
             if (result_ == send_result_code::BUSY)
             {

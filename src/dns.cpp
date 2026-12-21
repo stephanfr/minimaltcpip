@@ -19,12 +19,27 @@ namespace minimaltcpip
 
         constexpr uint16_t TYPE_A = 1;
         constexpr uint16_t TYPE_CNAME = 5;
+        constexpr uint16_t TYPE_SOA = 6;
+        constexpr uint16_t TYPE_AAAA = 28;
         constexpr uint16_t CLASS_IN = 1;
 
         constexpr uint32_t MAX_POINTERS = 16;
         constexpr uint32_t TTL_TOP_BIT = 0x80000000U;
         constexpr uint32_t MAX_CHAIN = 8;           //  CNAMEs followed before giving up
         constexpr size_t RECORD_FIXED = 10;         //  type, class, TTL, data length
+        constexpr size_t SOA_MINIMUM = 16;          //  after the two names: serial, refresh, retry and expire come first
+
+        uint16_t address_type(ip_family family)
+        {
+            return (family == ip_family::IPV4) ? TYPE_A : TYPE_AAAA;
+        }
+
+        //  RFC 2181 8.
+
+        uint32_t ttl_from(uint32_t field)
+        {
+            return ((field & TTL_TOP_BIT) != 0) ? 0 : field;
+        }
 
         char lower(char c)
         {
@@ -126,9 +141,18 @@ namespace minimaltcpip
             size_t data_ = 0;
             size_t next_ = 0;           //  just past its data
 
-            bool is_address() const noexcept
+            bool holds(ip_family family) const noexcept
             {
-                return (type_ == TYPE_A) && (next_ - data_ == 4);
+                const size_t length = (family == ip_family::IPV4) ? sizeof(uint32_t) : ipv6_address::LENGTH;
+
+                return (type_ == address_type(family)) && (next_ - data_ == length);
+            }
+
+            //  Only when it holds one of the family.
+
+            ip_address address(byte_view message, ip_family family) const noexcept
+            {
+                return (family == ip_family::IPV4) ? ip_address(ipv4_address(message.be32(data_))) : ip_address(ipv6_address(message.subview(data_)));
             }
         };
 
@@ -155,7 +179,7 @@ namespace minimaltcpip
 
             return answer_record{.matches_ = (message.be16(fields + 2) == CLASS_IN) && (owner->name_ == name),
                                  .type_ = message.be16(fields),
-                                 .ttl_ = ((ttl & TTL_TOP_BIT) != 0) ? 0 : ttl,          //  RFC 2181 8
+                                 .ttl_ = ttl_from(ttl),
                                  .data_ = data,
                                  .next_ = next};
         }
@@ -164,13 +188,16 @@ namespace minimaltcpip
         {
             size_t first_ = 0;
             uint16_t count_ = 0;
+            size_t authority_ = 0;
+            uint16_t authority_count_ = 0;
+            bool no_such_name_ = false;
         };
 
         using answers_result = minstd::value_result<dns_response::parse_result_code, answer_section>;
 
         //  The answers to our query, every one of them whole.
 
-        answers_result answers_to(byte_view message, uint16_t id, const dns_name &name)
+        answers_result answers_to(byte_view message, uint16_t id, const dns_name &name, ip_family family)
         {
             using parse_result_code = dns_response::parse_result_code;
 
@@ -195,7 +222,7 @@ namespace minimaltcpip
 
             size_t offset = question->next_;
 
-            if (!(question->name_ == name.text()) || (message.be16(offset) != TYPE_A) || (message.be16(offset + 2) != CLASS_IN))
+            if (!(question->name_ == name.text()) || (message.be16(offset) != address_type(family)) || (message.be16(offset + 2) != CLASS_IN))
             {
                 return minstd::unexpected(parse_result_code::NOT_OURS);
             }
@@ -209,17 +236,12 @@ namespace minimaltcpip
 
             const uint16_t rcode = flags & RCODE_MASK;
 
-            if (rcode == RCODE_NAME_ERROR)
-            {
-                return minstd::unexpected(parse_result_code::NO_ADDRESS);
-            }
-
-            if (rcode != 0)
+            if ((rcode != 0) && (rcode != RCODE_NAME_ERROR))
             {
                 return minstd::unexpected(parse_result_code::SERVER_FAILED);
             }
 
-            const answer_section answers = {.first_ = offset, .count_ = message.be16(6)};
+            answer_section answers = {.first_ = offset, .count_ = message.be16(6), .authority_count_ = message.be16(8), .no_such_name_ = (rcode == RCODE_NAME_ERROR)};
 
             for (uint16_t i = 0; i < answers.count_; i++)
             {
@@ -233,12 +255,52 @@ namespace minimaltcpip
                 offset = record->next_;
             }
 
+            answers.authority_ = offset;
+
             return answers;
+        }
+
+        //  How long a name's having no address may be remembered: the least of the SOA's own TTL and its minimum (RFC 2308
+        //      5).  0 if the authority section has no SOA, or one cut short.
+
+        uint32_t negative_ttl(byte_view message, const answer_section &answers)
+        {
+            size_t offset = answers.authority_;
+
+            for (uint16_t i = 0; i < answers.authority_count_; i++)
+            {
+                const read_record_result record = read_record(message, offset, minstd::string_view());
+
+                if (!record)
+                {
+                    return 0;
+                }
+
+                offset = record->next_;
+
+                if (record->type_ != TYPE_SOA)
+                {
+                    continue;
+                }
+
+                const byte_view data = message.first(record->next_);
+                const read_name_result primary = read_name(data, record->data_);
+                const read_name_result mailbox = primary ? read_name(data, primary->next_) : primary;
+
+                if (!mailbox || (mailbox->next_ + SOA_MINIMUM + sizeof(uint32_t) > record->next_))
+                {
+                    return 0;
+                }
+
+                return minstd::min(record->ttl_, ttl_from(message.be32(mailbox->next_ + SOA_MINIMUM)));
+            }
+
+            return 0;
         }
 
         //  The address or the CNAME a name leads to.  Its TTL is the least of the name's records up to that one.
 
-        read_record_result next_in_chain(byte_view message, const answer_section &answers, minstd::string_view name)
+        read_record_result next_in_chain(byte_view message, const answer_section &answers, minstd::string_view name, ip_family family)
         {
             size_t offset = answers.first_;
             uint32_t ttl = 0xFFFFFFFFU;
@@ -249,14 +311,14 @@ namespace minimaltcpip
 
                 offset = record->next_;
 
-                if (!record->matches_ || (record->is_address() && !ipv4_address(message.be32(record->data_)).is_assignable_host()))
+                if (!record->matches_ || (record->holds(family) && !record->address(message, family).is_assignable_host()))
                 {
                     continue;
                 }
 
                 ttl = minstd::min(record->ttl_, ttl);
 
-                if (record->is_address() || (record->type_ == TYPE_CNAME))
+                if (record->holds(family) || (record->type_ == TYPE_CNAME))
                 {
                     record->ttl_ = ttl;
                     return record;
@@ -396,27 +458,30 @@ namespace minimaltcpip
         }
 
         bytes.append(0);
-        bytes.append_be16(TYPE_A);
+        bytes.append_be16(address_type(family_));
         bytes.append_be16(CLASS_IN);
 
         return bytes;
     }
 
-    dns_response::parse_result dns_response::parse(byte_view message, uint16_t id, const dns_name &name) noexcept
+    dns_response::parse_result dns_response::parse(byte_view message, uint16_t id, const dns_name &name, ip_family family) noexcept
     {
-        const answers_result answers = answers_to(message, id, name);
+        const answers_result answers = answers_to(message, id, name, family);
 
         if (!answers)
         {
             return minstd::unexpected(answers.error());
         }
 
+        dns_response response;
         dns_name::string_type current(name.text());
         uint32_t ttl = 0xFFFFFFFFU;
 
-        for (uint32_t link = 0; link <= MAX_CHAIN; link++)
+        response.ttl_seconds_ = negative_ttl(message, *answers);
+
+        for (uint32_t link = 0; !answers->no_such_name_ && (link <= MAX_CHAIN); link++)
         {
-            const read_record_result record = next_in_chain(message, *answers, current);
+            const read_record_result record = next_in_chain(message, *answers, current, family);
 
             if (!record)
             {
@@ -425,11 +490,9 @@ namespace minimaltcpip
 
             ttl = minstd::min(record->ttl_, ttl);
 
-            if (record->is_address())
+            if (record->holds(family))
             {
-                dns_response response;
-
-                response.ip_address_ = ipv4_address(message.be32(record->data_));
+                response.ip_address_ = record->address(message, family);
                 response.ttl_seconds_ = ttl;
                 return response;
             }
@@ -444,7 +507,7 @@ namespace minimaltcpip
             current = target->name_;
         }
 
-        return minstd::unexpected(parse_result_code::NO_ADDRESS);
+        return response;
     }
 
     minstd::string_view dns_response::to_string(parse_result_code code) noexcept
@@ -453,8 +516,6 @@ namespace minimaltcpip
         {
         case parse_result_code::SUCCESS:
             return "success";
-        case parse_result_code::NO_ADDRESS:
-            return "no address";
         case parse_result_code::SERVER_FAILED:
             return "server failed";
         case parse_result_code::TRUNCATED:
@@ -477,31 +538,39 @@ namespace minimaltcpip
         }
     }
 
-    dns_cache::lookup_result dns_cache::lookup(const dns_name &name, stack_time now) const noexcept
+    dns_cache::lookup_result dns_cache::lookup(const dns_name &name, ip_family family, stack_time now) const noexcept
     {
         const auto cached = entries_.find([&](const entry &held)
-                                          { return (now < held.expires_) && (held.name_ == name); });
+                                          { return held.name_ == name; });
 
-        if (!cached)
+        if (!cached || (now >= cached->records_[static_cast<size_t>(family)].expires_))
         {
             return minstd::unexpected(minstd::simple_success_or_failure::FAILURE);
         }
 
-        return cached->ip_address_;
+        return cached->records_[static_cast<size_t>(family)].ip_address_;
     }
 
-    void dns_cache::insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, stack_time now) noexcept
+    void dns_cache::insert(const dns_source &source, const dns_name &name, const dns_answer &answer) noexcept
     {
-        if ((ttl_seconds == 0) || (source != source_))
+        if ((answer.ttl_seconds_ == 0) || (source != source_))
         {
             return;
         }
 
-        const seconds ttl = minstd::min(seconds(ttl_seconds), MAX_TTL);
+        const auto named = [&](const entry &held)
+        { return held.name_ == name; };
+        const seconds ttl = minstd::min(seconds(answer.ttl_seconds_), answer.ip_address_ ? MAX_TTL : MAX_NEGATIVE_TTL);
+        entry updated = {.name_ = name};
 
-        entries_.replace([&](const entry &held)
-                         { return held.name_ == name; },
-                         {.name_ = name, .ip_address_ = address, .expires_ = now + ttl});
+        if (const auto held = entries_.find(named))
+        {
+            updated = *held;
+        }
+
+        updated.records_[static_cast<size_t>(answer.family_)] = {.ip_address_ = answer.ip_address_, .expires_ = answer.received_ + ttl};
+        updated.expires_ = minstd::max(updated.records_[0].expires_, updated.records_[1].expires_);
+        entries_.replace(named, updated);
     }
 
     void dns_cache::clear() noexcept

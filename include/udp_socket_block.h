@@ -12,7 +12,8 @@
 
 #include "control_block.h"
 #include "control_block_sender.h"
-#include "ipv4_address.h"
+#include "icmp_error_kind.h"
+#include "ip_address.h"
 #include "latest_value.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
@@ -29,7 +30,7 @@ namespace minimaltcpip
     struct received_datagram
     {
         udp_endpoint                                source_;
-        ipv4_address                                destination_;   //  ours, or a broadcast
+        ip_address                                  destination_;   //  ours, a broadcast or a group
         control_block_id                            binding_;
         byte_buffer<udp_datagram::MAX_PAYLOAD>      payload_;
     };
@@ -39,10 +40,11 @@ namespace minimaltcpip
     struct udp_error
     {
         udp_endpoint        destination_;                     //  of the datagram it is about
-        ipv4_address        reporter_;
-        uint8_t             type_ = 0;
+        ip_address          reporter_;
+        icmp_error_kind     kind_ = icmp_error_kind::NONE;
+        uint8_t             type_ = 0;                        //  this and the code as received, to show
         uint8_t             code_ = 0;
-        minstd::optional<uint32_t> path_mtu_;                 //  for fragmentation needed: the largest datagram the stack
+        minstd::optional<uint32_t> path_mtu_;                 //  for PACKET_TOO_BIG: the largest datagram the stack
                                                               //      now sends to destination_
     };
 

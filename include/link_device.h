@@ -58,7 +58,7 @@ namespace minimaltcpip
 
         virtual mac_address address() const = 0;
 
-        //  The largest IPv4 datagram it carries; empty until the link has reported one.
+        //  The largest datagram it carries; empty until the link has reported one.
 
         virtual minstd::optional<uint32_t> mtu() const = 0;
 

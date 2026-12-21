@@ -7,13 +7,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <fixed_string>
+#include <optional>
 #include <result>
 #include <string_view>
 
 #include "control_block.h"
 #include "expiring_entries.h"
-#include "ipv4_address.h"
+#include "ip_address.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
 #include "port_number.h"
@@ -21,7 +23,7 @@
 
 namespace minimaltcpip
 {
-    //  DNS (RFC 1035) for a stub resolver: A queries over UDP, their responses, and a cache.
+    //  DNS (RFC 1035) for a stub resolver: A and AAAA queries (RFC 3596) over UDP, their responses, and a cache.
 
     inline constexpr udp_port DNS_SERVER_PORT(53);
     constexpr size_t DNS_HEADER_SIZE = 12;
@@ -87,9 +89,9 @@ namespace minimaltcpip
         string_type text_;
     };
 
-    //  An A query for a name, recursion desired.
+    //  A query for a name's addresses of one family, A or AAAA, recursion desired.
     //
-    //      const dns_query::bytes_type query = dns_query{id, name}.to_bytes();
+    //      const dns_query::bytes_type query = dns_query{id, name, ip_family::IPV6}.to_bytes();
     //      send(query.view());
 
     class dns_query
@@ -99,9 +101,10 @@ namespace minimaltcpip
 
         using bytes_type = byte_buffer<MAX_SIZE>;
 
-        dns_query(uint16_t id, const dns_name &name) noexcept
+        dns_query(uint16_t id, const dns_name &name, ip_family family) noexcept
             : id_(id),
-              name_(name)
+              name_(name),
+              family_(family)
         {
         }
 
@@ -110,9 +113,10 @@ namespace minimaltcpip
     private:
         uint16_t id_;
         dns_name name_;
+        ip_family family_;
     };
 
-    //  What a response to a query says: the address, and the smallest TTL along the CNAME chain to it.
+    //  What a response to a query says: an address, or that there is none, and how long that may be cached.
 
     class dns_response
     {
@@ -120,8 +124,7 @@ namespace minimaltcpip
         enum class parse_result_code : uint32_t
         {
             SUCCESS = 0,
-            NO_ADDRESS,    //  the name doesn't exist, or has no A record with an address a host can have
-            SERVER_FAILED, //  any other error the server reported
+            SERVER_FAILED, //  any error the server reported but that the name doesn't exist
             TRUNCATED,     //  cut to fit UDP, so not to be used (RFC 2181 9), and this resolver has no TCP
             NOT_OURS,      //  not a response to our query: id, question or flags differ
             MALFORMED,
@@ -129,17 +132,22 @@ namespace minimaltcpip
 
         using parse_result = minstd::value_result<parse_result_code, dns_response>;
 
-        //  The response to query 'id' for 'name'.  Follows CNAMEs within the answer section; names may be compressed, and a
-        //      pointer loop or a name too long is MALFORMED.
+        //  The response to query 'id' for the addresses of 'family' that 'name' has.  Follows CNAMEs within the answer
+        //      section; names may be compressed, and a pointer loop or a name too long is MALFORMED.
 
-        static parse_result parse(byte_view message, uint16_t id, const dns_name &name) noexcept;
+        static parse_result parse(byte_view message, uint16_t id, const dns_name &name, ip_family family) noexcept;
 
         static minstd::string_view to_string(parse_result_code code) noexcept;
 
-        ipv4_address address() const noexcept
+        //  None when the name doesn't exist, or has no address of the family that a host can have.
+
+        const minstd::optional<ip_address> &address() const noexcept
         {
             return ip_address_;
         }
+
+        //  With an address, the least TTL along the CNAME chain to it.  Without, how long that may be remembered: what the
+        //      zone's SOA says (RFC 2308 5), or 0 when the response carries none.
 
         uint32_t ttl_seconds() const noexcept
         {
@@ -149,51 +157,75 @@ namespace minimaltcpip
     private:
         dns_response() noexcept = default;
 
-        ipv4_address ip_address_;
+        minstd::optional<ip_address> ip_address_;
         uint32_t ttl_seconds_ = 0;
+    };
+
+    //  What a server said of a name's addresses of one family.
+
+    struct dns_answer
+    {
+        ip_family                       family_ = ip_family::IPV4;
+        minstd::optional<ip_address>    ip_address_;                //  none: it has none of the family
+        uint32_t                        ttl_seconds_ = 0;
+        stack_time                      received_;
     };
 
     //  A server, and what tells its link's network from another: the same server address can be on both.
 
     struct dns_source
     {
-        ipv4_address             server_;
-        ipv4_address             our_address_;
+        ip_address               server_;
+        ip_address               our_address_;
         control_block_id         binding_;             //  another each time an interface is bound
         uint32_t                 link_ups_ = 0;
 
         bool operator==( const dns_source & ) const noexcept = default;
     };
 
-    //  Names to addresses until their TTLs run out, all from one source.
+    //  Names to an address of each family, or to having none, until their TTLs run out, all from one source.
 
     class dns_cache
     {
+    private:
+        static constexpr size_t FAMILIES = 2;
+
     public:
         static constexpr uint32_t ENTRIES = network_stack_limits::DNS_CACHE_ENTRIES;
         static constexpr seconds MAX_TTL = network_stack_limits::DNS_MAX_TTL;
+        static constexpr seconds MAX_NEGATIVE_TTL = network_stack_limits::DNS_MAX_NEGATIVE_TTL;
 
-        using lookup_result = minstd::value_result<minstd::simple_success_or_failure, ipv4_address>;
+        //  No address: the name is known to have none of the family.
+
+        using lookup_result = minstd::value_result<minstd::simple_success_or_failure, minstd::optional<ip_address>>;
 
         //  Forgets any other source's answers.
 
         void use_source(const dns_source &source) noexcept;
 
-        lookup_result lookup(const dns_name &name, stack_time now) const noexcept;
+        //  FAILURE: nothing is known of the name's addresses of the family.
 
-        //  Nothing for a TTL of 0, or an answer from a source other than the one in use.  When full, the entry that
-        //      expires first makes way.
+        lookup_result lookup(const dns_name &name, ip_family family, stack_time now) const noexcept;
 
-        void insert(const dns_source &source, const dns_name &name, ipv4_address address, uint32_t ttl_seconds, stack_time now) noexcept;
+        //  Replaces what was known of the name's addresses of the answer's family.  Nothing for a TTL of 0, or an answer
+        //      from a source other than the one in use.  When full, the name whose answers expire first makes way.
+
+        void insert(const dns_source &source, const dns_name &name, const dns_answer &answer) noexcept;
 
         void clear() noexcept;
 
     private:
+        struct record
+        {
+            minstd::optional<ip_address> ip_address_;
+            stack_time expires_;                            //  the default, long past: nothing known
+        };
+
         struct entry
         {
             dns_name name_;
-            ipv4_address ip_address_;
-            stack_time expires_;
+            minstd::array<record, FAMILIES> records_;       //  by ip_family
+            stack_time expires_;                            //  the later of its records'
         };
 
         dns_source source_;

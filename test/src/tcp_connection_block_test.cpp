@@ -341,7 +341,7 @@ namespace
         {
             const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position + read, bytes.value().length());
 
-            CHECK_TRUE(bytes.value() == expected.view());
+            CHECK_TRUE(equal_bytes(bytes.value(), expected.view()));
             read += bytes.value().length();
         }
 
@@ -700,7 +700,7 @@ namespace
         const sent_segment &data = a.Take();
 
         CheckSegment(data, 101, {.ack_ = true, .psh_ = true}, 301);
-        CHECK_TRUE(data.payload_.view() == hello.view());
+        CHECK_TRUE(equal_bytes(data.payload_.view(), hello.view()));
 
         check_step(b.Receive(data), delivery::ACCEPTED, completion_event::RECEIVED);
         CHECK_EQUAL(5U, b.status().readable_);

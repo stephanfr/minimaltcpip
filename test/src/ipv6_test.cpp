@@ -87,7 +87,7 @@ namespace
         CHECK_TRUE(parsed.has_value());
         CHECK_FALSE(parsed->fragment().has_value());
         CHECK_EQUAL(protocol, parsed->protocol());
-        CHECK_TRUE(parsed->payload() == payload);
+        CHECK_TRUE(equal_bytes(parsed->payload(), payload));
     }
 
 #pragma GCC diagnostic push
@@ -124,7 +124,7 @@ namespace
             CHECK_EQUAL(255, header->hop_limit());
             CHECK_TRUE(header->source() == PEER);
             CHECK_TRUE(header->destination() == ipv6_address::all_nodes());
-            CHECK_TRUE(header->bytes() == byte_view(packet).first(44));
+            CHECK_TRUE(equal_bytes(header->bytes(), byte_view(packet).first(44)));
         }
     }
 
@@ -174,8 +174,8 @@ namespace
             CHECK_TRUE(packet.destination() == HOST);
             CHECK_EQUAL(protocol, packet.protocol());
             CHECK_EQUAL(FIXED, packet.header_length());
-            CHECK_TRUE(packet.bytes() == bytes.bytes());
-            CHECK_TRUE(packet.payload() == Data(9));
+            CHECK_TRUE(equal_bytes(packet.bytes(), bytes.bytes()));
+            CHECK_TRUE(equal_bytes(packet.payload(), Data(9)));
         }
     }
 
@@ -298,7 +298,7 @@ namespace
         CHECK_EQUAL(1448, middle->fragment()->offset_);
         CHECK_TRUE(middle->fragment()->more_);
         CHECK_EQUAL(UDP, middle->protocol());
-        CHECK_TRUE(middle->payload() == Data(16));
+        CHECK_TRUE(equal_bytes(middle->payload(), Data(16)));
         CHECK_EQUAL(FIXED, middle->next_header_offset());
 
         //  The reserved byte, and the two reserved bits beside "more", are ignored, as RFC 8200 4.5 says.
@@ -313,7 +313,7 @@ namespace
         CHECK_TRUE(parsed.has_value());
         CHECK_EQUAL(8, parsed->fragment()->offset_);
         CHECK_FALSE(parsed->fragment()->more_);
-        CHECK_TRUE(parsed->payload() == Data(3));
+        CHECK_TRUE(equal_bytes(parsed->payload(), Data(3)));
         CHECK_EQUAL(NEXT_HEADER, parsed->next_header_offset());
     }
 
@@ -374,7 +374,7 @@ namespace
 
         CHECK_TRUE(found.has_value());
         CHECK_EQUAL(ICMPV6, found->protocol_);
-        CHECK_TRUE(found->bytes_ == Data(8));
+        CHECK_TRUE(equal_bytes(found->bytes_, Data(8)));
         CHECK_FALSE(found->fragmented_);
 
         const ipv6_builder first = ToHost().fragment(0, true).payload(253, Data(8));
@@ -382,7 +382,7 @@ namespace
 
         CHECK_TRUE(in_first.has_value());
         CHECK_EQUAL(253, in_first->protocol_);
-        CHECK_TRUE(in_first->bytes_ == Data(8));
+        CHECK_TRUE(equal_bytes(in_first->bytes_, Data(8)));
         CHECK_TRUE(in_first->fragmented_);
     }
 

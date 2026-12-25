@@ -60,7 +60,7 @@ namespace
         {
             const uint8_t byte[] = {value};
 
-            CHECK_EQUAL(1U, region.put(i, byte_view(byte)));
+            CHECK_EQUAL(1U, region.copy_in(i, byte_view(byte)));
         }
     }
 

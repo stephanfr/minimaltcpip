@@ -460,7 +460,7 @@ namespace
             CHECK_EQUAL(static_cast<int>(ReplyKind::ICMP_ERROR), static_cast<int>(decided.reply_now()->kind()));
             CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, decided.reply_now()->error().type_);
             CHECK_EQUAL(icmp_message::CODE_PROTOCOL_UNREACHABLE, decided.reply_now()->error().code_);
-            CHECK_TRUE(decided.reply_now()->data() == datagram.bytes().first(ipv4_header::SIZE + 8));
+            CHECK_TRUE(equal_bytes(decided.reply_now()->data(), datagram.bytes().first(ipv4_header::SIZE + 8)));
         }
     }
 
@@ -491,7 +491,7 @@ namespace
         CHECK_EQUAL(icmp_message::ECHO_REPLY, decided.reply_now()->echo().type_);
         CHECK_EQUAL(0x1234, decided.reply_now()->echo().identifier_);
         CHECK_EQUAL(9, decided.reply_now()->echo().sequence_);
-        CHECK_TRUE(decided.reply_now()->data() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(decided.reply_now()->data(), byte_view(DATA)));
     }
 
     TEST(FrameClassifierIcmpTests, AnEchoRequestToABroadcastIsDropped)
@@ -668,14 +668,14 @@ namespace
         CheckCounts(decided.counts(), Counter::IP_RECEIVED, Counter::UDP_RECEIVED);
         CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), interface_set::only(BINDING)));
         CHECK_EQUAL(udp_port(9000), decided.parsed().udp_->source_port());
-        CHECK_TRUE(decided.parsed().udp_->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(decided.parsed().udp_->payload(), byte_view(DATA)));
         CHECK_FALSE(decided.reply_now().has_value());
 
         CHECK_TRUE(decided.reply_if_unclaimed().has_value());
         CHECK_EQUAL(static_cast<int>(ReplyKind::ICMP_ERROR), static_cast<int>(decided.reply_if_unclaimed()->kind()));
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, decided.reply_if_unclaimed()->error().type_);
         CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, decided.reply_if_unclaimed()->error().code_);
-        CHECK_TRUE(decided.reply_if_unclaimed()->data() == header->bytes().first(ipv4_header::SIZE + 8));
+        CHECK_TRUE(equal_bytes(decided.reply_if_unclaimed()->data(), header->bytes().first(ipv4_header::SIZE + 8)));
     }
 
     TEST(FrameClassifierUdpTests, TheKeyNamesTheInterfaceItArrivedOn)
@@ -754,7 +754,7 @@ namespace
         CHECK_EQUAL(500U, decided.parsed().tcp_->sequence().value());
         CHECK_EQUAL(9000U, decided.parsed().tcp_->acknowledgment().value());
         CHECK_EQUAL(4096, decided.parsed().tcp_->window());
-        CHECK_TRUE(decided.parsed().tcp_->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(decided.parsed().tcp_->payload(), byte_view(DATA)));
 
         const classify_context other{.binding_ = OTHER_BINDING, .hardware_ = HOST_MAC, .mtu_ = MTU, .configurations_ = Configurations()};
         const classification elsewhere = frame_classifier::classify_ipv4(other, TcpFrame(fields, {}, {.source_ = PEER, .destination_ = OTHER_HOST}), false);

@@ -144,7 +144,7 @@ namespace minimaltcpip
 
         void append(const byte_pieces &payload) noexcept
         {
-            bytes_.append(payload);
+            append_pieces(bytes_, payload);
         }
 
         //  Finishes the frame, or sends it to another address: the addresses, and zeros up to ETHERNET_MIN_FRAME.

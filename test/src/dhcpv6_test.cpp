@@ -206,8 +206,8 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Type::ADVERTISE), static_cast<int>(message.type_));
         CHECK_EQUAL(0x123456U, message.transaction_id_);
-        CHECK_TRUE(message.client_id_.view() == ClientDuid());
-        CHECK_TRUE(message.server_id_.view() == byte_view(ADVERTISE).subview(22, 14));
+        CHECK_TRUE(equal_bytes(message.client_id_.view(), ClientDuid()));
+        CHECK_TRUE(equal_bytes(message.server_id_.view(), byte_view(ADVERTISE).subview(22, 14)));
         CHECK_EQUAL(10, message.preference_);
         CHECK_EQUAL(static_cast<int>(Status::SUCCESS), static_cast<int>(message.status_));
 
@@ -236,7 +236,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Type::REPLY), static_cast<int>(message.type_));
         CHECK_EQUAL(0xABCDEFU, message.transaction_id_);
-        CHECK_TRUE(message.client_id_.view() == ClientDuid());
+        CHECK_TRUE(equal_bytes(message.client_id_.view(), ClientDuid()));
         CHECK_EQUAL(static_cast<int>(Status::SUCCESS), static_cast<int>(message.status_));
         CHECK_FALSE(message.ia_.has_value());
         CHECK_EQUAL(1U, message.dns_servers_.size());
@@ -371,7 +371,7 @@ namespace
                                         .ia_ = dhcpv6_message::identity_association{.iaid_ = 1}};
         const dhcpv6_message::message_buffer bytes = solicit.to_bytes();
 
-        CHECK_TRUE(bytes.view() == byte_view(SOLICIT));
+        CHECK_TRUE(equal_bytes(bytes.view(), byte_view(SOLICIT)));
     }
 
     TEST(Dhcpv6MessageTests, WhatAClientSendsReadsBackAsSent)
@@ -392,8 +392,8 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Type::REQUEST), static_cast<int>(read.type_));
         CHECK_EQUAL(0xFEDCBAU, read.transaction_id_);
-        CHECK_TRUE(read.client_id_.view() == request.client_id_.view());
-        CHECK_TRUE(read.server_id_.view() == request.server_id_.view());
+        CHECK_TRUE(equal_bytes(read.client_id_.view(), request.client_id_.view()));
+        CHECK_TRUE(equal_bytes(read.server_id_.view(), request.server_id_.view()));
         CHECK_EQUAL(1U, read.ia_->iaid_);
         CHECK_EQUAL(3600U, read.ia_->t1_seconds_);
         CHECK_EQUAL(5760U, read.ia_->t2_seconds_);
@@ -417,11 +417,11 @@ namespace
         const Options for_information = Options().option(ORO, Options().be16(DNS_SERVERS).be16(INFORMATION_REFRESH_TIME).be16(INF_MAX_RT));
         const Options for_an_address = Options().option(ORO, Options().be16(DNS_SERVERS).be16(SOL_MAX_RT));
 
-        CHECK_TRUE(Requested({.type_ = Type::INFORMATION_REQUEST}).view() == for_information.view());
+        CHECK_TRUE(equal_bytes(Requested({.type_ = Type::INFORMATION_REQUEST}).view(), for_information.view()));
 
         for (const Type type : {Type::SOLICIT, Type::REQUEST, Type::CONFIRM, Type::RENEW, Type::REBIND})
         {
-            CHECK_TRUE(Requested({.type_ = type}).view() == for_an_address.view());
+            CHECK_TRUE(equal_bytes(Requested({.type_ = type}).view(), for_an_address.view()));
         }
 
         CHECK_TRUE(Requested({.type_ = Type::RELEASE}).view().empty());
@@ -658,7 +658,7 @@ namespace
 
         CHECK_EQUAL(1U, sender.count_);
         CHECK_EQUAL(AsInt(Type::SOLICIT), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.client_id_.view() == byte_view(duid_ll));
+        CHECK_TRUE(equal_bytes(sender.last_.client_id_.view(), byte_view(duid_ll)));
         CHECK_EQUAL(0U, sender.last_.server_id_.length());
         CHECK_EQUAL(dhcpv6_client::IAID, sender.last_.ia_->iaid_);
         CHECK_FALSE(sender.last_.ia_->address_.has_value());
@@ -726,7 +726,7 @@ namespace
         CHECK(requested > at + milliseconds(1000));
         CHECK(requested <= at + milliseconds(1100));
         CHECK_EQUAL(AsInt(Type::REQUEST), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.server_id_.view() == OTHER_SERVER.view());
+        CHECK_TRUE(equal_bytes(sender.last_.server_id_.view(), OTHER_SERVER.view()));
         CHECK_TRUE(sender.last_.ia_->address_->ip_address_ == OTHER_LEASED);
         CHECK_EQUAL(0, sender.last_.elapsed_);
         CHECK_EQUAL(AsInt(State::REQUESTING), AsInt(client.state()));
@@ -880,7 +880,7 @@ namespace
         CHECK_EQUAL(AsInt(State::BOUND), AsInt(client.state()));
         CHECK_TRUE(client.has_lease());
         CHECK_TRUE(client.current_lease().ip_address_ == LEASED);
-        CHECK_TRUE(client.current_lease().server_.view() == SERVER.view());
+        CHECK_TRUE(equal_bytes(client.current_lease().server_.view(), SERVER.view()));
         CHECK_EQUAL(replied + seconds(3600), client.current_lease().renew_);
         CHECK_EQUAL(replied + seconds(5760), client.current_lease().rebind_);
         CHECK_EQUAL(replied + seconds(7200), client.current_lease().preferred_until_);
@@ -990,7 +990,7 @@ namespace
         CHECK_EQUAL(bound + seconds(3600), renewing);
         CHECK_EQUAL(AsInt(State::RENEWING), AsInt(client.state()));
         CHECK_EQUAL(AsInt(Type::RENEW), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.server_id_.view() == SERVER.view());
+        CHECK_TRUE(equal_bytes(sender.last_.server_id_.view(), SERVER.view()));
         CHECK_TRUE(sender.last_.ia_->address_->ip_address_ == LEASED);
         CHECK_EQUAL(0, sender.last_.elapsed_);
 
@@ -1012,7 +1012,7 @@ namespace
         reply.server_id_ = OTHER_SERVER;
         CHECK_EQUAL(AsInt(Event::RENEWED), AsInt(client.input(reply, rebinding, sender)));
         CHECK_EQUAL(AsInt(State::BOUND), AsInt(client.state()));
-        CHECK_TRUE(client.current_lease().server_.view() == OTHER_SERVER.view());
+        CHECK_TRUE(equal_bytes(client.current_lease().server_.view(), OTHER_SERVER.view()));
         CHECK_EQUAL(rebinding + seconds(3600), client.current_lease().renew_);
         CHECK_EQUAL(rebinding + seconds(10800), client.current_lease().valid_until_);
         CHECK_EQUAL(1U, client.counts().renewals_);
@@ -1124,7 +1124,7 @@ namespace
 
         NextSent();
         CHECK_EQUAL(AsInt(Type::REQUEST), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.server_id_.view() == SERVER.view());
+        CHECK_TRUE(equal_bytes(sender.last_.server_id_.view(), SERVER.view()));
         CHECK_TRUE(sender.last_.ia_->address_->ip_address_ == LEASED);
         CHECK_EQUAL(AsInt(Event::RENEWED), AsInt(client.input(Answer(Type::REPLY), renewing, sender)));
     }
@@ -1346,7 +1346,7 @@ namespace
 
         NextSent();
         CHECK_EQUAL(AsInt(Type::DECLINE), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.server_id_.view() == SERVER.view());
+        CHECK_TRUE(equal_bytes(sender.last_.server_id_.view(), SERVER.view()));
         CHECK_TRUE(sender.last_.ia_->address_->ip_address_ == LEASED);
 
         CHECK_EQUAL(AsInt(Event::NONE), AsInt(client.input(Failed(Type::REPLY, Status::SUCCESS), bound, sender)));
@@ -1446,7 +1446,7 @@ namespace
 
         CHECK_EQUAL(before + 2, sender.count_);
         CHECK_EQUAL(AsInt(Type::RELEASE), AsInt(sender.last_.type_));
-        CHECK_TRUE(sender.last_.server_id_.view() == SERVER.view());
+        CHECK_TRUE(equal_bytes(sender.last_.server_id_.view(), SERVER.view()));
         CHECK_TRUE(sender.last_.ia_->address_->ip_address_ == LEASED);
         CHECK_EQUAL(0, sender.last_.elapsed_);
         CHECK_EQUAL(AsInt(State::STOPPED), AsInt(client.state()));

@@ -34,10 +34,10 @@ namespace
         const byte_buffer<SMALL> expected = Bytes(first, length);
         byte_buffer<SMALL> held;
 
-        held.append(ring.pieces(0, SMALL));
+        append_pieces(held, ring.pieces(0, SMALL));
 
         CHECK_EQUAL(length, ring.length());
-        CHECK_TRUE(held.view() == expected.view());
+        CHECK_TRUE(equal_bytes(held.view(), expected.view()));
     }
 
 #pragma GCC diagnostic push
@@ -150,7 +150,7 @@ namespace
 
             byte_buffer<ODD> out;
 
-            out.append(ring.pieces(0, 1 + (round % 3)));
+            append_pieces(out, ring.pieces(0, 1 + (round % 3)));
 
             for (size_t i = 0; i < out.length(); i++)
             {

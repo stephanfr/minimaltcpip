@@ -62,7 +62,7 @@ namespace
             const stack_key::parse_result key = stack_key::from_bytes(byte_view(bytes, stack_key::LENGTH));
 
             CHECK_TRUE(key.has_value());
-            CHECK_TRUE(byte_view(key->bytes()) == byte_view(bytes, stack_key::LENGTH));
+            CHECK_TRUE(equal_bytes(byte_view(key->bytes()), byte_view(bytes, stack_key::LENGTH)));
         }
     }
 
@@ -82,7 +82,7 @@ namespace
                                          0xD2, 0x82, 0x64, 0x46, 0x07, 0x9F, 0xAA, 0x09, 0x14, 0xC2, 0xD7, 0x05, 0xD9, 0x8B, 0x02, 0xA2,
                                          0xB5, 0x12, 0x9C, 0xD1, 0xDE, 0x16, 0x4E, 0xB9, 0xCB, 0xD0, 0x83, 0xE8, 0xA2, 0x50, 0x3C, 0x4E};
 
-        CHECK_TRUE(byte_view(chacha20_block(input)) == byte_view(example));
+        CHECK_TRUE(equal_bytes(byte_view(chacha20_block(input)), byte_view(example)));
 
         //  A.1, test vector 1: all zeros.
 
@@ -91,7 +91,7 @@ namespace
                                        0xDA, 0x41, 0x59, 0x7C, 0x51, 0x57, 0x48, 0x8D, 0x77, 0x24, 0xE0, 0x3F, 0xB8, 0xD8, 0x4A, 0x37,
                                        0x6A, 0x43, 0xB8, 0xF4, 0x15, 0x18, 0xA1, 0x1C, 0xC3, 0x87, 0xB6, 0x69, 0xB2, 0xEE, 0x65, 0x86};
 
-        CHECK_TRUE(byte_view(chacha20_block(chacha20_input())) == byte_view(zeros));
+        CHECK_TRUE(equal_bytes(byte_view(chacha20_block(chacha20_input())), byte_view(zeros)));
     }
 
     //  Worked out by a separate implementation: the first 32 bytes of each block are the next key, and the rest the

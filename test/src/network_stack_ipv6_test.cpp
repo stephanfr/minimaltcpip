@@ -364,7 +364,7 @@ namespace
             CHECK_EQUAL(error.type_, message.type());
             CHECK_EQUAL(error.code_, message.code());
             CHECK_EQUAL(error.parameter_, sent.payload().be32(4));
-            CHECK_TRUE(message.payload() == offending);
+            CHECK_TRUE(equal_bytes(message.payload(), offending));
         }
 
         uint64_t Count(Counter which) const
@@ -1626,7 +1626,7 @@ namespace
             CHECK_EQUAL(icmpv6::ECHO_REPLY, reply.type());
             CHECK_EQUAL(7, reply.identifier());
             CHECK_EQUAL(1, reply.sequence());
-            CHECK_TRUE(reply.payload() == byte_view(DATA));
+            CHECK_TRUE(equal_bytes(reply.payload(), byte_view(DATA)));
         }
     }
 
@@ -1815,7 +1815,7 @@ namespace
         CHECK_TRUE(sent.destination() == PEER);
         CHECK_TRUE(datagram.source_port() == PORT);
         CHECK_TRUE(datagram.destination_port() == PEER_PORT);
-        CHECK_TRUE(datagram.payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(datagram.payload(), byte_view(DATA)));
 
         Receive(UdpDatagram(PEER_TO_HOST));
         check_only_completion(stack, socket.id(), Event::RECEIVED);
@@ -1825,7 +1825,7 @@ namespace
         CHECK_TRUE(received->source_.ip_address_ == PEER);
         CHECK_TRUE(received->source_.port_ == PEER_PORT);
         CHECK_TRUE(received->destination_ == HOST.ip_address_);
-        CHECK_TRUE(received->payload_.view() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(received->payload_.view(), byte_view(DATA)));
     }
 
     TEST(NetworkStackIpv6UdpTests, AReplyComesFromTheAddressThatWasAsked)
@@ -2589,7 +2589,7 @@ namespace
         const udp_socket::receive_result received = socket.receive();
 
         CHECK_TRUE(received.has_value());
-        CHECK_TRUE(received->payload_.view() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(received->payload_.view(), byte_view(DATA)));
         CHECK_EQUAL(1, Count(Counter::IP_REASSEMBLED));
     }
 
@@ -2679,7 +2679,7 @@ namespace
 
         CHECK_TRUE(answer.has_value());
         CHECK_TRUE(answer->source_.ip_address_ == there);
-        CHECK_TRUE(answer->payload_.view() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(answer->payload_.view(), byte_view(DATA)));
     }
 
     TEST(NetworkStackIpv6PairTests, HostsGivenOneAddressNeverBothUseIt)
@@ -2859,7 +2859,7 @@ namespace
         const DnsQueries retried = TakeQueries(nic);
 
         CHECK_EQUAL(1, retried.size());
-        CHECK_TRUE(retried[0].payload_.view() == queries[1].payload_.view());
+        CHECK_TRUE(equal_bytes(retried[0].payload_.view(), queries[1].payload_.view()));
 
         Reply(retried[0], Found(retried[0]));
         CheckLookup(LookupState::RESOLVED, name);
@@ -3082,7 +3082,7 @@ namespace
 
         const dhcpv6_message request = Last(Type::REQUEST);
 
-        CHECK_TRUE(request.server_id_.view() == byte_view(dhcpv6_server_builder::SERVER_DUID));
+        CHECK_TRUE(equal_bytes(request.server_id_.view(), byte_view(dhcpv6_server_builder::SERVER_DUID)));
         Forget();
         Answer(dhcpv6_server_builder(Type::REPLY, request).lease(LEASED).dns_servers({DNS_SERVER}));
 
@@ -3095,7 +3095,7 @@ namespace
         const ipv6_status status = Status();
 
         CHECK_TRUE(status.lease_.ip_address_ == LEASED);
-        CHECK_TRUE(status.lease_.server_.view() == byte_view(dhcpv6_server_builder::SERVER_DUID));
+        CHECK_TRUE(equal_bytes(status.lease_.server_.view(), byte_view(dhcpv6_server_builder::SERVER_DUID)));
         CHECK_EQUAL(test_clock() + seconds(3600), status.lease_.renew_);
         CHECK_EQUAL(1, Count(Counter::DHCPV6_LEASES));
         CheckState(State::LINK_LOCAL);
@@ -3355,7 +3355,7 @@ namespace
 
         CHECK_EQUAL(static_cast<int>(Type::RELEASE), static_cast<int>(release.type_));
         CHECK_TRUE(release.ia_->address_->ip_address_ == LEASED);
-        CHECK_TRUE(release.server_id_.view() == byte_view(dhcpv6_server_builder::SERVER_DUID));
+        CHECK_TRUE(equal_bytes(release.server_id_.view(), byte_view(dhcpv6_server_builder::SERVER_DUID)));
         CHECK_EQUAL(static_cast<int>(DhcpState::STOPPED), static_cast<int>(Status().dhcpv6_state_));
         CHECK_FALSE(Status().lease_.ip_address_ == LEASED);
     }

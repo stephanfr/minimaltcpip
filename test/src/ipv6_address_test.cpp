@@ -86,7 +86,7 @@ namespace
         const minstd::array<uint8_t, ipv6_address::LENGTH> wire = {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55};
         const minstd::array<uint16_t, ipv6_address::GROUPS> groups = {0x2001, 0xDB8, 0, 0, 0x211, 0x22FF, 0xFE33, 0x4455};
 
-        CHECK_TRUE(HOST.bytes() == byte_view(wire));
+        CHECK_TRUE(equal_bytes(HOST.bytes(), byte_view(wire)));
         CHECK_TRUE(ipv6_address(byte_view(wire)) == HOST);
 
         for (size_t i = 0; i < ipv6_address::LENGTH; i++)

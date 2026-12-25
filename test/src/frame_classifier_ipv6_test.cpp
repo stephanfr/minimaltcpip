@@ -97,7 +97,7 @@ namespace
         CHECK_EQUAL(type, reply->error().type_);
         CHECK_EQUAL(code, reply->error().code_);
         CHECK_EQUAL(parameter, reply->error().parameter_);
-        CHECK_TRUE(reply->data() == quote);
+        CHECK_TRUE(equal_bytes(reply->data(), quote));
     }
 
     ethernet_frame FrameOf(const ipv6_builder &packet, const mac_address &destination = HOST_MAC)
@@ -306,7 +306,7 @@ namespace
         CHECK_TRUE(decided.key() == dispatch_key::for_udp(udp_port(5000), interface_set::only(BINDING)));
         CHECK_TRUE(decided.parsed().ip_->source() == PEER);
         CHECK_TRUE(decided.parsed().ip_->destination() == HOST);
-        CHECK_TRUE(decided.parsed().udp_->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(decided.parsed().udp_->payload(), byte_view(DATA)));
         CheckError(decided.reply_if_unclaimed(), icmpv6::DESTINATION_UNREACHABLE, icmpv6::CODE_PORT_UNREACHABLE, 0, datagram.bytes());
     }
 
@@ -406,7 +406,7 @@ namespace
 
         CheckDisposition(disposition::DISPATCH, decided);
         CheckCounts(decided.counts(), Counter::UDP_RECEIVED);
-        CHECK_TRUE(decided.parsed().udp_->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(decided.parsed().udp_->payload(), byte_view(DATA)));
     }
 
     TEST(FrameClassifierIcmpv6Tests, AnEchoRequestIsAnsweredWithAllItsData)
@@ -424,7 +424,7 @@ namespace
         CHECK_EQUAL(icmpv6::ECHO_REPLY, reply.echo().type_);
         CHECK_EQUAL(0x1234, reply.echo().identifier_);
         CHECK_EQUAL(9, reply.echo().sequence_);
-        CHECK_TRUE(reply.data() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(reply.data(), byte_view(DATA)));
     }
 
     TEST(FrameClassifierIcmpv6Tests, AnEchoRequestToAGroupOrTooLongToAnswerIsNot)

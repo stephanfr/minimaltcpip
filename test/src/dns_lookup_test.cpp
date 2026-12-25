@@ -145,7 +145,7 @@ namespace
 
         const dns_query::bytes_type query = dns_query{ID, Name(), ip_family::IPV4}.to_bytes();
 
-        CHECK_TRUE(sender.datagrams_[0].payload_.view() == query.view());
+        CHECK_TRUE(equal_bytes(sender.datagrams_[0].payload_.view(), query.view()));
         CHECK_EQUAL(1, lookup.status().queries_);
         CHECK_EQUAL(START + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
     }
@@ -162,7 +162,7 @@ namespace
             CHECK_EQUAL(query, lookup.status().queries_);
             CHECK_EQUAL(query, sender.datagrams_sent_);
             CHECK_EQUAL(due + dns_lookup::RETRY_INTERVAL, lookup.next_deadline());
-            CHECK_TRUE(sender.datagrams_[query - 1].payload_.view() == sender.datagrams_[0].payload_.view());
+            CHECK_TRUE(equal_bytes(sender.datagrams_[query - 1].payload_.view(), sender.datagrams_[0].payload_.view()));
         }
 
         check_step(lookup.on_deadline(lookup.next_deadline() - 1ms, sender), delivery::ACCEPTED, minstd::nullopt);
@@ -362,7 +362,7 @@ namespace
         {
             const dns_query::bytes_type query = dns_query(id, Name(), family).to_bytes();
 
-            CHECK_TRUE(sender.datagrams_[index].payload_.view() == query.view());
+            CHECK_TRUE(equal_bytes(sender.datagrams_[index].payload_.view(), query.view()));
         }
     };
 #pragma GCC diagnostic pop

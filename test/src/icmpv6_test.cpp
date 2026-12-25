@@ -103,7 +103,7 @@ namespace
     {
         const ip_datagram datagram = icmpv6_echo_datagram_for(TO_PEER, {.type_ = icmpv6::ECHO_REQUEST, .identifier_ = 0x5E01, .sequence_ = 7}, byte_view(HELLO));
 
-        CHECK_TRUE(datagram.bytes() == byte_view(ECHO_HELLO));
+        CHECK_TRUE(equal_bytes(datagram.bytes(), byte_view(ECHO_HELLO)));
 
         const icmp_message::parse_result message = icmp_message::parse(PacketIn(byte_view(ECHO_HELLO)));
 
@@ -113,7 +113,7 @@ namespace
         CHECK_EQUAL(0, message->code());
         CHECK_EQUAL(0x5E01, message->identifier());
         CHECK_EQUAL(7, message->sequence());
-        CHECK_TRUE(message->payload() == byte_view(HELLO));
+        CHECK_TRUE(equal_bytes(message->payload(), byte_view(HELLO)));
     }
 
     TEST(Icmpv6Tests, AnErrorCarriesItsParameterAndAsMuchOfThePacketAsFits)
@@ -121,7 +121,7 @@ namespace
         const minstd::array<uint8_t, 4> start = {0x60, 0, 0, 0};
         const ip_datagram too_big = icmpv6_error_datagram_for(TO_PEER, {.type_ = icmpv6::PACKET_TOO_BIG, .code_ = 0, .parameter_ = 1400}, byte_view(start));
 
-        CHECK_TRUE(too_big.bytes().subview(FIXED) == byte_view(TOO_BIG_1400));
+        CHECK_TRUE(equal_bytes(too_big.bytes().subview(FIXED), byte_view(TOO_BIG_1400)));
         CHECK_EQUAL(1400, MessageIn(too_big)->next_hop_mtu());
 
         const ip_datagram jumbo = icmpv6_error_datagram_for(TO_PEER, {.type_ = icmpv6::PACKET_TOO_BIG, .code_ = 0, .parameter_ = 0x12345678}, byte_view(start));
@@ -150,7 +150,7 @@ namespace
         CHECK_TRUE(MessageIn(error).has_value());
         CHECK_EQUAL(icmpv6::DESTINATION_UNREACHABLE, MessageIn(error)->type());
         CHECK_EQUAL(icmpv6::CODE_PORT_UNREACHABLE, MessageIn(error)->code());
-        CHECK_TRUE(MessageIn(error)->payload() == longest.bytes().first(1232));
+        CHECK_TRUE(equal_bytes(MessageIn(error)->payload(), longest.bytes().first(1232)));
     }
 
     //  The checksum covers the addresses, so a message that reached another host by mistake is refused.

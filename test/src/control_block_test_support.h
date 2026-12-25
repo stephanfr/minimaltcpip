@@ -55,7 +55,7 @@ namespace minimaltcpip
             sent.source_port_ = source_port;
             sent.destination_ = destination;
             sent.payload_.clear();
-            sent.payload_.append(payload);
+            append_pieces(sent.payload_, payload);
 
             return result();
         }
@@ -82,7 +82,7 @@ namespace minimaltcpip
             sent.addresses_ = addresses;
             sent.fields_ = fields;
             sent.payload_.clear();
-            sent.payload_.append(payload);
+            append_pieces(sent.payload_, payload);
 
             return result();
         }

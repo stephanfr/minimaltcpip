@@ -94,7 +94,7 @@ namespace
 
         const ip_datagram datagram = report.to_datagram(LINK_LOCAL);
 
-        CHECK_TRUE(datagram.bytes() == byte_view(REPORT));
+        CHECK_TRUE(equal_bytes(datagram.bytes(), byte_view(REPORT)));
     }
 
     TEST(MldReportTests, HoldsItsMostRecordsOnAnyLinkAndNoMore)
@@ -137,8 +137,8 @@ namespace
         const ip_datagram listening = mld_version_1_datagram_for({.source_ = LINK_LOCAL, .group_ = GROUP, .listening_ = true});
         const ip_datagram done = mld_version_1_datagram_for({.source_ = LINK_LOCAL, .group_ = GROUP, .listening_ = false});
 
-        CHECK_TRUE(listening.bytes() == byte_view(VERSION_1_REPORT));
-        CHECK_TRUE(done.bytes() == byte_view(VERSION_1_DONE));
+        CHECK_TRUE(equal_bytes(listening.bytes(), byte_view(VERSION_1_REPORT)));
+        CHECK_TRUE(equal_bytes(done.bytes(), byte_view(VERSION_1_DONE)));
     }
 
     TEST(MldQueryTests, ReadsAsAnotherRouterBuildsIt)

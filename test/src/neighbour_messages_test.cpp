@@ -152,7 +152,7 @@ namespace
         const ip_datagram datagram = neighbour_solicitation_datagram_for(
             {.source_ = UNSPECIFIED, .target_ = HOST, .source_hardware_ = minstd::nullopt, .nonce_ = 0x010203040506ULL}, HOST.solicited_node());
 
-        CHECK_TRUE(datagram.bytes() == byte_view(ADDRESS_CHECK));
+        CHECK_TRUE(equal_bytes(datagram.bytes(), byte_view(ADDRESS_CHECK)));
 
         const neighbour_message message = read_neighbour_message(byte_view(ADDRESS_CHECK)).value();
         const neighbour_solicitation asked = message.solicitation().value();
@@ -172,7 +172,7 @@ namespace
 
         const ip_datagram expected = Message(icmpv6::NEIGHBOUR_SOLICITATION, PEER_TO_HOST, WithOption(Bytes(HOST), 1, ROUTER_MAC));
 
-        CHECK_TRUE(datagram.bytes() == expected.bytes());
+        CHECK_TRUE(equal_bytes(datagram.bytes(), expected.bytes()));
         CHECK_TRUE(asked.source_ == PEER);
         CHECK_TRUE(asked.source_hardware_ == ROUTER_MAC);
         CHECK_FALSE(asked.nonce_.has_value());
@@ -183,7 +183,7 @@ namespace
         const ip_datagram datagram = neighbour_advertisement_datagram_for(
             {.source_ = HOST, .target_ = HOST, .target_hardware_ = HOST_MAC, .solicited_ = true, .override_ = true}, PEER);
 
-        CHECK_TRUE(datagram.bytes() == byte_view(ANSWER));
+        CHECK_TRUE(equal_bytes(datagram.bytes(), byte_view(ANSWER)));
 
         const neighbour_message message = read_neighbour_message(byte_view(ANSWER)).value();
         const neighbour_advertisement told = message.advertisement().value();
@@ -225,7 +225,7 @@ namespace
         const ip_datagram datagram = router_solicitation_datagram_for({.source_ = HOST_LINK_LOCAL, .source_hardware_ = HOST_MAC});
         const ip_datagram unaddressed = router_solicitation_datagram_for({.source_ = UNSPECIFIED, .source_hardware_ = minstd::nullopt});
 
-        CHECK_TRUE(datagram.bytes() == byte_view(ROUTERS_ASKED_FOR));
+        CHECK_TRUE(equal_bytes(datagram.bytes(), byte_view(ROUTERS_ASKED_FOR)));
         CHECK_EQUAL(48U, unaddressed.length());
         CHECK_PARSE_ERROR(Code::OTHER_TYPE, read_neighbour_message(byte_view(ROUTERS_ASKED_FOR)));
     }
@@ -473,7 +473,7 @@ namespace
                                       .dns_servers({first_server, second_server}, 600s)
                                       .datagram();
 
-        CHECK_TRUE(built.bytes() == byte_view(ROUTER_ADVERTISED));
+        CHECK_TRUE(equal_bytes(built.bytes(), byte_view(ROUTER_ADVERTISED)));
     }
 
     TEST(RouterAdvertisementTests, SaysNothingOfWhatItLeavesOut)

@@ -144,7 +144,7 @@ namespace minimaltcpip
             already_held += is_held(held, block) ? 1 : 0;
         }
 
-        const bool is_repeat = (already_held == blocks) && (held.bytes_.view().subview(HEADER_ROOM + offset, data.length()) == data);
+        const bool is_repeat = (already_held == blocks) && equal_bytes(held.bytes_.view().subview(HEADER_ROOM + offset, data.length()), data);
 
         if (contradicts_the_end || ((already_held != 0) && !is_repeat))
         {

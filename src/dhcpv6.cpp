@@ -778,7 +778,7 @@ namespace minimaltcpip
     {
         const dhcpv6_message::duid own = own_duid();
 
-        return (sent_ > 0) && (message.transaction_id_ == transaction_id_) && (message.client_id_.view() == own.view()) && (message.server_id_.length() > 0);
+        return (sent_ > 0) && (message.transaction_id_ == transaction_id_) && equal_bytes(message.client_id_.view(), own.view()) && (message.server_id_.length() > 0);
     }
 
     minstd::optional<dhcpv6_message::leased_address> dhcpv6_client::usable_address(const dhcpv6_message &message) noexcept

@@ -3003,7 +3003,7 @@ namespace
         CHECK_TRUE(message.has_value());
         CHECK_EQUAL(icmp_message::ECHO_REPLY, message->type());
         CHECK_EQUAL(9, message->sequence());
-        CHECK_TRUE(message->payload() == byte_view(data));
+        CHECK_TRUE(equal_bytes(message->payload(), byte_view(data)));
     }
 
     TEST(NetworkStackTests, AFragmentedDatagramReachesItsSocket)
@@ -3019,7 +3019,7 @@ namespace
         const udp_socket::receive_result received = socket.receive();
 
         CHECK_TRUE(received.has_value());
-        CHECK_TRUE(received->payload_.view() == datagram.bytes().subview(ipv4_header::SIZE + udp_datagram::HEADER_SIZE));
+        CHECK_TRUE(equal_bytes(received->payload_.view(), datagram.bytes().subview(ipv4_header::SIZE + udp_datagram::HEADER_SIZE)));
         CHECK_EQUAL(udp_port(9000), received->source_.port_);
     }
 
@@ -3120,7 +3120,7 @@ namespace
         CHECK_TRUE(message.has_value());
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, message->type());
         CHECK_EQUAL(icmp_message::CODE_PORT_UNREACHABLE, message->code());
-        CHECK_TRUE(message->payload() == datagram.bytes().first(ipv4_header::SIZE + 8));
+        CHECK_TRUE(equal_bytes(message->payload(), datagram.bytes().first(ipv4_header::SIZE + 8)));
 
         const icmp_quote::parse_result quote = icmp_quote::parse(*message);
 
@@ -3249,7 +3249,7 @@ namespace
             CHECK_EQUAL(1001U, segment->acknowledgment().value());
             CHECK_TRUE(segment->control() == fields.control_);
             CHECK_EQUAL(16384, segment->window());
-            CHECK_TRUE(segment->payload() == byte_view(data));
+            CHECK_TRUE(equal_bytes(segment->payload(), byte_view(data)));
         }
 
         //  A connection's RST is one the stack sent.

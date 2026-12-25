@@ -73,8 +73,8 @@ namespace
         CHECK_TRUE((packet.endpoints() == ip_endpoints{.source_ = PEER, .destination_ = HOST}));
         CHECK_EQUAL(ipv4_header::PROTOCOL_UDP, packet.protocol());
         CHECK_EQUAL(ipv4_header::SIZE + OPTIONS, packet.header_length());
-        CHECK_TRUE(packet.bytes() == bytes.view().first(bytes.view().length() - 4));
-        CHECK_TRUE(packet.payload() == bytes.view().subview(ipv4_header::SIZE + OPTIONS, udp_datagram::HEADER_SIZE));
+        CHECK_TRUE(equal_bytes(packet.bytes(), bytes.view().first(bytes.view().length() - 4)));
+        CHECK_TRUE(equal_bytes(packet.payload(), bytes.view().subview(ipv4_header::SIZE + OPTIONS, udp_datagram::HEADER_SIZE)));
     }
 
     TEST(IpPacketTests, ATransportIsReadFromItsPayload)

@@ -93,7 +93,7 @@ namespace
                 const size_t offset = random.Next() % 3;
                 byte_buffer<MOST> peeked;
 
-                peeked.append(ring_.pieces(offset, 1 + (random.Next() % MOST)));
+                append_pieces(peeked, ring_.pieces(offset, 1 + (random.Next() % MOST)));
 
                 for (size_t i = 0; i < peeked.length(); i++)
                 {
@@ -172,7 +172,7 @@ namespace
             {
                 byte_buffer<MOST> taken;
 
-                taken.append(ring.pieces(0, MOST));
+                append_pieces(taken, ring.pieces(0, MOST));
 
                 for (size_t i = 0; i < taken.length(); i++)
                 {

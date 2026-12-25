@@ -47,12 +47,12 @@ namespace
     {
         byte_buffer<tcp_segment::MAX_PAYLOAD> copied;
 
-        copied.append(buffer.payload(offset, length));
+        append_pieces(copied, buffer.payload(offset, length));
 
         const byte_buffer<tcp_segment::MAX_PAYLOAD> expected = Stream<tcp_segment::MAX_PAYLOAD>(position, expected_length);
 
         CHECK_EQUAL(expected_length, copied.length());
-        CHECK_TRUE(copied.view() == expected.view());
+        CHECK_TRUE(equal_bytes(copied.view(), expected.view()));
     }
 
     //  One read, or two where the ring wraps.  Returns how much is still being read: what the last one gave.
@@ -75,7 +75,7 @@ namespace
         const byte_buffer<network_stack_limits::MAX_TCP_READ> expected = Stream<network_stack_limits::MAX_TCP_READ>(position, expected_length);
 
         CHECK_EQUAL(expected_length, bytes.length());
-        CHECK_TRUE(bytes.view() == expected.view());
+        CHECK_TRUE(equal_bytes(bytes.view(), expected.view()));
 
         return last.length();
     }
@@ -244,7 +244,7 @@ namespace
         CHECK_EQUAL(0U, buffer.length());
         CHECK_EQUAL(SMALL - 10, buffer.write(second.view()));
         CHECK_EQUAL(0U, buffer.window());
-        CHECK_TRUE(held == first.view());
+        CHECK_TRUE(equal_bytes(held, first.view()));
 
         CheckRead(buffer, 10, SMALL - 10);
         CHECK_EQUAL(10U, buffer.window());

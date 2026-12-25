@@ -2083,14 +2083,14 @@ namespace
 
         handled.clear();
         ReadmeReceive(echo);
-        CHECK_TRUE(handled.view() == request.view());
+        CHECK_TRUE(equal_bytes(handled.view(), request.view()));
         CHECK_EQUAL(3000U, ReadmeSend(echo, handled.view(), 0));
         CHECK_TRUE(at(now, echo).shutdown().has_value());
         Exchange();
 
         handled.clear();
         ReadmeReceive(connection);
-        CHECK_TRUE(handled.view() == request.view());
+        CHECK_TRUE(equal_bytes(handled.view(), request.view()));
         CHECK_EQUAL(static_cast<int>(Code::END), static_cast<int>(connection.receive().result_code()));
 
         ReadmeClose(connection, now);
@@ -2137,7 +2137,7 @@ namespace
         Exchange();
         ReadmeReceive(connection.server_);
         CHECK_TRUE(sendable > 0);
-        CHECK_TRUE(handled.view() == data.view());
+        CHECK_TRUE(equal_bytes(handled.view(), data.view()));
     }
 
     TEST_EACH_FAMILY(TcpStackTests, TheReadmesErrorExampleWarnsOfAnIcmpError)

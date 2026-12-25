@@ -424,7 +424,7 @@ namespace
         CHECK_TRUE(answered.has_value());
         CHECK_TRUE(answered->source_.ip_address_ == ETH0_ADDRESS);
         CHECK_EQUAL(5000, answered->source_.port_.value());
-        CHECK_TRUE(answered->payload_.view() == byte_view(reply));
+        CHECK_TRUE(equal_bytes(answered->payload_.view(), byte_view(reply)));
     }
 
     void ReadmeEcho(network_stack &stack, const ip_address &host, readme_network &network)
@@ -587,7 +587,7 @@ namespace
         CHECK_TRUE(called.source_.has_value());
         CHECK_TRUE(called.source_->ip_address_ == GATEWAY);
         CHECK_EQUAL(ECHO_PORT.value(), called.source_->port_.value());
-        CHECK_TRUE(called.handled_.view() == byte_view(request));
+        CHECK_TRUE(equal_bytes(called.handled_.view(), byte_view(request)));
         CHECK_EQUAL(1, called.warnings_);
         CHECK_TRUE(*called.reporter_ == GATEWAY);
         CHECK_EQUAL(icmp_message::DESTINATION_UNREACHABLE, called.type_);

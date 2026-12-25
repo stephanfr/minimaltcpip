@@ -133,7 +133,7 @@ namespace
         CHECK_EQUAL(65535, segment->window());
         CHECK_EQUAL(3, segment->urgent_pointer());
         CHECK_FALSE(segment->mss().has_value());
-        CHECK_TRUE(segment->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(segment->payload(), byte_view(DATA)));
     }
 
     TEST(TcpSegmentTests, TheHeaderIsLaidOutAsRfc9293Says)
@@ -204,7 +204,7 @@ namespace
 
         CHECK_EQUAL(ipv4_header::SIZE + tcp_segment::HEADER_SIZE + 4 + DATA.size(), syn.length());
         CHECK_EQUAL(1460, *Parse(syn)->mss());
-        CHECK_TRUE(Parse(syn)->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(Parse(syn)->payload(), byte_view(DATA)));
 
         CHECK_EQUAL(ipv4_header::SIZE + tcp_segment::HEADER_SIZE + DATA.size(), ack.length());
         CHECK_FALSE(Parse(ack)->mss().has_value());
@@ -218,11 +218,11 @@ namespace
         const uint8_t expected[] = {2, 4, 0x05, 0xB4, 1, 1, 4, 2, 1, 3, 3, 3};
         const tcp_segment::parse_result parsed = Parse(datagram);
 
-        CHECK_TRUE(options == byte_view(expected));
+        CHECK_TRUE(equal_bytes(options, byte_view(expected)));
         CHECK_EQUAL(tcp_segment::HEADER_SIZE + sizeof(expected), syn.header_length());
         CHECK_EQUAL(3, *parsed->window_shift());
         CHECK_TRUE(parsed->sack_permitted());
-        CHECK_TRUE(parsed->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(parsed->payload(), byte_view(DATA)));
 
         tcp_segment_fields ack = syn;
 
@@ -255,7 +255,7 @@ namespace
                 CHECK_EQUAL(0xFFFFFF00U + 100 * i + 50, sack[i].end_.value());
             }
 
-            CHECK_TRUE(Parse(datagram)->payload() == byte_view(DATA));
+            CHECK_TRUE(equal_bytes(Parse(datagram)->payload(), byte_view(DATA)));
             if (fields.sack_.size() < tcp_sack_blocks::capacity())
             {
                 fields.sack_.push_back({.begin_ = tcp_sequence(0xFFFFFF00U + 100 * blocks), .end_ = tcp_sequence(0xFFFFFF00U + 100 * blocks + 50)});
@@ -286,7 +286,7 @@ namespace
         const tcp_segment::parse_result segment = tcp_segment::parse(ipv4_header::parse(frame).value());
 
         CHECK_TRUE(segment.has_value());
-        CHECK_TRUE(segment->payload() == byte_view(DATA));
+        CHECK_TRUE(equal_bytes(segment->payload(), byte_view(DATA)));
     }
 
     TEST(TcpSegmentTests, OptionsAreReadAtAnyOffsetAndUnknownOnesSkipped)
@@ -392,7 +392,7 @@ namespace
         {
             const ip_datagram pieced = tcp_segment_for(PEER_TO_HOST, 1, fields, byte_pieces(data.first(split), data.subview(split)));
 
-            CHECK_TRUE(pieced.bytes() == whole.bytes());
+            CHECK_TRUE(equal_bytes(pieced.bytes(), whole.bytes()));
         }
     }
 } // namespace

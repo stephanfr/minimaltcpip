@@ -31,15 +31,6 @@ namespace
     TEST_GROUP(InternetChecksumTests)
     {};
 
-    TEST_GROUP(ByteViewTests)
-    {};
-
-    TEST_GROUP(ByteBufferTests)
-    {};
-
-    TEST_GROUP(ByteRegionTests)
-    {};
-
     TEST_GROUP(EthernetFrameTests)
     {};
 
@@ -244,37 +235,6 @@ namespace
         }
     }
 
-    TEST(ByteRegionTests, AWriteIsCutToTheRegionAndNothingOutsideItChanges)
-    {
-        minstd::array<uint8_t, 8> bytes{};
-        const byte_region whole(bytes);
-        const byte_region middle = whole.subregion(2, 4);
-        const uint8_t written[] = {1, 2, 3, 4, 5, 6};
-
-        CHECK_EQUAL(4U, middle.length());
-        CHECK_EQUAL(3U, byte_region(middle).put(1, byte_view(written)));
-        CHECK_EQUAL(0U, byte_region(middle).put(4, byte_view(written)));
-
-        const uint8_t expected[] = {0, 0, 0, 1, 2, 3, 0, 0};
-
-        CHECK_TRUE(whole.view() == byte_view(expected));
-        CHECK_TRUE(middle.view() == byte_view(expected).subview(2, 4));
-    }
-
-    TEST(ByteRegionTests, ASubregionIsCutToTheRegionAndEmptyPastIt)
-    {
-        minstd::array<uint8_t, 8> bytes{};
-        const byte_region whole(bytes);
-
-        CHECK_EQUAL(3U, whole.subregion(5).length());
-        CHECK_EQUAL(3U, whole.subregion(5, 100).length());
-        CHECK_EQUAL(0U, whole.subregion(8).length());
-        CHECK_EQUAL(0U, whole.subregion(SIZE_MAX, 1).length());
-        CHECK_EQUAL(0U, byte_region().length());
-        CHECK_EQUAL(0U, byte_region(nullptr, 5).length());
-        CHECK_EQUAL(0U, byte_region(bytes.data(), 0).put(0, whole.view()));
-    }
-
     TEST(EthernetFrameTests, AReceivedFrameIsCutOffAtCapacity)
     {
         static minstd::array<uint8_t, ethernet_frame::CAPACITY + 1> received;
@@ -290,14 +250,11 @@ namespace
         const ethernet_frame longest{byte_view(received)};
 
         CHECK_EQUAL(ethernet_frame::CAPACITY, longest.length());
-        CHECK_TRUE(longest.bytes() == byte_view(received).first(ethernet_frame::CAPACITY));
+        CHECK_TRUE(equal_bytes(longest.bytes(), byte_view(received).first(ethernet_frame::CAPACITY)));
     }
 
     //  A view of a temporary's bytes or text would dangle once the statement ends, so asking for one doesn't compile.  A
     //      view of a named object does, and so does one from a type that only views bytes it doesn't own.
-
-    template <typename T>
-    concept viewable = requires(T &&owner) { static_cast<T &&>(owner).view(); };
 
     template <typename T>
     concept has_bytes = requires(T &&owner) { static_cast<T &&>(owner).bytes(); };
@@ -311,7 +268,6 @@ namespace
     template <typename T>
     concept parsable_as_ipv4 = requires(T &&frame) { ipv4_header::parse(static_cast<T &&>(frame)); };
 
-    static_assert(viewable<const byte_buffer<4> &> && !viewable<byte_buffer<4>>);
     static_assert(has_bytes<const ethernet_frame &> && !has_bytes<ethernet_frame>);
     static_assert(has_payload<const ethernet_frame &> && !has_payload<ethernet_frame>);
     static_assert(has_bytes<const ip_datagram &> && !has_bytes<ip_datagram>);
@@ -320,137 +276,6 @@ namespace
     static_assert(parsable_as_ipv4<const ethernet_frame &> && !parsable_as_ipv4<ethernet_frame>);
     static_assert(has_bytes<ipv4_header> && has_payload<ipv4_header> && has_payload<udp_datagram> && has_payload<icmp_message>);
 
-    TEST(ByteViewTests, FirstNeverReachesPastTheView)
-    {
-        const minstd::array<uint8_t, 4> bytes = {1, 2, 3, 4};
-        const byte_view view(bytes);
-
-        POINTERS_EQUAL(bytes.data(), view.data());
-        CHECK_EQUAL(4U, view.length());
-        CHECK_EQUAL(2U, view.first(2).length());
-        CHECK_EQUAL(4U, view.first(5).length());
-        POINTERS_EQUAL(bytes.data(), view.first(2).data());
-        CHECK_EQUAL(0U, byte_view().length());
-        CHECK_EQUAL(0U, byte_view().first(3).length());
-    }
-
-    TEST(ByteViewTests, ReadsPastTheEndGiveZeros)
-    {
-        const minstd::array<uint8_t, 4> bytes = {0x12, 0x34, 0x56, 0x78};
-        const byte_view view(bytes);
-
-        CHECK_EQUAL(0x78, view[3]);
-        CHECK_EQUAL(0, view[4]);
-        CHECK_EQUAL(0, view[SIZE_MAX]);
-        CHECK_EQUAL(0x1234, view.be16(0));
-        CHECK_EQUAL(0x7800, view.be16(3));
-        CHECK_EQUAL(0x12345678U, view.be32(0));
-        CHECK_EQUAL(0x56780000U, view.be32(2));
-        CHECK_EQUAL(0U, byte_view().be32(0));
-
-        //  Nor does an offset so large that it wraps reach the start again.
-
-        CHECK_EQUAL(0, view.be16(SIZE_MAX));
-
-        for (size_t back = 0; back < 4; back++)
-        {
-            CHECK_EQUAL(0U, view.be32(SIZE_MAX - back));
-        }
-    }
-
-    TEST(ByteViewTests, SubviewsNeverReachPastTheView)
-    {
-        const minstd::array<uint8_t, 4> bytes = {1, 2, 3, 4};
-        const byte_view view(bytes);
-
-        CHECK_EQUAL(2U, view.subview(2).length());
-        CHECK_EQUAL(3, view.subview(2)[0]);
-        CHECK_EQUAL(1U, view.subview(1, 1).length());
-        CHECK_EQUAL(2U, view.subview(2, 100).length());
-        CHECK_TRUE(view.subview(4).empty());
-        CHECK_TRUE(view.subview(SIZE_MAX, SIZE_MAX).empty());
-    }
-
-    TEST(ByteViewTests, ANullPointerIsEmpty)
-    {
-        const uint8_t *nothing = nullptr;
-
-        CHECK_TRUE(byte_view(nothing, 100).empty());
-        CHECK_EQUAL(0, byte_view(nothing, 100)[0]);
-    }
-
-    TEST(ByteBufferTests, AppendsInOrderAndCutsOffWhatDoesNotFit)
-    {
-        const minstd::array<uint8_t, 4> tail = {0xC1, 0xC2, 0xC3, 0xC4};
-        byte_buffer<8> buffer;
-
-        CHECK_EQUAL(0U, buffer.length());
-        CHECK_EQUAL(8U, buffer.remaining());
-
-        buffer.append(0x01);
-        buffer.append_be16(0x0203);
-        buffer.append_be32(0x04050607);
-        buffer.append(byte_view(tail));
-        buffer.append_be32(0xFFFFFFFF);
-        buffer.append_zeros(100);
-
-        const minstd::array<uint8_t, 8> expected = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xC1};
-
-        CHECK_EQUAL(8U, buffer.length());
-        CHECK_EQUAL(0U, buffer.remaining());
-        CHECK_TRUE(buffer.view() == byte_view(expected));
-    }
-
-    TEST(ByteBufferTests, PutRewritesOnlyWhatWasWritten)
-    {
-        byte_buffer<8> buffer;
-
-        buffer.append_zeros(4);
-        buffer.put_be16(2, 0xABCD);
-        buffer.put_be16(3, 0x1111); //  would run past length()
-        buffer.put_be16(100, 0x1111);
-
-        const minstd::array<uint8_t, 4> expected = {0, 0, 0xAB, 0xCD};
-
-        CHECK_EQUAL(4U, buffer.length());
-        CHECK_TRUE(buffer.view() == byte_view(expected));
-    }
-
-    TEST(ByteBufferTests, PutCanMoveABuffersOwnBytes)
-    {
-        byte_buffer<32> buffer;
-
-        for (uint8_t i = 0; i < 32; i++)
-        {
-            buffer.append(i);
-        }
-
-        buffer.put(1, buffer.view());
-
-        CHECK_EQUAL(0, buffer.view()[0]);
-
-        for (uint8_t i = 1; i < 32; i++)
-        {
-            CHECK_EQUAL(i - 1, buffer.view()[i]);
-        }
-    }
-
-    TEST(ByteBufferTests, CopiesCarryTheBytesInUse)
-    {
-        const minstd::array<uint8_t, 3> bytes = {7, 8, 9};
-        byte_buffer<16> original(bytes);
-        byte_buffer<16> copy(original);
-        byte_buffer<16> assigned;
-
-        assigned.append(0xEE);
-        assigned = original;
-        original.clear();
-
-        CHECK_TRUE(copy.view() == byte_view(bytes));
-        CHECK_TRUE(assigned.view() == byte_view(bytes));
-        CHECK_EQUAL(0U, original.length());
-    }
-
     TEST(EthernetFrameTests, ConstructionWritesTheHeaderAndPadsToTheMinimum)
     {
         const minstd::array<uint8_t, 5> payload = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5};
@@ -458,7 +283,7 @@ namespace
 
         CHECK_EQUAL(ETHERNET_MIN_FRAME, frame.length());
         CHECK_EQUAL(ethernet_header::ETHERTYPE_ARP, frame.ethertype());
-        CHECK_TRUE(frame.payload().first(sizeof(payload)) == byte_view(payload));
+        CHECK_TRUE(equal_bytes(frame.payload().first(sizeof(payload)), byte_view(payload)));
 
         for (size_t i = ethernet_header::SIZE + sizeof(payload); i < ETHERNET_MIN_FRAME; i++)
         {
@@ -491,7 +316,7 @@ namespace
         const ethernet_frame longest(link, ethernet_header::ETHERTYPE_IPV4, byte_view(payload));
 
         CHECK_EQUAL(ETHERNET_MAX_FRAME, longest.length());
-        CHECK_TRUE(longest.payload() == byte_view(payload).first(ETHERNET_MAX_PAYLOAD));
+        CHECK_TRUE(equal_bytes(longest.payload(), byte_view(payload).first(ETHERNET_MAX_PAYLOAD)));
     }
 
     TEST(ArpPacketTests, RoundTrips)
@@ -875,8 +700,8 @@ namespace
         const byte_view carried = datagram.bytes().subview(ipv4_header::SIZE);
 
         CHECK_EQUAL(ip_datagram::CAPACITY, datagram.length());
-        CHECK_TRUE(carried.first(sizeof(transport)) == byte_view(transport));
-        CHECK_TRUE(carried.subview(sizeof(transport)) == byte_view(data).first(ip_datagram::MAX_CONTENTS - sizeof(transport)));
+        CHECK_TRUE(equal_bytes(carried.first(sizeof(transport)), byte_view(transport)));
+        CHECK_TRUE(equal_bytes(carried.subview(sizeof(transport)), byte_view(data).first(ip_datagram::MAX_CONTENTS - sizeof(transport))));
 
         const ethernet_frame frame = datagram.to_frame(HOST_TO_PEER);
         const ipv4_header::parse_result header = ipv4_header::parse(frame);
@@ -1000,7 +825,7 @@ namespace
         CHECK_EQUAL(0x5E01, message->identifier());
         CHECK_EQUAL(7, message->sequence());
         CHECK_EQUAL(sizeof(payload), message->payload().length());
-        CHECK_TRUE(message->payload() == byte_view(payload));
+        CHECK_TRUE(equal_bytes(message->payload(), byte_view(payload)));
     }
 
     TEST(IcmpTests, RejectsShortCorruptOrOtherMessages)

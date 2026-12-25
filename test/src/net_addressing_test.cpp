@@ -443,8 +443,8 @@ namespace
             CHECK_EQUAL(udp_port(49152), datagram->source_port());
             CHECK_EQUAL(udp_port(7), datagram->destination_port());
             CHECK_EQUAL(length, datagram->payload().length());
-            CHECK_TRUE(datagram->payload() == byte_view(data).first(length));
-            CHECK_TRUE(datagram->payload() == frame.bytes().subview(UDP_DATA_OFFSET, length));
+            CHECK_TRUE(equal_bytes(datagram->payload(), byte_view(data).first(length)));
+            CHECK_TRUE(equal_bytes(datagram->payload(), frame.bytes().subview(UDP_DATA_OFFSET, length)));
         }
     }
 
@@ -597,7 +597,7 @@ namespace
         CHECK_TRUE(identifier.has_value());
         CHECK_EQUAL(7, identifier->length());
         CHECK_EQUAL(1, (*identifier)[0]);
-        CHECK_TRUE(identifier->subview(1) == HOST_MAC.bytes());
+        CHECK_TRUE(equal_bytes(identifier->subview(1), HOST_MAC.bytes()));
 
         discover.type_ = dhcp_message::message_type::RELEASE;
         const dhcp_message::message_buffer release = discover.to_bytes();
@@ -810,10 +810,10 @@ namespace
             const dhcp_message::message_buffer bytes = message.to_bytes();
             const bool asks_for_parameters = (type == dhcp_message::message_type::DISCOVER) || (type == dhcp_message::message_type::REQUEST);
 
-            CHECK_TRUE(OptionIn(bytes.view(), dhcp_option::OPTION_CLIENT_IDENTIFIER) == byte_view(expected));
+            CHECK_TRUE(equal_bytes(OptionIn(bytes.view(), dhcp_option::OPTION_CLIENT_IDENTIFIER), byte_view(expected)));
             const byte_view parameters = OptionIn(bytes.view(), dhcp_option::OPTION_PARAMETER_LIST);
             CHECK_EQUAL(asks_for_parameters, !parameters.empty());
-            CHECK_TRUE(!asks_for_parameters || (parameters == byte_view(expected_parameters)));
+            CHECK_TRUE(!asks_for_parameters || equal_bytes(parameters, byte_view(expected_parameters)));
         }
 
         const dhcp_message::message_buffer reply = Reply(dhcp_message::message_type::ACK, 1).to_bytes();
@@ -2186,7 +2186,7 @@ namespace
 
         const dns_query::bytes_type query = dns_query(0x1234, Name("peer.tnic"), ip_family::IPV4).to_bytes();
 
-        CHECK_TRUE(query.view() == byte_view(expected));
+        CHECK_TRUE(equal_bytes(query.view(), byte_view(expected)));
     }
 
     TEST(DnsMessageTests, TheLongestNameFillsTheQueryExactly)
@@ -4202,7 +4202,7 @@ namespace
             const minstd::array<uint8_t, 3> expected = {i, i, i};
 
             CHECK_TRUE(received.has_value());
-            CHECK_TRUE(received->payload_.view() == byte_view(expected));
+            CHECK_TRUE(equal_bytes(received->payload_.view(), byte_view(expected)));
             CHECK_EQUAL(udp_port(static_cast<uint16_t>(100 + i)), received->source_.port_);
             CHECK_TRUE(received->source_.ip_address_ == SERVER);
         }
@@ -4286,7 +4286,7 @@ namespace
 
             CHECK_TRUE(received.has_value());
             CHECK_EQUAL(udp_port(static_cast<uint16_t>(100 + i)), received->source_.port_);
-            CHECK_TRUE(received->payload_.view() == byte_view(one));
+            CHECK_TRUE(equal_bytes(received->payload_.view(), byte_view(one)));
         }
 
         CHECK_FALSE(reopened.receive().has_value());
@@ -4337,7 +4337,7 @@ namespace
         CHECK_TRUE(sent.source_ == HOST);
         CHECK_EQUAL(socket.port(), sent.udp_->source_port());
         CHECK_EQUAL(udp_port(7), sent.udp_->destination_port());
-        CHECK_TRUE(sent.udp_->payload() == byte_view(payload));
+        CHECK_TRUE(equal_bytes(sent.udp_->payload(), byte_view(payload)));
 
         auto refused = [&](udp_socket &from, const udp_endpoint &destination, byte_view data)
         { return static_cast<int>(at(At(0), from).send(destination, data).result_code()); };

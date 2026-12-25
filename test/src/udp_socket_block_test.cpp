@@ -45,7 +45,7 @@ namespace
             CHECK_TRUE(received.has_value());
             CHECK_TRUE(received->source_.ip_address_ == PEER);
             CHECK_EQUAL(udp_port(static_cast<uint16_t>(100 + value)), received->source_.port_);
-            CHECK_TRUE(received->payload_.view() == byte_view(expected));
+            CHECK_TRUE(equal_bytes(received->payload_.view(), byte_view(expected)));
         }
 
         void CheckEmpty()
@@ -112,7 +112,7 @@ namespace
 
         const minstd::array<uint8_t, 3> expected = {0, 0, 0};
 
-        CHECK_TRUE(held->payload_.view() == byte_view(expected));
+        CHECK_TRUE(equal_bytes(held->payload_.view(), byte_view(expected)));
 
         for (uint8_t i = 1; i <= udp_socket_block::QUEUE_DEPTH; i++)
         {

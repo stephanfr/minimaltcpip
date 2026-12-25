@@ -199,7 +199,7 @@ namespace minimaltcpip
 
         void store( size_t position, byte_view bytes ) noexcept
         {
-            (void)storage_.put(position, bytes);
+            (void)storage_.copy_in(position, bytes);
         }
     };
 } // namespace minimaltcpip

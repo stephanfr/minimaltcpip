@@ -170,7 +170,7 @@ namespace
             CHECK_EQUAL(1, header->identification());
             CHECK_TRUE(header->source() == SOURCE);
             CHECK_TRUE(header->destination() == DESTINATION);
-            CHECK_TRUE(header->payload() == DATA.at(0, DATA_LENGTH));
+            CHECK_TRUE(equal_bytes(header->payload(), DATA.at(0, DATA_LENGTH)));
         }
 
         CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
@@ -186,7 +186,7 @@ namespace
         const ip_reassembler::add_result whole = Add(reassembler, {.offset_ = 16, .more_ = true}, DATA.at(16, 8));
 
         CHECK_EQUAL(SUCCESS, CodeOf(whole));
-        CHECK_TRUE(ipv4_header::parse(*whole)->payload() == DATA.at(0, DATA_LENGTH));
+        CHECK_TRUE(equal_bytes(ipv4_header::parse(*whole)->payload(), DATA.at(0, DATA_LENGTH)));
     }
 
     TEST(IpReassemblyTests, AFragmentThatOverlapsDiscardsTheDatagram)
@@ -252,7 +252,7 @@ namespace
 
         CHECK_EQUAL(SUCCESS, CodeOf(whole));
         CHECK_EQUAL(ip_reassembler::MAX_DATAGRAM, ipv4_header::parse(*whole)->total_length());
-        CHECK_TRUE(ipv4_header::parse(*whole)->payload() == DATA.at(0, largest));
+        CHECK_TRUE(equal_bytes(ipv4_header::parse(*whole)->payload(), DATA.at(0, largest)));
 
         //  Options count towards the limit.
 
@@ -273,7 +273,7 @@ namespace
         CHECK_TRUE(header.has_value());
         CHECK_EQUAL(24, header->header_length());
         CHECK_EQUAL(24 + DATA_LENGTH, header->total_length());
-        CHECK_TRUE(header->payload() == DATA.at(0, DATA_LENGTH));
+        CHECK_TRUE(equal_bytes(header->payload(), DATA.at(0, DATA_LENGTH)));
     }
 
     TEST(IpReassemblyTests, DatagramsAreToldApartByLinkAddressesIdentificationAndProtocol)
@@ -336,7 +336,7 @@ namespace
             expired++;
             quote_length = quote.length();
             quoted_fragment_field = quote.be16(6);
-            quoted_data = (quote.subview(ipv4_header::SIZE) == DATA.at(0, 8));
+            quoted_data = equal_bytes(quote.subview(ipv4_header::SIZE), DATA.at(0, 8));
         };
 
         reassembler.poll(At(1000) + ip_reassembler::TIMEOUT - 1ms, note);
@@ -379,7 +379,7 @@ namespace
             const ip_reassembler::add_result whole = Add(reassembler, Piece(order[2]));
 
             CHECK_EQUAL(SUCCESS, CodeOf(whole));
-            CHECK_TRUE(*whole == expected.bytes());
+            CHECK_TRUE(equal_bytes(*whole, expected.bytes()));
         }
 
         CHECK_EQUAL(NO_DEADLINE, reassembler.next_deadline());
@@ -392,7 +392,7 @@ namespace
         const ip_reassembler::add_result whole = Add(reassembler, Ipv6Packet().fragment(8, false).payload(UDP, DATA.at(8, 1)));
 
         CHECK_EQUAL(SUCCESS, CodeOf(whole));
-        CHECK_TRUE(*whole == Ipv6Packet().payload(UDP, DATA.at(0, 9)).bytes());
+        CHECK_TRUE(equal_bytes(*whole, Ipv6Packet().payload(UDP, DATA.at(0, 9)).bytes()));
     }
 
     TEST(Ipv6ReassemblyTests, ForgettingALinkForOneFamilyLeavesTheOthers)
@@ -449,12 +449,12 @@ namespace
         const ip_reassembler::add_result ipv4 = Add(reassembler, {.offset_ = 16, .more_ = false, .identification_ = 7}, DATA.at(16, 8));
 
         CHECK_EQUAL(SUCCESS, CodeOf(ipv4));
-        CHECK_TRUE(ipv4_header::parse(*ipv4)->payload() == DATA.at(0, 24));
+        CHECK_TRUE(equal_bytes(ipv4_header::parse(*ipv4)->payload(), DATA.at(0, 24)));
 
         const ip_reassembler::add_result ipv6 = Add(reassembler, Ipv6Packet().fragment(0, true, 7).payload(UDP, DATA.at(0, 16)));
 
         CHECK_EQUAL(SUCCESS, CodeOf(ipv6));
-        CHECK_TRUE(*ipv6 == Ipv6Packet().payload(UDP, DATA.at(0, 24)).bytes());
+        CHECK_TRUE(equal_bytes(*ipv6, Ipv6Packet().payload(UDP, DATA.at(0, 24)).bytes()));
     }
 
     TEST(Ipv6ReassemblyTests, AnOverlapDiscardsThePacketAndARepeatDoesNot)
@@ -477,7 +477,7 @@ namespace
 
         CHECK_EQUAL(SUCCESS, CodeOf(whole));
         CHECK_EQUAL(ip_reassembler::MAX_DATAGRAM, whole->length());
-        CHECK_TRUE(ipv6_header::parse(*whole)->bytes().subview(ipv6_header::SIZE) == DATA.at(0, LARGEST));
+        CHECK_TRUE(equal_bytes(ipv6_header::parse(*whole)->bytes().subview(ipv6_header::SIZE), DATA.at(0, LARGEST)));
 
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, Ipv6Packet().fragment(0, true).payload(UDP, DATA.at(0, 800)))));
         CHECK_EQUAL(TOO_LONG, CodeOf(Add(reassembler, Ipv6Packet().fragment(800, false).payload(UDP, DATA.at(800, LARGEST - 800 + 1)))));
@@ -507,7 +507,7 @@ namespace
 
         CHECK_EQUAL(SUCCESS, CodeOf(whole));
         CHECK_EQUAL(ipv6_header::SIZE + 64 + 24, whole->length());
-        CHECK_TRUE(ipv6_packet::parse(ipv6_header::parse(*whole).value())->payload() == DATA.at(0, 24));
+        CHECK_TRUE(equal_bytes(ipv6_packet::parse(ipv6_header::parse(*whole).value())->payload(), DATA.at(0, 24)));
 
         CHECK_EQUAL(INCOMPLETE, CodeOf(Add(reassembler, last)));
         CHECK_EQUAL(TOO_LONG, CodeOf(Add(reassembler, fragment_with(72, 0, true))));
@@ -528,7 +528,7 @@ namespace
         const auto note = [&](uint32_t, byte_view quote)
         {
             expired++;
-            quoted = (quote == first.bytes());
+            quoted = equal_bytes(quote, first.bytes());
         };
 
         reassembler.poll(expires - 1ms, note);

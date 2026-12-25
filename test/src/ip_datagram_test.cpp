@@ -118,8 +118,8 @@ namespace
                                                           .control_ = {.syn_ = true}},
                                                 byte_view(HELLO));
 
-        CHECK_TRUE(udp.bytes() == byte_view(UDP_HELLO));
-        CHECK_TRUE(tcp.bytes() == byte_view(TCP_HELLO));
+        CHECK_TRUE(equal_bytes(udp.bytes(), byte_view(UDP_HELLO)));
+        CHECK_TRUE(equal_bytes(tcp.bytes(), byte_view(TCP_HELLO)));
         CHECK_TRUE(udp.destination() == IPV6.destination_);
         CHECK_EQUAL(0, ip_transport_checksum(IPV6, ipv4_header::PROTOCOL_TCP, tcp.bytes().subview(40)));
     }
@@ -175,7 +175,7 @@ namespace
 
         CHECK_EQUAL(ip_datagram::CAPACITY, whole.length());
         CHECK_EQUAL(1460, whole.bytes().be16(4));
-        CHECK_TRUE(whole.bytes().subview(40, 5) == byte_view(HELLO));
+        CHECK_TRUE(equal_bytes(whole.bytes().subview(40, 5), byte_view(HELLO)));
         CHECK_EQUAL(ip_datagram::CAPACITY, header_alone.length());
         CHECK_EQUAL(1460, header_alone.bytes().be16(4));
 

@@ -222,7 +222,7 @@ namespace minimaltcpip
             finished_.store(1);
         }
 
-        //  Whether a read left nothing since this last returned true, clearing it.  True before the first read.
+        //  Whether a read found or left nothing since this last returned true, clearing it.  True before the first read.
 
         bool take_reader_waiting() noexcept
         {
@@ -287,16 +287,17 @@ namespace minimaltcpip
         {
             byte_view bytes = ring_.next(MAX_READ);
 
-            //  Bytes the stack added after the flag is set get a take_reader_waiting(); those added before are taken here.
+            //  A read that found nothing sets the flag and looks again whatever has come since: bytes the stack adds
+            //      after the flag is set get a take_reader_waiting(), and those added before are taken here.
 
-            if (ring_.unread() == 0)
+            if (bytes.empty())
             {
                 reader_waiting_.set();
-
-                if (bytes.empty())
-                {
-                    bytes = ring_.next(MAX_READ);
-                }
+                bytes = ring_.next(MAX_READ);
+            }
+            else if (ring_.unread() == 0)
+            {
+                reader_waiting_.set();
             }
 
             return bytes;

@@ -16,11 +16,38 @@
 #include "byte_ring.h"
 #include "net_bytes.h"
 #include "network_stack_limits.h"
+#include "stack_state.h"
 #include "tcp.h"
 #include "wake_flag.h"
 
 namespace minimaltcpip
 {
+    //  A ring's bytes on their way to another, which may be smaller if they fit.
+
+    inline void write_state(state_writer &archive, const byte_pieces &bytes)
+    {
+        archive(bytes.length());
+        archive.bytes(bytes.first());
+        archive.bytes(bytes.second());
+    }
+
+    inline void read_state(state_reader &archive, byte_ring &ring)
+    {
+        minstd::array<uint8_t, 256> part;
+        size_t left = 0;
+
+        archive(left);
+        archive.require(left <= ring.remaining());
+
+        while (archive.ok() && (left > 0))
+        {
+            const byte_region next = byte_region(part).subregion(0, left);
+
+            archive.bytes(next);
+            left -= ring.append(next.view());
+        }
+    }
+
     //  What a connection has to send, from SND.UNA: the bytes sent and not yet acknowledged, then those not yet sent.
     //      Each stays until it is acknowledged, so it can be sent again.
     //
@@ -109,6 +136,33 @@ namespace minimaltcpip
         void acknowledge(size_t length) noexcept
         {
             ring_.consume(length);
+        }
+
+        static void transfer(state_writer &archive, const tcp_send_buffer &self)
+        {
+            write_state(archive, self.ring_.pieces(0, self.capacity()));
+            archive(self.sealed(), self.wants_room_.is_set());
+        }
+
+        //  Into an empty one.
+
+        static void transfer(state_reader &archive, tcp_send_buffer &self)
+        {
+            bool sealed = false;
+            bool wants_room = false;
+
+            read_state(archive, self.ring_);
+            archive(sealed, wants_room);
+
+            if (sealed)
+            {
+                self.seal();
+            }
+
+            if (wants_room)
+            {
+                self.wants_room_.set();
+            }
         }
 
     private:
@@ -280,12 +334,13 @@ namespace minimaltcpip
             return grown;
         }
 
-        //  Takes out what the last read gave, then gives the oldest bytes, up to MAX_READ or the ring's wrap: none when
-        //      there are none.
+        //  Takes out what the last read gave, then gives the oldest bytes, up to 'most', MAX_READ or the ring's wrap:
+        //      none when there are none.  A 'most' of 0 counts as 1.
 
-        byte_view read() noexcept
+        byte_view read(size_t most = MAX_READ) noexcept
         {
-            byte_view bytes = ring_.next(MAX_READ);
+            const size_t limit = minstd::max<size_t>(minstd::min(most, MAX_READ), 1);
+            byte_view bytes = ring_.next(limit);
 
             //  A read that found nothing sets the flag and looks again whatever has come since: bytes the stack adds
             //      after the flag is set get a take_reader_waiting(), and those added before are taken here.
@@ -293,7 +348,7 @@ namespace minimaltcpip
             if (bytes.empty())
             {
                 reader_waiting_.set();
-                bytes = ring_.next(MAX_READ);
+                bytes = ring_.next(limit);
             }
             else if (ring_.unread() == 0)
             {
@@ -301,6 +356,36 @@ namespace minimaltcpip
             }
 
             return bytes;
+        }
+
+        //  What is in order and hasn't been read.  The ranges past a gap stay behind, as they may (RFC 2018 8), and the
+        //      peer sends them again.  The new owner sets when a window update is due.
+
+        static void transfer(state_writer &archive, const tcp_receive_buffer &self)
+        {
+            write_state(archive, self.ring_.unread_pieces());
+            archive(self.finished(), self.reader_waiting_.is_set());
+        }
+
+        //  Into an empty one.
+
+        static void transfer(state_reader &archive, tcp_receive_buffer &self)
+        {
+            bool finished = false;
+            bool reader_waiting = false;
+
+            read_state(archive, self.ring_);
+            archive(finished, reader_waiting);
+
+            if (finished)
+            {
+                self.finish();
+            }
+
+            if (!reader_waiting)
+            {
+                (void)self.reader_waiting_.take();
+            }
         }
 
     private:

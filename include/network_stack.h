@@ -58,6 +58,7 @@
 #include "stack_key.h"
 #include "stack_owners.h"
 #include "stack_platform.h"
+#include "stack_state.h"
 #include "stack_time.h"
 #include "tcp_buffer_storage.h"
 #include "tcp_connection_block.h"
@@ -425,6 +426,15 @@ namespace minimaltcpip
 			TABLE_FULL,				//  network_stack_limits::MAX_NETWORK_INTERFACES are attached
 		};
 
+		enum class restore_result_code : uint32_t
+		{
+			SUCCESS = 0,
+			NOT_FRESH,				//  the stack has something open or configured already
+			OTHER_LAYOUT,			//  written by a version that keeps its state otherwise, or built with other limits
+			OTHER_INTERFACES,		//  not the ones attached here, in the same order
+			BAD_STATE,				//  cut short, or it makes no sense
+		};
+
 		enum class group_result_code : uint32_t
 		{
 			SUCCESS = 0,
@@ -493,6 +503,7 @@ namespace minimaltcpip
 		using create_result = minstd::pointer_result<create_result_code, network_stack>;
 
 		using attach_result = minstd::value_result<attach_result_code, attached_interface>;
+		using restore_result = minstd::status_result<restore_result_code>;
 		using group_result = minstd::value_result<group_result_code, interface_group>;
 		using start_echo_result = minstd::value_result<start_echo_result_code, echo>;
 		using start_lookup_result = minstd::value_result<start_lookup_result_code, lookup>;
@@ -526,6 +537,27 @@ namespace minimaltcpip
 		//      IPv6 on.  run_once() reads it, and its activity rings the network task.
 
 		attach_result                attach( network_interface&        interface );
+
+		//  Of what save() writes.  Raise it with any change to a transfer().
+
+		static constexpr uint32_t    STATE_LAYOUT = 1;
+
+		//  Hands what this stack is doing to another, which may be another version in another process, so that its peers
+		//      notice no more than a pause: addresses, leases, TCP connections and listeners.  Whoever has them says what
+		//      else was open: echoes, lookups and UDP sockets start again.  What the stack only remembers to be quicker
+		//      stays behind, and so do datagrams held or queued, and counts.
+		//
+		//      The other stack is new, has the same interfaces attached in the same order, whose link_ups() goes on from
+		//      what it was, and has the same clock.  This one must do nothing more, or two stacks answer the peers.
+		//
+		//      Every number that must be hard to guess is made afresh from the new stack's key.
+
+		void                         save( state_sink&        sink );
+
+		//  What was read isn't trusted.  Unless it all makes sense, the stack is as new, and 'owners' gets nothing.
+
+		restore_result               restore( state_source&           source,
+                                              restored_owners&        owners );
 
 		//  The network task's loop body: up to RECEIVE_BATCH frames from each attached interface, the timers, then a
 		//      sleep until the next is due, an interface has frames, or another task's call needs the stack sooner.
@@ -582,6 +614,8 @@ namespace minimaltcpip
 		static minstd::string_view   to_string( start_ipv6_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( attach_result_code        code ) noexcept;
+
+		static minstd::string_view   to_string( restore_result_code        code ) noexcept;
 
 		static minstd::string_view   to_string( group_result_code        code ) noexcept;
 
@@ -892,6 +926,29 @@ namespace minimaltcpip
 
 		void                         close( control_block_id        owner );
 
+		//  network_stack_state.cpp's.  Those that read leave it to the reader to say whether it made sense.
+
+
+		bool                         is_fresh() const;
+
+		restore_result_code          read_state( state_reader&        archive );
+
+		void                         read_interface( state_reader&        archive,
+                                                     uint32_t             index );
+
+		void                         read_listener( state_reader&        archive );
+
+		void                         read_connection( state_reader&        archive );
+
+		void                         write_group( state_writer&               archive,
+                                                  const group_members&        group ) const;
+
+		group_members                read_group( state_reader&        archive ) const;
+
+		//  Back to as it was before restore(): what it read has no owners yet.
+
+		void                         forget_everything();
+
 		udp_socket::send_result      send_udp( control_block_id           socket,
                                                const udp_endpoint&        destination,
                                                byte_view                  payload,
@@ -1011,7 +1068,8 @@ namespace minimaltcpip
 		tcp_connection::send_result  send_tcp_data( control_block_id        connection,
                                                     byte_view               data ) noexcept;
 
-		tcp_connection::receive_result receive_tcp( control_block_id        connection ) noexcept;
+		tcp_connection::receive_result receive_tcp( control_block_id        connection,
+                                                    size_t                  most ) noexcept;
 
 		void                         catch_up_later( control_block_id        connection ) noexcept;
 

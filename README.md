@@ -73,7 +73,8 @@ before the stack.
 **What is received is read where it lies.**  A connection's `receive()` gives a view of its receive buffer, and a
 socket's a reference to the datagram in its queue, so neither is copied to the task's stack.  Both are valid until the
 next `receive()` on the same owner, or its `close()`: copy what must last longer.  What is being read isn't free yet, so
-call `receive()` again, until `EMPTY`, once done with it.
+call `receive()` again, until `EMPTY`, once done with it.  A reader with less room than a view may hold says so,
+`receive(most)`, and the next call goes on where that view ended.
 
 **Big values.**  An `ethernet_frame` and a `received_datagram` are each about 1.5 KB, which is a lot to copy onto a
 task's stack.  The stack itself builds each frame it sends in its own memory.
@@ -613,6 +614,29 @@ the stack does for such links needs no setting:
 Losses still halve the congestion window, which then grows by a segment each round trip (RFC 5681).  On a long link that
 loses packets steadily, that and not the buffers sets the speed: one lost in 500 leaves about 3 Mbit/s over 100 ms.
 
+## Handing over to another stack
+
+A stack can hand what it is doing to another, such as a newer version of the program in another process, and its peers
+notice no more than a pause.  `save()` writes to a `state_sink`, and `restore()` reads from a `state_source`:
+
+```cpp
+old_stack.save(sink);                                       //  then never use it again: two stacks would answer the peers
+
+//  ... in the other program, once the new stack has the same interfaces attached, in the same order:
+
+const network_stack::restore_result restored = new_stack.restore(source, owners);
+```
+
+Addresses, leases, routers, TCP connections and listeners go on, each connection with what it had to send and what was
+received and not read.  `owners`, a `restored_owners`, is given each `tcp_connection` and `tcp_listener` that had an owner,
+and `id()` is what it was, so whoever kept the id knows which it is.  Waiting tasks should look again at whatever they
+wait for.  Echoes, lookups and UDP sockets don't go along: start them again.  Nor does what the stack only remembers to
+be quicker, such as ARP's answers, or its counters.
+
+Both need the same clock.  A link that came up in between is noticed by its `link_ups()`, which must go on counting from
+what it was, and its addresses are checked again.  The state isn't trusted: a stack that refuses it, `OTHER_LAYOUT` for another
+version's or `BAD_STATE` for a damaged one, is as new.
+
 ## Limits
 
 Each of these is a default in `network_stack_limits.h`, where the timeouts and retry counts are too.  To change any,
@@ -721,7 +745,7 @@ finishes.  One in TIME-WAIT moves to the `tcp_time_wait_table`, which keeps only
 `make test` runs the tests on the host, `make asan` runs them with the address and undefined-behavior sanitizers, and
 `make tsan` with the thread sanitizer.  All three also run the compile checks in `test/compile_checks`, which prove that
 misuse, such as an ignored result or a port past 65535, doesn't compile, and check that the examples above, all but the
-platform, the loop and the limits, are the code `test/src/readme_examples_test.cpp` and
+platform, the loop, the hand-over and the limits, are the code `test/src/readme_examples_test.cpp` and
 `test/src/network_stack_tcp_test.cpp` run.  Among the tests, two stacks pass a megabyte each way over a link that drops,
 duplicates, damages and delays frames, and a fuzz test sends a stack random and mangled frames, TCP among them, for
 100,000 rounds.  Another does the same over IPv6, with routers' advertisements, Neighbour Discovery, multicast listener
@@ -730,7 +754,9 @@ buffers, checks how fast it goes and how fast losses are repaired.  Threaded str
 signals, alone and in a stack over POSIX threads (`pthread_platform`), with a network thread, a feeder, readers
 receiving on their sockets without the lock, and a task opening lookups and waiting for them.  Two stacks linked by
 their interfaces pass 400 KB each way, a writer and a reader at each end without the lock, and the byte and datagram
-rings and the triple buffer are raced on their own.  `make tsan` checks those races too.  Elsewhere the stack runs on
+rings and the triple buffer are raced on their own.  `make tsan` checks those races too.  A test in which a seed
+decides everything runs connections over a link that loses, delays and reorders, and hands either stack over to a new one
+at any moment.  Elsewhere the stack runs on
 `test_platform`, which fails a test whose stack takes its lock twice, on a clock the test sets: such a test feeds frames
 and runs the timers itself, through `network_stack_test_access`.  Every test that takes the stack's completions also
 checks that each owner's published state matches its status.

@@ -115,6 +115,22 @@ namespace minimaltcpip
             return state_;
         }
 
+        //  One that was read goes on with a seed of its own.
+
+        void reseed( uint64_t seed )
+        {
+            random_number_generator_.seed(seed);
+        }
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive.enumeration(self.state_, claim_state::CLAIMED);
+            archive(self.mac_address_, self.ip_address_, self.probes_sent_, self.announcements_left_, self.deadline_, self.defended_);
+            archive.require(self.announcements_left_ <= ANNOUNCE_NUM);
+            archive.require((self.state_ != claim_state::CLAIMED) || (self.deadline_ == NO_DEADLINE) || (self.announcements_left_ > 0));
+        }
+
     private:
 
 #ifdef INCLUDE_TEST_HELPERS

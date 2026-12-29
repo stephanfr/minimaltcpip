@@ -435,6 +435,13 @@ namespace minimaltcpip
         begin_selecting(now, sender);
     }
 
+    void dhcp_client::resume(const secure_random &random)
+    {
+        random_ = random;
+        claim_.reseed((*random_)());
+        checking_.reseed((*random_)());
+    }
+
     void dhcp_client::release(dhcp_sender &sender)
     {
         if (has_lease())

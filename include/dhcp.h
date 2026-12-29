@@ -198,6 +198,14 @@ namespace minimaltcpip
             stack_time          renew_;                         //  T1, NO_DEADLINE for an infinite lease
             stack_time          rebind_;                        //  T2
             stack_time          expires_;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.ip_address_, self.prefix_length_, self.gateway_ip_address_, self.dns_server_ip_address_, self.server_);
+                archive(self.lease_seconds_, self.acquired_, self.renew_, self.rebind_, self.expires_);
+                archive.require(self.prefix_length_ <= 32);
+            }
         };
 
         struct statistics
@@ -214,6 +222,13 @@ namespace minimaltcpip
             uint32_t releases_ = 0;
             uint32_t declines_ = 0;          //  another host had the address
             uint32_t defenses_ = 0;          //  announcements answering another host's claim on our address
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.discovers_, self.requests_, self.offers_, self.acks_, self.naks_, self.ignored_);
+                archive(self.leases_, self.renewals_, self.losses_, self.releases_, self.declines_, self.defenses_);
+            }
         };
 
         //  Begins with a DISCOVER at once, and counts afresh.  The transaction ids, the retry jitter and the address
@@ -280,6 +295,19 @@ namespace minimaltcpip
         }
 
         static minstd::string_view to_string( client_state      state ) noexcept;
+
+        //  One that was read goes on with random numbers of its own.
+
+        void resume( const secure_random        &random );
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive.enumeration(self.state_, client_state::REBINDING);
+            archive(self.mac_address_, self.xid_, self.began_, self.discover_seconds_, self.request_sent_, self.retry_interval_, self.deadline_);
+            archive(self.requests_sent_, self.recent_conflicts_, self.suspended_, self.offered_ip_address_, self.offer_server_ip_address_);
+            archive(self.lease_, self.claim_, self.candidate_, self.checking_, self.statistics_);
+        }
 
     private:
 

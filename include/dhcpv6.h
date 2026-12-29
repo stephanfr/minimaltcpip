@@ -167,6 +167,12 @@ namespace minimaltcpip
             dhcpv6_message::duid            server_;
             ipv6_address                    ip_address_;
             uint8_t                         preference_ = 0;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.server_, self.ip_address_, self.preference_);
+            }
         };
 
     public:
@@ -210,6 +216,12 @@ namespace minimaltcpip
             stack_time                  rebind_ = NO_DEADLINE;          //  T2
             stack_time                  preferred_until_ = NO_DEADLINE;
             stack_time                  valid_until_ = NO_DEADLINE;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.ip_address_, self.server_, self.renew_, self.rebind_, self.preferred_until_, self.valid_until_);
+            }
         };
 
         struct statistics
@@ -220,6 +232,12 @@ namespace minimaltcpip
             uint32_t renewals_ = 0;
             uint32_t losses_ = 0;
             uint32_t declines_ = 0;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.sent_, self.ignored_, self.leases_, self.renewals_, self.losses_, self.declines_);
+            }
         };
 
         using dns_servers = dhcpv6_message::dns_server_list;
@@ -281,6 +299,23 @@ namespace minimaltcpip
         }
 
         static minstd::string_view to_string( client_state state ) noexcept;
+
+        //  One that was read goes on with random numbers of its own.
+
+        void resume( const secure_random &random ) noexcept
+        {
+            random_ = random;
+        }
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive.enumeration(self.state_, client_state::INFORMED);
+            archive.enumeration(self.mode_, mode::MANAGED);
+            archive(self.hardware_, self.transaction_id_, self.began_, self.retry_at_, self.retry_interval_, self.sent_, self.sol_max_rt_, self.inf_max_rt_);
+            archive(self.offer_, self.refresh_at_, self.lease_, self.declining_, self.dns_servers_, self.statistics_);
+            archive.require((self.state_ != client_state::REQUESTING) || self.offer_);
+        }
 
     private:
         client_state                        state_ = client_state::STOPPED;

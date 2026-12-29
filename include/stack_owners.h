@@ -270,12 +270,12 @@ namespace minimaltcpip
 
         send_result                         send( byte_view         data ) noexcept;
 
-        //  The oldest bytes received, up to MAX_TCP_READ, EMPTY, or END once the peer has finished and all it sent has
-        //      been read.  The bytes lie in the connection's buffer, valid until the next receive() or close(): the next
-        //      one frees them, and the network task offers the peer their room.  RECEIVED comes once a receive has found
-        //      nothing, not after one that left something, so receive until EMPTY.
+        //  The oldest bytes received, up to 'most' (at least 1) and MAX_TCP_READ, EMPTY, or END once the peer has finished
+        //      and all it sent has been read.  The bytes lie in the connection's buffer, valid until the next receive() or
+        //      close(): the next one frees them, and the network task offers the peer their room.  RECEIVED comes once a
+        //      receive has found nothing, not after one that left something, so receive until EMPTY.
 
-        receive_result                      receive() noexcept;
+        receive_result                      receive( size_t         most = network_stack_limits::MAX_TCP_READ ) noexcept;
 
         //  A FIN after what is queued: this end sends no more, and can still read.  In SYN-SENT, before the peer has
         //      answered, it ends the connection instead: SETTLED.
@@ -523,5 +523,18 @@ namespace minimaltcpip
     {
         bool                                                                         every_ = true;
         minstd::array<minstd::optional<group_member>, network_stack_limits::MAX_NETWORK_INTERFACES>   members_;
+    };
+
+    //  Who gets the owners of what network_stack::restore() read, each with the id it had, which control_block_owner::id()
+    //      tells.  One that is given and not kept is closed.
+
+    class restored_owners
+    {
+    public:
+        virtual void take( tcp_listener &&listener ) = 0;
+        virtual void take( tcp_connection &&connection ) = 0;
+
+    protected:
+        ~restored_owners() = default;
     };
 } // namespace minimaltcpip

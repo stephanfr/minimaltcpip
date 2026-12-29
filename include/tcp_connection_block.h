@@ -77,6 +77,13 @@ namespace minimaltcpip
         uint16_t                path_mss_ = 0;              //  the largest the path to the peer carries now
         milliseconds            give_up_after_ = network_stack_limits::TCP_R2;  //  R2: for a SYN, never under TCP_SYN_R2
         bool                    no_delay_ = false;          //  Nagle off (RFC 9293 MUST-17)
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.addresses_, self.ports_, self.initial_sequence_, self.receive_mss_, self.path_mss_, self.give_up_after_, self.no_delay_);
+            archive.require((self.receive_mss_ > 0) && (self.path_mss_ > 0) && (self.give_up_after_ > milliseconds(0)));
+        }
     };
 
     //  Where a connection keeps what it has to send and what it has received: someone else's, outliving it.  Their
@@ -109,6 +116,14 @@ namespace minimaltcpip
         icmp_error_kind         kind_ = icmp_error_kind::NONE;
         uint8_t                 type_ = 0;                  //  this and the code as received, to show
         uint8_t                 code_ = 0;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive.enumeration(self.reason_, tcp_error_reason::ICMP_ERROR);
+            archive.enumeration(self.kind_, icmp_error_kind::PARAMETER_PROBLEM);
+            archive(self.reporter_, self.type_, self.code_);
+        }
     };
 
     struct tcp_status
@@ -170,6 +185,13 @@ namespace minimaltcpip
         {
             tcp_sequence        end_;                       //  the sequence number after it
             stack_time          sent_;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.end_, self.sent_);
+                archive.require(self.sent_ != NO_DEADLINE);
+            }
         };
 
     public:
@@ -235,7 +257,7 @@ namespace minimaltcpip
         //      calling.  read() gives CLOSED only through the stack, which checks how the connection ended.
 
         send_result write(byte_view data) noexcept;
-        receive_result read() noexcept;
+        receive_result read(size_t most = network_stack_limits::MAX_TCP_READ) noexcept;
         bool window_update_due() const noexcept;
 
         //  Offers the window read() freed, telling the peer once the window it knows of would at least double.
@@ -276,6 +298,16 @@ namespace minimaltcpip
         //  What TIME-WAIT needs once the connection, which was on 'link', is gone.  Meaningful only in TIME-WAIT.
 
         tcp_time_wait_entry time_wait_entry(uint32_t link) const noexcept;
+
+        const tcp_connection_setup &setup() const noexcept
+        {
+            return setup_;
+        }
+
+        //  All but the setup, which the one that is read into was made with.  It must be as it was made.
+
+        static void transfer(state_writer &archive, const tcp_connection_block &self);
+        static void transfer(state_reader &archive, tcp_connection_block &self);
 
     private:
         tcp_send_buffer                         send_buffer_;               //  first: what follows is sized from them
@@ -344,6 +376,13 @@ namespace minimaltcpip
         minstd::optional<tcp_sequence>          fin_at_;                    //  the peer's FIN, which may be past a gap
         stack_time                              next_challenge_;
         stack_time                              next_correction_;
+
+        template <typename Archive, typename Self>
+        static void transfer_fields(Archive &archive, Self &self);
+
+        //  Whether everything the arithmetic here relies on holds, of a block that was read.
+
+        bool is_consistent() const noexcept;
 
         step on_syn_sent(const tcp_input &input, control_block_sender &sender);
         step on_synchronized(const tcp_input &input, control_block_sender &sender);

@@ -78,6 +78,17 @@ namespace minimaltcpip
 
         uint32_t pipe(const window &sent, uint32_t mss) const noexcept;
 
+        //  In order, apart, and all within what has been sent and not acknowledged.
+
+        bool is_within(tcp_sequence snd_una, tcp_sequence snd_nxt) const noexcept;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.ranges_);
+            archive.require(self.ranges_.size() <= RANGES);
+        }
+
     private:
         static constexpr size_t DUPLICATE_THRESHOLD = 3;
 

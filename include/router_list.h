@@ -54,18 +54,36 @@ namespace minimaltcpip
             bool                other_configuration_ = false;       //  the rest does
             uint32_t            failed_ = 0;                        //  higher the later it last did
             stack_time          expires_;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.ip_address_, self.managed_, self.other_configuration_, self.failed_, self.expires_);
+            }
         };
 
         struct on_link_prefix
         {
             ipv6_prefix         prefix_;
             stack_time          expires_;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.prefix_, self.expires_);
+            }
         };
 
         struct dns_server
         {
             ipv6_address        ip_address_;
             stack_time          expires_;
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive(self.ip_address_, self.expires_);
+            }
         };
 
         using router_result = minstd::value_result<minstd::simple_success_or_failure, ipv6_address>;
@@ -153,6 +171,20 @@ namespace minimaltcpip
         void for_each_router( Visit &&visit ) const
         {
             routers_.for_each(visit);
+        }
+
+        //  One that was read goes on with a seed of its own.
+
+        void reseed( uint64_t seed ) noexcept
+        {
+            random_.seed(seed);
+        }
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.routers_, self.prefixes_, self.dns_servers_, self.mtu_, self.failures_, self.solicit_at_, self.solicit_interval_);
+            archive.require(self.solicit_interval_ >= milliseconds(10));
         }
 
     private:

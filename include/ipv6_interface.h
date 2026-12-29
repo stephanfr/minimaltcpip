@@ -33,6 +33,12 @@ namespace minimaltcpip
         //      Whoever knows it can work them out.
 
         minstd::optional<stack_key::bytes_type>         identifier_secret_;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.autoconfigure_, self.address_, self.gateway_, self.dns_server_, self.identifier_secret_);
+        }
     };
 
     enum class start_ipv6_result_code : uint32_t

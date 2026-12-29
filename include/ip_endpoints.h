@@ -43,6 +43,13 @@ namespace minimaltcpip
         minstd::optional<ipv6_endpoints> as_ipv6() const noexcept;
 
         bool operator==(const ip_endpoints &) const noexcept = default;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.source_, self.destination_);
+            archive.require(self.source_.family() == self.destination_.family());
+        }
     };
 
     //  The same for what only IPv4 has: ICMP for IPv4, and DHCP.

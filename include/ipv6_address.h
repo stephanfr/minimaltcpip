@@ -231,5 +231,12 @@ namespace minimaltcpip
     {
         ipv6_address ip_address_;
         uint32_t length_;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.ip_address_, self.length_);
+            archive.require(self.length_ <= ipv6_address::BITS);
+        }
     };
 } // namespace minimaltcpip

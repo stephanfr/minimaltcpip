@@ -92,6 +92,14 @@ namespace minimaltcpip
             {
                 return (state_ == address_state::PREFERRED) || (state_ == address_state::DEPRECATED);
             }
+
+            template <typename Archive, typename Self>
+            static void transfer(Archive &archive, Self &self)
+            {
+                archive.enumeration(self.state_, address_state::DUPLICATE);
+                archive.enumeration(self.source_, address_source::DHCPV6);
+                archive(self.prefix_, self.preferred_until_, self.valid_until_, self.check_at_, self.asked_, self.conflicts_);
+            }
         };
 
         struct identity
@@ -172,6 +180,20 @@ namespace minimaltcpip
                     visit(slot);
                 }
             }
+        }
+
+        //  Those that were read, on the interface that has this identity.
+
+        void resume( const identity &own ) noexcept
+        {
+            own_ = own;
+            random_.seed(own.seed_);
+        }
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.entries_);
         }
 
     private:

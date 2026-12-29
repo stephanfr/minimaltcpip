@@ -209,4 +209,18 @@ namespace
         CHECK_TRUE(Table::to_string(AllocateCode::SUCCESS) == minstd::string_view("success"));
         CHECK_TRUE(Table::to_string(AllocateCode::FULL) == minstd::string_view("full"));
     }
+
+    TEST(ControlBlockTableTests, AnotherTablesIdIsTakenOnlyIntoItsOwnFreeSlot)
+    {
+        const control_block_id which = {.kind_ = control_block_kind::LOOKUP, .slot_ = 1, .generation_ = 40};
+
+        CHECK_TRUE(table.allocate_as(which, 3U, 4U).has_value());
+        CHECK_EQUAL(7U, table.find(which)->sum_);
+        CHECK_FALSE(table.allocate_as(which, 3U, 4U).has_value());
+        CHECK_FALSE(table.allocate_as({.kind_ = control_block_kind::ECHO, .slot_ = 0, .generation_ = 40}, 3U, 4U).has_value());
+        CHECK_FALSE(table.allocate_as({.kind_ = control_block_kind::LOOKUP, .slot_ = COUNT, .generation_ = 40}, 3U, 4U).has_value());
+        CHECK_FALSE(table.allocate_as({.kind_ = control_block_kind::LOOKUP, .slot_ = 0, .generation_ = 0}, 3U, 4U).has_value());
+        table.release(which);
+        CHECK_FALSE(table.find(which).has_value());
+    }
 } // namespace

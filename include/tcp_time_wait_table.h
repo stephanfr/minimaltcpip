@@ -25,6 +25,12 @@ namespace minimaltcpip
         tcp_sequence            snd_nxt_;
         tcp_sequence            rcv_nxt_;
         stack_time              expires_;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.link_, self.endpoints_, self.snd_nxt_, self.rcv_nxt_, self.expires_);
+        }
     };
 
     enum class tcp_time_wait_answer : uint32_t
@@ -67,6 +73,12 @@ namespace minimaltcpip
         stack_time next_deadline() const noexcept;
 
         size_t size() const noexcept;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.entries_);
+        }
 
     private:
         expiring_entries<tcp_time_wait_entry, ENTRIES> entries_;

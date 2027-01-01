@@ -171,6 +171,13 @@ namespace minimaltcpip
             return indices_.between(read_.load(), end_.load() & ~SEALED);
         }
 
+        //  The same bytes, where they lie, without taking them out.
+
+        byte_pieces unread_pieces() const noexcept
+        {
+            return pieces(indices_.between(start_.load(), read_.load()), capacity());
+        }
+
         //  Takes out what the last next() gave, then gives the oldest bytes left, where they lie: up to 'most', and no
         //      further than the wrap.
 

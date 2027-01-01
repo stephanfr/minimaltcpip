@@ -20,6 +20,7 @@
 #include "stack_platform.h"
 #include "stack_counters.h"
 #include "stack_key.h"
+#include "stack_state.h"
 #include "stack_time.h"
 
 //  Addresses, ports and bytes

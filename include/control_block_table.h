@@ -83,6 +83,25 @@ namespace minimaltcpip
             return *next;
         }
 
+        //  Constructs a T under an id that another table issued.  FULL if this one can't: the slot is taken, or there is
+        //      no such id.
+
+        template <typename... ARGS>
+        allocate_result allocate_as( control_block_id which, ARGS &&...args )
+        {
+            if ((which.kind_ != KIND) || (which.slot_ >= COUNT) || (which.generation_ == 0) || slots_[which.slot_].control_block_)
+            {
+                return minstd::unexpected(allocate_result_code::FULL);
+            }
+
+            slot &taken = slots_[which.slot_];
+
+            taken.generation_ = which.generation_;
+            taken.control_block_.emplace(minstd::forward<ARGS>(args)...);
+
+            return which;
+        }
+
         //  The id allocate() would issue next, or none when full.  An echo's identifier is made from it, before the echo is built.
 
         minstd::optional<control_block_id> peek_free() const

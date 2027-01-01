@@ -18,5 +18,12 @@ namespace minimaltcpip
         uint32_t            prefix_length_ = 0;
         ipv4_address        gateway_ip_address_;               //  unspecified: none
         ipv4_address        dns_server_ip_address_;            //  unspecified: none
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.ip_address_, self.prefix_length_, self.gateway_ip_address_, self.dns_server_ip_address_);
+            archive.require(self.prefix_length_ <= 32);
+        }
     };
 } // namespace minimaltcpip

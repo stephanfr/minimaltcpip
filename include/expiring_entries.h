@@ -142,6 +142,12 @@ namespace minimaltcpip
             return held;
         }
 
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.entries_);
+        }
+
     private:
         minstd::array<minstd::optional<T>, ENTRIES> entries_;
     };

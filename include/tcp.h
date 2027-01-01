@@ -77,6 +77,12 @@ namespace minimaltcpip
             return !(first < second);
         }
 
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.value_);
+        }
+
     private:
         uint32_t value_ = 0;
     };
@@ -89,6 +95,12 @@ namespace minimaltcpip
         tcp_sequence end_;
 
         constexpr bool operator==(const tcp_sequence_range &) const noexcept = default;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.begin_, self.end_);
+        }
     };
 
     //  What an ACK reports was received past a gap (RFC 2018), the most recent first.  One more than fit is dropped.
@@ -127,6 +139,12 @@ namespace minimaltcpip
     {
         tcp_port source_;
         tcp_port destination_;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.source_, self.destination_);
+        }
     };
 
     struct tcp_endpoint
@@ -135,6 +153,12 @@ namespace minimaltcpip
         tcp_port port_;
 
         bool operator==(const tcp_endpoint &) const noexcept = default;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.ip_address_, self.port_);
+        }
     };
 
     //  A connection's name: this end's endpoint, then the peer's.
@@ -145,6 +169,13 @@ namespace minimaltcpip
         tcp_endpoint remote_;
 
         bool operator==(const tcp_endpoints &) const noexcept = default;
+
+        template <typename Archive, typename Self>
+        static void transfer(Archive &archive, Self &self)
+        {
+            archive(self.local_, self.remote_);
+            archive.require(self.local_.ip_address_.family() == self.remote_.ip_address_.family());
+        }
     };
 
     //  A received segment: its header's fields, and its payload where it lies in the received frame.  Valid while that

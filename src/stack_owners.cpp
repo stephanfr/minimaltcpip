@@ -138,9 +138,9 @@ namespace minimaltcpip
         return stack_ ? stack_->get().send_tcp_data(id_, data) : send_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
-    tcp_connection::receive_result tcp_connection::receive() noexcept
+    tcp_connection::receive_result tcp_connection::receive(size_t most) noexcept
     {
-        return stack_ ? stack_->get().receive_tcp(id_) : receive_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
+        return stack_ ? stack_->get().receive_tcp(id_, most) : receive_result(minstd::unexpected(tcp_connection_result_code::CLOSED));
     }
 
     tcp_connection::shutdown_result tcp_connection::shutdown()

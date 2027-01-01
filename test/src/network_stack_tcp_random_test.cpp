@@ -9,6 +9,7 @@
 #include "network_stack_test_access.h"
 #include "simulated_link.h"
 #include "stack_test_support.h"
+#include "state_pipe.h"
 
 #include <algorithm>
 #include <array>
@@ -17,8 +18,8 @@
 #include <utility>
 
 //  Two stacks and the tasks that use them, over a link where anything may happen: loss, duplicates, reordering, a path
-//      MTU that moves, outages, full interfaces, and connections shut down, closed or aborted at any moment.  A seed
-//      decides all of it and time is simulated, so a failure names its seed and happens again.
+//      MTU that moves, outages, full interfaces, connections shut down, closed or aborted at any moment, and stacks
+//      replaced by others that take over what they were doing.  A seed decides all of it and time is simulated, so a failure names its seed and happens again.
 //
 //      After each step every connection must hold to what Check() says, and each must come to an end.
 
@@ -95,6 +96,7 @@ namespace
         uint32_t full_per_mille_ = 0;           //  the chance, at each step, that an interface is full
         uint32_t interface_room_ = queued_interface::CAPACITY;
         bool sack_ = true;
+        uint32_t replaced_per_mille_ = 0;       //  the chance, at each step, that a stack hands over to a new one
 
         static Conditions From(die &dice)
         {
@@ -109,7 +111,8 @@ namespace
                     .outage_per_mille_ = dice.below(2) * dice.below(3),
                     .full_per_mille_ = dice.below(2) * dice.below(100),
                     .interface_room_ = ROOMS[dice.below(4)],
-                    .sack_ = dice.below(2) == 0};
+                    .sack_ = dice.below(2) == 0,
+                    .replaced_per_mille_ = dice.below(2) * dice.below(30)};
         }
     };
 
@@ -124,6 +127,7 @@ namespace
         uint64_t slept_to_send_ = 0;
         uint64_t slept_to_receive_ = 0;
         uint64_t completed_ = 0;                //  connections whose streams both arrived whole
+        uint64_t replaced_ = 0;                 //  stacks, with a connection open
         uint64_t given_up_ = 0;                 //  connections the link lost too much of for too long
     };
 
@@ -158,6 +162,13 @@ namespace
             resumes_ = when;
 
             return Outcome::PAUSES;
+        }
+
+        //  As a client is told to look again when what it uses was replaced.
+
+        void Wake()
+        {
+            asleep_ = false;
         }
 
         bool Asleep(const control_block_owner &owner) const
@@ -230,6 +241,23 @@ namespace
         Side Where() const
         {
             return side_;
+        }
+
+        control_block_id Id() const
+        {
+            return connection_.id();
+        }
+
+        //  The same connection, from the stack that took over.
+
+        void Adopt(tcp_connection &&connection)
+        {
+            connection_ = minstd::move(connection);
+
+            for (Task *const task : {&handshake_, &writer_, &reader_, &ending_})
+            {
+                task->Wake();
+            }
         }
 
         tcp_port ClientPort() const
@@ -619,9 +647,12 @@ namespace
 
         void Run()
         {
-            const minstd::array<attached_interface, 2> bound = {Attach(0), Attach(1)};
+            for (size_t i = 0; i < 2; i++)
+            {
+                bound_[i].emplace(Attach(i));
+            }
 
-            while (!(has_address(bound[0], family_) && has_address(bound[1], family_)))
+            while (!(has_address(*bound_[0], family_) && has_address(*bound_[1], family_)))
             {
                 Step();
             }
@@ -680,6 +711,7 @@ namespace
         minstd::array<test_platform, 2> platforms_;
         minstd::array<network_stack::create_result, 2> stacks_;
         minstd::array<queued_interface, 2> interfaces_;
+        minstd::array<minstd::optional<attached_interface>, 2> bound_;
         uint32_t pairs_;
         minstd::array<uint32_t, 2> rings_seen_{};        //  each platform's rings when the network task last looked
         minstd::array<stack_time, 2> full_until_{};
@@ -729,6 +761,82 @@ namespace
             Insist(false, "more connections than were opened");
         }
 
+        //  Every owner that is held must come back, and nothing else.
+
+        class Successor : public restored_owners
+        {
+        public:
+            Successor(World &world, Side side)
+                : world_(world),
+                  side_(side)
+            {
+            }
+
+            void take(tcp_listener &&listener) override
+            {
+                world_.Insist((side_ == Side::SERVER) && world_.listener_ && (world_.listener_->id() == listener.id()), "a listener nobody had came back");
+                *world_.listener_ = minstd::move(listener);
+                world_.acceptor_.Wake();
+                taken_++;
+            }
+
+            void take(tcp_connection &&connection) override
+            {
+                for (minstd::optional<End> &end : world_.ends_)
+                {
+                    if (end && !end->Gone() && (end->Where() == side_) && (end->Id() == connection.id()))
+                    {
+                        end->Adopt(minstd::move(connection));
+                        taken_++;
+                        return;
+                    }
+                }
+
+                world_.Insist(false, "a connection nobody had came back");
+            }
+
+            uint32_t Taken() const
+            {
+                return taken_;
+            }
+
+        private:
+            World &world_;
+            Side side_;
+            uint32_t taken_ = 0;
+        };
+
+        void ReplaceStack(Side side)
+        {
+            static state_pipe pipe;
+
+            const size_t i = Index(side);
+            uint32_t held = ((side == Side::SERVER) && listener_ && (listener_->id() != control_block_id())) ? 1 : 0;
+
+            for (const minstd::optional<End> &end : ends_)
+            {
+                held += (end && !end->Gone() && (end->Where() == side)) ? 1 : 0;
+            }
+
+            pipe.clear();
+            at(now_, Stack(i)).save(pipe);
+            Carry(side);
+
+            network_stack::create_result next = create_test_stack(test_key(static_cast<uint8_t>(dice_.below(200) + 1)), platforms_[i]);
+            attached_interface bound = Started(attach(**next, interfaces_[i]));
+            Successor successor(*this, side);
+
+            //  The old one's owners close as the new ones replace them, which it says nothing of to anyone.
+
+            Insist((*next)->restore(pipe, successor).has_value(), "a stack couldn't take over");
+            Insist(pipe.read_all(), "a stack left some of the state unread");
+            Insist(successor.Taken() == held, "an owner was lost");
+            tally_.replaced_ += (held > 0) ? 1 : 0;
+
+            bound_[i].emplace(minstd::move(bound));
+            stacks_[i] = minstd::move(next);
+        }
+
         //  What is done without time passing, then what the next moment brings.
 
         void Step(stack_time no_later_than = NO_DEADLINE)
@@ -746,6 +854,12 @@ namespace
             Check();
             Carry(Side::CLIENT);
             Carry(Side::SERVER);
+
+            if (listener_ && dice_.per_mille(conditions_.replaced_per_mille_))
+            {
+                ReplaceStack((dice_.below(2) == 0) ? Side::CLIENT : Side::SERVER);
+                Check();
+            }
 
             for (minstd::optional<End> &end : ends_)
             {
@@ -1092,6 +1206,7 @@ namespace
         CHECK_TRUE(tally.refused_ > 0);
         CHECK_TRUE(tally.slept_to_send_ > 0);
         CHECK_TRUE(tally.slept_to_receive_ > 0);
+        CHECK_TRUE(tally.replaced_ > 0);
         CHECK_TRUE(tally.completed_ > TCP_RANDOM_SEEDS / 2);
         CHECK_TRUE(tally.given_up_ < TCP_RANDOM_SEEDS / 100);
     }

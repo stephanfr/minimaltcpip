@@ -142,6 +142,27 @@ namespace minimaltcpip
         return in_network + ((begin < sent.snd_nxt_) ? (sent.snd_nxt_ - begin) : 0);
     }
 
+    bool tcp_scoreboard::is_within(tcp_sequence snd_una, tcp_sequence snd_nxt) const noexcept
+    {
+        tcp_sequence from = snd_una;
+        bool first = true;
+
+        for (const tcp_sequence_range &range : ranges_)
+        {
+            const bool apart = first ? (range.begin_ >= from) : (range.begin_ > from);
+
+            if (!apart || (range.begin_ >= range.end_) || (range.end_ > snd_nxt))
+            {
+                return false;
+            }
+
+            from = range.end_;
+            first = false;
+        }
+
+        return true;
+    }
+
     //  Of the gap before a range: lost if enough was held past it, in separate ranges or in bytes.
 
     bool tcp_scoreboard::lost_before(size_t index, uint32_t mss) const noexcept

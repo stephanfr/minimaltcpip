@@ -1017,12 +1017,12 @@ namespace minimaltcpip
     //  The FIN is looked at before the bytes, so none before it is missed, and again after a read that found none, which
     //      left the flag that has the stack say RECEIVED: either the stack sees the flag or this sees the FIN.
 
-    tcp_connection_block::receive_result tcp_connection_block::read() noexcept
+    tcp_connection_block::receive_result tcp_connection_block::read(size_t most) noexcept
     {
         for (;;)
         {
             const bool finished = receive_buffer_.finished();
-            const byte_view bytes = receive_buffer_.read();
+            const byte_view bytes = receive_buffer_.read(most);
 
             if (bytes.length() > 0)
             {
@@ -1866,5 +1866,61 @@ namespace minimaltcpip
     void tcp_connection_block::send_reset(tcp_sequence sequence, control_block_sender &sender)
     {
         (void)send_segment(sequence, {.rst_ = true}, byte_view(), sender);
+    }
+
+    void tcp_connection_block::transfer(state_writer &archive, const tcp_connection_block &self)
+    {
+        transfer_fields(archive, self);
+    }
+
+    void tcp_connection_block::transfer(state_reader &archive, tcp_connection_block &self)
+    {
+        transfer_fields(archive, self);
+        archive.require(self.is_consistent());
+
+        if (archive.ok())
+        {
+            self.receive_buffer_.set_window_update_at(self.window_update_at());
+        }
+    }
+
+    template <typename Archive, typename Self>
+    void tcp_connection_block::transfer_fields(Archive &archive, Self &self)
+    {
+        archive(self.send_buffer_, self.receive_buffer_);
+        archive.enumeration(self.state_, tcp_state::TIME_WAIT);
+        archive.enumeration(self.ending_, tcp_ending::UNREACHABLE);
+        archive(self.passive_, self.fin_queued_, self.fin_sent_, self.fin_received_, self.send_mss_, self.time_wait_end_);
+
+        archive(self.rto_, self.srtt_, self.rttvar_, self.timed_, self.retransmit_at_, self.override_at_, self.persist_at_, self.persist_interval_);
+        archive(self.last_heard_, self.ack_due_, self.unacknowledged_, self.peer_segment_, self.last_text_, self.waiting_since_, self.retransmissions_);
+        archive(self.abandoned_at_, self.error_);
+
+        archive(self.cwnd_, self.ssthresh_, self.acked_bytes_, self.last_sent_, self.resend_from_, self.duplicate_acks_, self.fast_recovery_);
+        archive(self.resend_first_, self.partly_recovered_, self.recover_, self.board_, self.resent_to_, self.now_, self.busy_until_);
+
+        archive(self.scaling_, self.sack_, self.send_shift_, self.receive_shift_);
+
+        archive(self.snd_una_, self.snd_nxt_, self.snd_wnd_, self.max_snd_wnd_, self.snd_wl1_, self.snd_wl2_);
+        archive(self.rcv_nxt_, self.rcv_wnd_, self.rcv_adv_, self.rcv_up_, self.fin_at_, self.next_challenge_, self.next_correction_);
+    }
+
+    bool tcp_connection_block::is_consistent() const noexcept
+    {
+        const uint32_t outstanding = snd_nxt_ - snd_una_;
+        const uint32_t sent = ((outstanding > 0) && fin_sent_) ? (outstanding - 1) : outstanding;
+        const bool sent_is_held = in_handshake() ? (outstanding <= 1) : ((state_ == tcp_state::CLOSED) || (sent <= send_buffer_.length()));
+        const bool resends_what_was_sent = (!resend_from_ || ((*resend_from_ - snd_una_) <= outstanding)) && (!resend_first_ || (outstanding > 0));
+        const bool finishes_in_order = (!fin_sent_ || fin_queued_) && (!fin_queued_ || send_buffer_.sealed()) && (fin_received_ == receive_buffer_.finished());
+
+        const bool shifts_fit = (send_shift_ <= MAX_WINDOW_SHIFT) && (receive_shift_ <= MAX_WINDOW_SHIFT);
+        const bool window_fits = shifts_fit && (rcv_wnd_ <= largest_window()) && (rcv_wnd_ <= receive_buffer_.window());
+
+        const bool intervals_fit = (rto_ >= milliseconds(1)) && (rto_ <= MAX_RTO) && ((persist_at_ == NO_DEADLINE) || (persist_interval_ >= milliseconds(1)));
+        const bool times_are_past = (last_heard_ != NO_DEADLINE) && (waiting_since_ != NO_DEADLINE) && (last_sent_ != NO_DEADLINE) && (now_ != NO_DEADLINE) &&
+                                    (!abandoned_at_ || (*abandoned_at_ != NO_DEADLINE));
+
+        return sent_is_held && resends_what_was_sent && finishes_in_order && window_fits && intervals_fit && times_are_past && (send_mss_ > 0) &&
+               board_.is_within(snd_una_, snd_nxt_);
     }
 } // namespace minimaltcpip

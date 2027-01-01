@@ -34,6 +34,11 @@ namespace minimaltcpip
             return (set_.load() != 0) && (set_.exchange(0) != 0);
         }
 
+        bool is_set() const noexcept
+        {
+            return set_.load() != 0;
+        }
+
     private:
         minstd::atomic<uint32_t>        set_;
     };

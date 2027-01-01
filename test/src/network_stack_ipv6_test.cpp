@@ -32,6 +32,7 @@
 #include "network_stack_test_access.h"
 #include "output_fakes.h"
 #include "simulated_link.h"
+#include "stack_successor.h"
 #include "stack_test_support.h"
 #include "tcp.h"
 #include "udp.h"
@@ -3467,5 +3468,59 @@ namespace
         Answer(dhcpv6_server_builder(Type::ADVERTISE, other).lease(LEASED).preference(UINT8_MAX));
         CHECK_EQUAL(0, Dhcpv6Sent().size());
         CHECK_EQUAL(static_cast<int>(DhcpState::SOLICITING), static_cast<int>(Status().dhcpv6_state_));
+    }
+
+    //  Handed to another stack (network_stack_state_test.cpp has the rest).
+
+    TEST(NetworkStackIpv6RouterTests, WhatARouterAdvertisedIsHandedOver)
+    {
+        Settled();
+        Advertise(Advertisement(ROUTER).prefix(NETWORK, {}));
+        Run(SETTLING_TIME);
+        check_state_survives(stack, nic);
+    }
+
+    TEST(NetworkStackIpv6Dhcpv6Tests, ALeaseThatIsHandedOverIsRenewedInTime)
+    {
+        (void)Leased();
+        check_state_survives(stack, nic);
+
+        static state_pipe pipe;
+        stack_successor next(nic);
+
+        pipe.clear();
+        stack.save(pipe);
+        CHECK_TRUE(next.restore(pipe).has_value());
+        CHECK_EQUAL(static_cast<int>(network_stack::ipv6_state::GLOBAL), static_cast<int>(next.bound_->progress().ipv6_));
+        Forget();
+        next.run(milliseconds(1000));
+        CHECK_TRUE(Dhcpv6Sent().empty());
+
+        for (uint32_t hour = 0; (hour < 24 * 30) && Dhcpv6Sent().empty(); hour++)
+        {
+            nic.count_ = 0;
+            next.run(milliseconds(3600000));
+        }
+
+        CHECK_EQUAL(static_cast<int>(Type::RENEW), static_cast<int>(Dhcpv6Sent()[0].type_));
+    }
+
+    TEST(NetworkStackIpv6DnsTests, AnIpv4LeaseThatIsHandedOverIsRenewedInTime)
+    {
+        UseLease();
+        check_state_survives(stack, nic);
+
+        static state_pipe pipe;
+        stack_successor next(nic);
+
+        pipe.clear();
+        stack.save(pipe);
+        CHECK_TRUE(next.restore(pipe).has_value());
+        CHECK_TRUE(next.bound_->configuration()->ip_address_ == IPV4_HOST.ip_address_);
+        CHECK_TRUE(next.bound_->dhcp()->state_ == dhcp_client::client_state::BOUND);
+        next.run(milliseconds(1700000));
+        CHECK_TRUE(next.bound_->dhcp()->state_ == dhcp_client::client_state::BOUND);
+        next.run(milliseconds(110000));
+        CHECK_TRUE(next.bound_->dhcp()->state_ == dhcp_client::client_state::RENEWING);
     }
 } // namespace

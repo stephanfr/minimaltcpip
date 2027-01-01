@@ -2767,7 +2767,7 @@ namespace minimaltcpip
 
     //  A reset flushes what was received (RFC 9293 3.10.7.4).
 
-    tcp_connection::receive_result network_stack::receive_tcp(control_block_id connection) noexcept
+    tcp_connection::receive_result network_stack::receive_tcp(control_block_id connection, size_t most) noexcept
     {
         const auto found = connections_.find(connection);
 
@@ -2783,7 +2783,7 @@ namespace minimaltcpip
             return minstd::unexpected(tcp_connection_result_code::CLOSED);
         }
 
-        const tcp_connection::receive_result bytes = found->block_.read();
+        const tcp_connection::receive_result bytes = found->block_.read(most);
 
         //  Even a read that finds nothing lets go of what the last one gave.
 

@@ -324,6 +324,25 @@ namespace minimaltcpip
         return "unknown";
     }
 
+    minstd::string_view network_stack::to_string(restore_result_code code) noexcept
+    {
+        switch (code)
+        {
+        case restore_result_code::SUCCESS:
+            return "success";
+        case restore_result_code::NOT_FRESH:
+            return "the stack is in use already";
+        case restore_result_code::OTHER_LAYOUT:
+            return "from another version";
+        case restore_result_code::OTHER_INTERFACES:
+            return "other interfaces";
+        case restore_result_code::BAD_STATE:
+            return "damaged";
+        }
+
+        return "unknown";
+    }
+
     minstd::string_view network_stack::to_string(group_result_code code) noexcept
     {
         switch (code)
